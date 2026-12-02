@@ -144,6 +144,20 @@ impl Config {
                 "base_url must start with http:// or https://".into(),
             ));
         }
+        // An empty secret is almost always a missing variable (`${API_KEY}`
+        // with API_KEY unset), and an empty api_key would match an empty
+        // header. Refuse it loudly instead of silently turning auth off or on.
+        for (name, value) in [
+            ("api_key", &self.api_key),
+            ("admin_password", &self.admin_password),
+            ("secret_key", &self.secret_key),
+        ] {
+            if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must not be empty; remove it to leave it unset"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -275,6 +289,21 @@ mod tests {
         let s = format!("{c:?}");
         assert!(!s.contains("hunter2"));
         assert!(!s.contains("k3y"));
+    }
+
+    /// `FERROPING_API_KEY: ${API_KEY}` in a compose file with the variable
+    /// unset yields an empty string, not "unset". An empty key would match an
+    /// empty header and open the whole API, so startup must refuse it.
+    #[test]
+    fn empty_secrets_are_rejected() {
+        for var in ["API_KEY", "ADMIN_PASSWORD", "SECRET_KEY"] {
+            figment::Jail::expect_with(|jail| {
+                jail.set_env(format!("FERROPING_{var}"), "  ");
+                let err = Config::load(None).expect_err(var);
+                assert!(err.to_string().contains("must not be empty"), "{var}: {err}");
+                Ok(())
+            });
+        }
     }
 
     #[test]

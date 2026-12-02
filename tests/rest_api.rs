@@ -76,6 +76,21 @@ async fn api_requires_key() {
     assert_eq!(v["code"], "api_disabled");
 }
 
+/// Defence in depth: even if a config with an empty key gets past validation,
+/// an empty `X-Api-Key` header must not match it.
+#[tokio::test]
+async fn empty_api_key_never_matches_an_empty_header() {
+    let app = TestApp::spawn(|c| c.api_key = Some(String::new())).await;
+    let res = app
+        .client
+        .get(app.url("/api/v1/checks"))
+        .header("X-Api-Key", "")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+}
+
 #[tokio::test]
 async fn create_with_defaults() {
     let app = TestApp::spawn(|_| {}).await;

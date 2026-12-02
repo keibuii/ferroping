@@ -35,7 +35,9 @@ async fn require_api_key(
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    let Some(expected) = state.cfg.api_key.as_deref() else {
+    // Config validation already refuses an empty key; checking again here means
+    // an empty key can never match an empty header, whatever built the config.
+    let Some(expected) = state.cfg.api_key.as_deref().filter(|k| !k.is_empty()) else {
         return Err(ApiError::ApiDisabled);
     };
     let ok = presented_key(req.headers())
