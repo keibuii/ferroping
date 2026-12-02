@@ -259,3 +259,61 @@ async fn dispatcher_retries_with_backoff_then_fails() {
     let (state, attempts, _) = row(&pool, id).await;
     assert_eq!((state.as_str(), attempts), ("failed", 5));
 }
+
+/// One slow endpoint must not hold up every other alert: due rows are sent
+/// concurrently. Six alerts to a webhook that takes 1 s each would take ≥ 6 s
+/// one after another.
+#[tokio::test]
+async fn dispatcher_sends_due_rows_concurrently() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(1)))
+        .mount(&server)
+        .await;
+    let (pool, dir, _id) = outbox_fixture(server.uri()).await;
+    let check_id: String = sqlx::query_scalar("SELECT id FROM checks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let c = checks::get(&pool, check_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    // Five more flips, alternating, each with one outbox row.
+    let events: Vec<_> = (0..5)
+        .map(|i| {
+            let (from, to) = if i % 2 == 0 {
+                (Status::Down, Status::Up)
+            } else {
+                (Status::Up, Status::Down)
+            };
+            crate::writer::WriteEvent::Flip {
+                flip: Flip {
+                    check_id: c.id,
+                    from,
+                    to,
+                    at: t0(),
+                    reason: "test".into(),
+                },
+                snapshot: crate::state::RuntimeSnapshot::from(&c),
+            }
+        })
+        .collect();
+    crate::writer::write_batch(&pool, &events).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 6);
+
+    let started = std::time::Instant::now();
+    assert_eq!(ctx(pool.clone()).run_once(t0()).await.unwrap(), 6);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE state = 'sent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sent, 6);
+    drop(dir);
+}
