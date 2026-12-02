@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO outbox (flip_id, channel_id, next_attempt_at, updated_at)\n               SELECT ?, channel_id, ?, ? FROM check_channels WHERE check_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "97378c71f7be9585064c81a584e1d54b7f08d30a520b70ab67fc2dd6c222be07"
+}

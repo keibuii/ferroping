@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE checks SET status = ?, last_ping_at = ?, last_start_at = ?, last_start_rid = ?,\n             last_duration_ms = ?, n_pings = ?\n           WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "f3492f07c270f2b2560d007de91d75d099ab2df39fd022fff5b61d9da4a77173"
+}
