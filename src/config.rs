@@ -50,6 +50,8 @@ pub struct Config {
     pub base_url: String,
     pub admin_password: Option<String>,
     pub api_key: Option<String>,
+    /// When set, `/metrics` requires `Authorization: Bearer <token>`.
+    pub metrics_token: Option<String>,
     /// Base64 key (>= 64 bytes) for signing session cookies. Generated if absent.
     pub secret_key: Option<String>,
     /// Ping bodies are truncated to this many bytes.
@@ -91,6 +93,7 @@ impl Default for Config {
             base_url: "http://127.0.0.1:8000".into(),
             admin_password: None,
             api_key: None,
+            metrics_token: None,
             secret_key: None,
             ping_body_limit: 10_240,
             writer_batch_max: 5_000,
@@ -168,6 +171,7 @@ impl Config {
         // header. Refuse it loudly instead of silently turning auth off or on.
         for (name, value) in [
             ("api_key", &self.api_key),
+            ("metrics_token", &self.metrics_token),
             ("admin_password", &self.admin_password),
             ("secret_key", &self.secret_key),
         ] {
@@ -215,6 +219,7 @@ impl fmt::Debug for Config {
             .field("base_url", &self.base_url)
             .field("admin_password", &redact(&self.admin_password))
             .field("api_key", &redact(&self.api_key))
+            .field("metrics_token", &redact(&self.metrics_token))
             .field("secret_key", &redact(&self.secret_key))
             .field("ping_body_limit", &self.ping_body_limit)
             .field("writer_batch_max", &self.writer_batch_max)
@@ -339,9 +344,11 @@ mod tests {
         let mut c = Config::from_figment(Config::figment_defaults()).unwrap();
         c.admin_password = Some("hunter2".into());
         c.api_key = Some("k3y".into());
+        c.metrics_token = Some("m3tr1c".into());
         let s = format!("{c:?}");
         assert!(!s.contains("hunter2"));
         assert!(!s.contains("k3y"));
+        assert!(!s.contains("m3tr1c"));
     }
 
     /// `FERROPING_API_KEY: ${API_KEY}` in a compose file with the variable
@@ -349,7 +356,7 @@ mod tests {
     /// empty header and open the whole API, so startup must refuse it.
     #[test]
     fn empty_secrets_are_rejected() {
-        for var in ["API_KEY", "ADMIN_PASSWORD", "SECRET_KEY"] {
+        for var in ["API_KEY", "ADMIN_PASSWORD", "SECRET_KEY", "METRICS_TOKEN"] {
             figment::Jail::expect_with(|jail| {
                 jail.set_env(format!("FERROPING_{var}"), "  ");
                 let err = Config::load(None).expect_err(var);

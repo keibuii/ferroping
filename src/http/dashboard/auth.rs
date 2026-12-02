@@ -171,6 +171,12 @@ pub fn normalize_origin(s: &str) -> Option<String> {
 
 /// Refuse cross-site form posts (CSRF). `SameSite=Lax` already helps; this is
 /// the second layer. Non-browser clients send neither header and pass.
+/// At most 256 chars of a client-supplied header, so a hostile value cannot bloat
+/// the log line or the 403 body.
+fn cap(s: &str) -> String {
+    s.chars().take(256).collect()
+}
+
 pub async fn require_same_origin(
     State(state): State<AppState>,
     req: Request,
@@ -182,11 +188,11 @@ pub async fn require_same_origin(
         Some(Some(origin)) if normalize_origin(origin).as_deref() == Some(&*state.base_origin) => {
             Ok(())
         }
-        Some(Some(origin)) => Err(format!("Origin {origin}")),
+        Some(Some(origin)) => Err(format!("Origin {}", cap(origin))),
         Some(None) => Err("an unreadable Origin".into()),
         None => match h.get("sec-fetch-site").map(|v| v.to_str().ok()) {
             None | Some(Some("same-origin" | "none")) => Ok(()),
-            Some(v) => Err(format!("Sec-Fetch-Site {}", v.unwrap_or("?"))),
+            Some(v) => Err(format!("Sec-Fetch-Site {}", cap(v.unwrap_or("?")))),
         },
     };
     match verdict {

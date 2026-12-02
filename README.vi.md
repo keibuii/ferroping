@@ -164,6 +164,7 @@ bằng dấu phẩy.
 | `FERROPING_HTTP_REDIRECT_LISTEN` | chưa đặt | Khi bật TLS, nghe thêm ở đây (ví dụ `0.0.0.0:80`) và chuyển hướng sang HTTPS |
 | `FERROPING_MAX_CONNECTIONS` | `10000` | Số kết nối client mở cùng lúc tối đa; kết nối vượt quá sẽ chờ trong hàng đợi accept của hệ điều hành. Nên đặt thấp hơn giới hạn file descriptor của process |
 | `FERROPING_METRICS_ENABLED` | `true` | Bật `/metrics` |
+| `FERROPING_METRICS_TOKEN` | chưa đặt | Khi đặt, `/metrics` yêu cầu `Authorization: Bearer <token>`. Không được để trống |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` hoặc `json` |
 | `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Cho phép gửi thông báo tới địa chỉ nội bộ (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). Xem [Đích gửi webhook](#đích-gửi-webhook) |
 

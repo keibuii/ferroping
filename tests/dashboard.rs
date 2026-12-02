@@ -442,6 +442,16 @@ async fn cross_origin_post_is_refused() {
         "{body}"
     );
     assert!(body.contains("FERROPING_BASE_URL"), "{body}");
+    // A hostile, very long Origin is echoed only up to 256 characters.
+    let long = format!("https://{}.example", "a".repeat(1000));
+    let res = del(Some(long), None).await.unwrap();
+    assert_eq!(res.status(), 403);
+    let body = res.text().await.unwrap();
+    assert!(
+        body.contains(&"a".repeat(200)) && !body.contains(&"a".repeat(300)),
+        "{}",
+        body.len()
+    );
     let res = del(None, Some("cross-site")).await.unwrap();
     assert_eq!(res.status(), 403);
     assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 1);

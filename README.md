@@ -165,6 +165,7 @@ variables.
 | `FERROPING_HTTP_REDIRECT_LISTEN` | unset | With TLS on, also listen here (e.g. `0.0.0.0:80`) and redirect to HTTPS |
 | `FERROPING_MAX_CONNECTIONS` | `10000` | Most client connections open at once; more wait in the OS accept queue. Keep it below the process's file-descriptor limit |
 | `FERROPING_METRICS_ENABLED` | `true` | Serve `/metrics` |
+| `FERROPING_METRICS_TOKEN` | unset | When set, `/metrics` requires `Authorization: Bearer <token>`. Must not be empty |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` or `json` |
 | `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Let notifications go to private addresses (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). See [Webhook targets](#webhook-targets) |
 

@@ -38,3 +38,8 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-si
 pre { background:var(--bg); padding:.5rem .7rem; border-radius:6px; overflow:auto; }
 pre.body { margin:0; max-height:6rem; white-space:pre-wrap; }
 .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(160px, 1fr)); gap:1rem; }
+
+/* htmx indicators. htmx would inject this as an inline <style>, which the CSP blocks
+   (see the htmx-config meta tag in base.html), so the same rules live here. */
+.htmx-indicator { opacity:0; transition:opacity 200ms ease-in; }
+.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity:1; }

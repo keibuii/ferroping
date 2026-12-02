@@ -6,7 +6,7 @@
   <div class="actions">
     <a class="button" href="/checks/{{ row.id }}/edit">Edit</a>
     <form method="post" action="/checks/{{ row.id }}/pause" class="inline"><button>Pause</button></form>
-    <form method="post" action="/checks/{{ row.id }}/delete" class="inline" onsubmit="return confirm('Delete this check and its history?')"><button class="danger">Delete</button></form>
+    <form method="post" action="/checks/{{ row.id }}/delete" class="inline" data-confirm="Delete this check and its history?"><button class="danger">Delete</button></form>
   </div>
 </div>
 {% if !description.is_empty() %}<p>{{ description }}</p>{% endif %}
@@ -15,7 +15,7 @@
   <h2>Ping URL</h2>
   <div class="copy">
     <code id="ping-url">{{ ping_url }}</code>
-    <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('ping-url').textContent)">Copy</button>
+    <button type="button" data-copy-from="ping-url">Copy</button>
   </div>
   <p class="muted">Example — add to the end of your job:</p>
   <pre>curl -fsS -m 10 --retry 5 {{ ping_url }}</pre>

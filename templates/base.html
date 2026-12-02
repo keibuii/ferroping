@@ -5,7 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}ferroping{% endblock %}</title>
   <link rel="stylesheet" href="/static/app.css">
+  <!-- The CSP forbids inline styles, which htmx would inject for its indicators
+       (app.css has the same rules), and eval, which htmx needs only for `js:` filters. -->
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
   <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
 </head>
 <body>
   <header class="top">

@@ -44,6 +44,8 @@ sqlite_cache_mb = 16
 # Most client connections open at once (keep below the fd limit).
 max_connections = 10000
 metrics_enabled = true
+# Require "Authorization: Bearer <token>" on /metrics (must not be empty).
+# metrics_token = "change-me"
 log_format = "pretty"   # or "json"
 
 # Let notifications go to private addresses (loopback, 10/8, 172.16/12,

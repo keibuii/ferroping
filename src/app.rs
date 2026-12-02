@@ -325,6 +325,14 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     crate::install_crypto_provider();
     // Validate the listen settings before touching the database.
     let mode = crate::server::ListenMode::from_config(&cfg)?;
+    if cookies_not_secure(&cfg, &mode) {
+        tracing::warn!(
+            base_url = %cfg.base_url,
+            listen = %cfg.listen,
+            "base_url is http:// but ferroping is reachable beyond this machine: \
+             session cookies will not be marked Secure. Put it behind HTTPS and set an https:// base_url"
+        );
+    }
     let redirect = cfg
         .http_redirect_listen
         .as_deref()
@@ -335,6 +343,20 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         .transpose()?;
     let (router, state, background) = build(cfg, Arc::new(SystemClock)).await?;
     run_until(router, state, background, mode, redirect, shutdown_signal()).await
+}
+
+/// True when the dashboard is likely exposed over plain HTTP: an `http://` base_url
+/// with a listener that is neither loopback nor a unix socket (which a local proxy
+/// usually fronts). Pure, so it is unit-tested without starting a server.
+fn cookies_not_secure(cfg: &Config, mode: &crate::server::ListenMode) -> bool {
+    use crate::server::ListenMode;
+    let local = match mode {
+        ListenMode::Unix(_) => true,
+        ListenMode::Tcp(a)
+        | ListenMode::TlsFiles { addr: a, .. }
+        | ListenMode::Acme { addr: a, .. } => a.ip().is_loopback(),
+    };
+    !cfg.is_https() && !local
 }
 
 /// Serve until `stop` resolves or a background task ends, then shut down in
@@ -387,6 +409,23 @@ pub async fn run_until(
 mod tests {
     use super::*;
     use crate::server::ListenMode;
+
+    #[test]
+    fn warns_only_for_plain_http_on_a_public_listener() {
+        let cfg = |base: &str, listen: &str| Config {
+            base_url: base.into(),
+            listen: listen.into(),
+            ..Config::default()
+        };
+        let check = |base: &str, listen: &str| {
+            let c = cfg(base, listen);
+            cookies_not_secure(&c, &ListenMode::from_config(&c).unwrap())
+        };
+        assert!(check("http://example.com", "0.0.0.0:8000"));
+        assert!(!check("https://example.com", "0.0.0.0:8000"));
+        assert!(!check("http://127.0.0.1:8000", "127.0.0.1:8000"));
+        assert!(!check("http://example.com", "unix:/run/ferroping.sock"));
+    }
 
     async fn test_app(dir: &tempfile::TempDir) -> (Router, AppState, Background) {
         crate::install_crypto_provider();
