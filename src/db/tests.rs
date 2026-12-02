@@ -377,3 +377,35 @@ async fn check_seq_is_never_reused() {
     checks::insert(&pool, &c).await.unwrap();
     assert!(seq_of(c.id).await > b_seq);
 }
+
+/// 16 KiB pages hold four times as many index entries as the default 4 KiB,
+/// so a batch of random-check pings dirties far fewer pages.
+#[tokio::test]
+async fn new_database_uses_16k_pages() {
+    let (pool, _d) = test_pool().await;
+    let size: i64 = sqlx::query_scalar("PRAGMA page_size")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(size, 16384);
+}
+
+/// Reading a check's recent pings through the `pings` view must use the
+/// per-check index on the big table, never scan it.
+#[tokio::test]
+async fn recent_pings_read_uses_the_index() {
+    let (pool, _d) = test_pool().await;
+    let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT kind FROM pings \
+         WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?",
+    )
+    .bind("x")
+    .bind(50i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let plan: Vec<String> = rows.into_iter().map(|r| r.3).collect();
+    let plan = plan.join(" | ");
+    assert!(plan.contains("pings_check"), "{plan}");
+    assert!(!plan.contains("SCAN pings_main"), "{plan}");
+}

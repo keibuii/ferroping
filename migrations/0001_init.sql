@@ -25,7 +25,31 @@ CREATE TABLE checks (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE pings (
+-- Pings live in two tables, read together through the `pings` view:
+--   pings_new:  where the writer appends. Its only index is on check_seq; it
+--               stays small, so its pages stay in cache.
+--   pings_main: everything older, indexed by (check_seq, id). Rows move here in
+--               bulk, sorted by check, so each index page is written about once
+--               per merge instead of once per ping. (100k checks pinged in turn
+--               otherwise touch a different index page with every ping.)
+-- Ids come from pings_new's AUTOINCREMENT and are copied on merge, so they are
+-- unique and increasing across both tables.
+CREATE TABLE pings_main (
+  id INTEGER PRIMARY KEY,
+  check_seq INTEGER NOT NULL REFERENCES checks(seq) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  exit_code INTEGER,
+  rid TEXT,
+  received_at TEXT NOT NULL,
+  method TEXT NOT NULL,
+  remote_addr TEXT,
+  user_agent TEXT,
+  body TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER
+);
+CREATE INDEX pings_check ON pings_main(check_seq, id);
+
+CREATE TABLE pings_new (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   check_seq INTEGER NOT NULL REFERENCES checks(seq) ON DELETE CASCADE,
   kind TEXT NOT NULL,
@@ -38,7 +62,18 @@ CREATE TABLE pings (
   body TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER
 );
-CREATE INDEX pings_check ON pings(check_seq, id);
+CREATE INDEX pings_new_check ON pings_new(check_seq, id);
+
+CREATE VIEW pings AS
+  SELECT id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms FROM pings_main
+  UNION ALL
+  SELECT id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms FROM pings_new;
+
+-- Inserting into the view stages the row, like the writer does.
+CREATE TRIGGER pings_insert INSTEAD OF INSERT ON pings BEGIN
+  INSERT INTO pings_new (check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
+  VALUES (NEW.check_seq, NEW.kind, NEW.exit_code, NEW.rid, NEW.received_at, NEW.method, NEW.remote_addr, NEW.user_agent, COALESCE(NEW.body, ''), NEW.duration_ms);
+END;
 
 CREATE TABLE flips (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

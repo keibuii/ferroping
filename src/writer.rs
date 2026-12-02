@@ -131,7 +131,7 @@ async fn insert_pings(
     let mut inserted = 0;
     for chunk in records.chunks(CHUNK_ROWS) {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "INSERT INTO pings (check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
+            "INSERT INTO pings_new (check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
              SELECT * FROM (SELECT (SELECT seq FROM checks WHERE id = v.column1) AS seq, \
              column2, column3, column4, column5, column6, column7, column8, column9, column10 FROM (",
         );
@@ -178,6 +178,28 @@ async fn update_runtimes(
         qb.build().execute(&mut *tx).await?;
     }
     Ok(())
+}
+
+/// Move staged pings into `pings_main`, sorted by check so the index is
+/// written page by page. Returns the number of rows moved.
+///
+/// Safe to call from any connection at any time: it is one transaction, and
+/// SQLite runs write transactions one after another.
+pub async fn merge_staged(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let moved = sqlx::query(
+        "INSERT INTO pings_main (id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
+         SELECT id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
+         FROM pings_new ORDER BY check_seq, id",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    sqlx::query("DELETE FROM pings_new")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(moved)
 }
 
 /// Persist a batch of events in one transaction.
@@ -261,6 +283,18 @@ pub fn spawn_writer(
     }
 }
 
+/// Merge staged pings after this many batches. Under full load that is about
+/// every 1.5 s and 50 000 rows; at low load the staging table just stays small.
+const MERGE_EVERY_BATCHES: u32 = 10;
+
+/// A failed merge loses nothing (the rows stay staged and visible), so it is
+/// only logged; the next merge retries.
+async fn merge_or_warn(pool: &SqlitePool) {
+    if let Err(e) = merge_staged(pool).await {
+        tracing::warn!(error = %e, "merging staged pings failed; will retry");
+    }
+}
+
 async fn run_writer(
     pool: SqlitePool,
     mut rx: mpsc::Receiver<WriteEvent>,
@@ -270,6 +304,7 @@ async fn run_writer(
 ) {
     let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
     let mut closed = false;
+    let mut since_merge = 0u32;
     while !closed {
         // Wait (without a timer) for the first event of the next batch.
         match rx.recv().await {
@@ -308,10 +343,16 @@ async fn run_writer(
             }
         }
         flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
+        since_merge += 1;
+        if since_merge >= MERGE_EVERY_BATCHES {
+            since_merge = 0;
+            merge_or_warn(&pool).await;
+        }
     }
     if !buf.is_empty() {
         flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
     }
+    merge_or_warn(&pool).await;
     tracing::debug!("writer stopped");
 }
 
@@ -540,7 +581,7 @@ mod tests {
                 .writer_failing
                 .load(std::sync::atomic::Ordering::Relaxed)
         };
-        sqlx::query("ALTER TABLE pings RENAME TO pings_gone")
+        sqlx::query("ALTER TABLE pings_new RENAME TO pings_gone")
             .execute(&pool)
             .await
             .unwrap();
@@ -548,7 +589,7 @@ mod tests {
         assert!(!flush(&pool, &mut buf, &wake, &metrics).await);
         assert!(failing());
         assert_eq!(buf.len(), 1, "a failed batch is kept for the retry");
-        sqlx::query("ALTER TABLE pings_gone RENAME TO pings")
+        sqlx::query("ALTER TABLE pings_gone RENAME TO pings_new")
             .execute(&pool)
             .await
             .unwrap();
@@ -661,6 +702,50 @@ mod tests {
             let got = checks::get(&pool, c.id).await.unwrap().unwrap();
             assert!(got.n_pings > 0, "every check got its snapshot");
         }
+    }
+
+    #[tokio::test]
+    async fn pings_are_staged_then_merged_in_order() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let a = make_check(&pool, 0).await;
+        let evs: Vec<_> = (1..=3).map(|n| ping_event(&a, n)).collect();
+        write_batch(&pool, &evs).await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 3);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 0);
+        assert_eq!(merge_staged(&pool).await.unwrap(), 3);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 3);
+        // New pings after a merge still sort after the merged ones.
+        let evs: Vec<_> = (4..=5).map(|n| ping_event(&a, n)).collect();
+        write_batch(&pool, &evs).await.unwrap();
+        let got = db::pings::list_for_check(&pool, a.id, 10).await.unwrap();
+        let secs: Vec<i64> = got.iter().map(|p| (p.at - t0()).num_seconds()).collect();
+        assert_eq!(secs, vec![5, 4, 3, 2, 1]);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(DISTINCT id) FROM pings").await,
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_leaves_nothing_staged_after_shutdown() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let a = make_check(&pool, 0).await;
+        let (tx, rx) = mpsc::channel(100);
+        let handle = spawn_writer(
+            pool.clone(),
+            rx,
+            cfg(Duration::from_millis(5)),
+            Arc::new(Notify::new()),
+            Arc::new(Metrics::default()),
+        );
+        for n in 1..=30 {
+            tx.send(ping_event(&a, n)).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 30);
     }
 
     #[tokio::test]

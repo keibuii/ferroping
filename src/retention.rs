@@ -40,11 +40,11 @@ const CHECKS_PER_TX: usize = 200;
 
 /// Delete one check's pings older than its Nth newest (?2 = N - 1).
 ///
-/// Both lookups walk the `(check_seq, id)` index, so the cost depends on that
+/// Both lookups walk the `(check_seq, id)` index on `pings_main`, so the cost depends on that
 /// check's rows only — never on the size of the whole table.
 pub const TRIM_PINGS_SQL: &str = "WITH c AS (SELECT seq FROM checks WHERE id = ?1) \
-     DELETE FROM pings WHERE check_seq = (SELECT seq FROM c) AND id < \
-     (SELECT id FROM pings WHERE check_seq = (SELECT seq FROM c) ORDER BY id DESC LIMIT 1 OFFSET ?2)";
+     DELETE FROM pings_main WHERE check_seq = (SELECT seq FROM c) AND id < \
+     (SELECT id FROM pings_main WHERE check_seq = (SELECT seq FROM c) ORDER BY id DESC LIMIT 1 OFFSET ?2)";
 
 /// Same for flips, never removing one that still has a pending notification.
 const TRIM_FLIPS_SQL: &str = "DELETE FROM flips WHERE check_id = ?1 AND id < \
@@ -59,6 +59,11 @@ pub async fn run_once(
     changed: &[CheckId],
 ) -> DbResult<RetentionStats> {
     let mut stats = RetentionStats::default();
+    // Trim works on pings_main only; first move staged pings there so the
+    // newest ones count towards what is kept.
+    if !changed.is_empty() {
+        crate::writer::merge_staged(pool).await?;
+    }
     let ping_offset = i64::from(cfg.pings_kept.max(1)) - 1;
     let flip_offset = i64::from(cfg.flips_kept.max(1)) - 1;
     for chunk in changed.chunks(CHECKS_PER_TX) {

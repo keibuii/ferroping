@@ -57,6 +57,9 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
     let opts = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
+        // Set before the first table exists (it can't change in WAL mode
+        // afterwards). Bigger pages: fewer dirty pages per batch of pings.
+        .page_size(16384)
         // WAL: readers never block the writer and vice versa.
         .journal_mode(SqliteJournalMode::Wal)
         // NORMAL is safe with WAL and much faster than FULL.

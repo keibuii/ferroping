@@ -45,16 +45,22 @@ The load generator sends as fast as it can, so most requests are answered with a
 | TLS (cert files) | 62 400 | 18 300 | **15 200** | 0.58 ms | 3.9 ms | 98 % |
 | Behind Caddy (same CPU) | 8 200 | 8 200 | **8 100** | 6.7 ms | 21.6 ms | 39 % (Caddy 60 %) |
 
-### 100 000 checks, paced at 20 000 pings/s
+### 100 000 checks, paced
 
-| Scenario | 2xx/s | 503s | **saved/s** | p50 | p99 | ferroping CPU |
-|---|---|---|---|---|---|---|
-| Plain HTTP | 20 000 | 0 | **17 300** | 0.38 ms | 2.95 ms | 68 % |
-| TLS (cert files) | 17 900 | 63 000 | **14 800** | 0.58 ms | 4.4 ms | 73 % |
+With staged ping writes (see "What changed" below):
 
-Plain HTTP answers every ping at 20k/s. About 2.7k/s of them wait in the write queue, so this
-rate can last about 35 s before ferroping starts shedding load. CPU stays below 75 %: at
-this size, random writes to SQLite are the limit, not the CPU.
+| Plain HTTP, paced at | 2xx/s | 503s | **saved/s** | p99 | ferroping CPU |
+|---|---|---|---|---|---|
+| 20 000/s | 20 000 | 0 | **19 900** | 2.94 ms | 83 % |
+| 25 000/s | 25 000 | 0 | **23 500** | 2.97 ms | 90 % |
+| 30 000/s | 25 300 | 142 000 | **22 200** | 3.15 ms | 92 % |
+
+Before staging, the same 20 000/s run saved only 17 300–17 800/s at 68 % CPU: SQLite's
+random index writes were the limit. Now the ceiling is about 23k/s and the CPU is the
+limit. The overload runs above were not improved by staging (16 500/s), because there the
+CPU is busy answering ~45 000 rejected requests per second.
+
+TLS paced at 20 000/s (before staging): 17 900 2xx/s, 14 800 saved/s.
 
 ### 10 000 checks, overload
 
@@ -80,7 +86,7 @@ write queue adds ~40 MB. The Docker image is 18.6 MB.
 
 | Target (design §8) | Result |
 |---|---|
-| ≥ 20k pings/s plain HTTP, 1 CPU | **Met with 10k checks** (32.6k/s saved). With 100k checks hit round-robin: 20k/s accepted, 17.3k/s sustained. |
+| ≥ 20k pings/s plain HTTP, 1 CPU | **Met**: 32.6k/s saved with 10k checks; 23.5k/s sustained with 100k checks hit round-robin. |
 | Idle RSS < 30 MB | **Met with 10k checks** (14.9 MB). Not met with 100k checks (~66 MB): the registry keeps every check in RAM. |
 | 100k checks in memory | **Met**: 100k checks load, work, and survive restarts. |
 
@@ -99,6 +105,15 @@ found three problems in the writer:
 3. **A starved writer.** With 1 CPU, tokio runs a single worker thread, and the writer's
    ~20 awaits per batch waited behind thousands of HTTP tasks. The writer now has its own
    thread.
+
+4. **Random index writes.** Even with an integer key, 100k checks pinged in turn put
+   every ping on a different page of the `(check_seq, id)` index. The writer now appends
+   to a small staging table (`pings_new`) and moves rows into the big one (`pings_main`)
+   every 10 batches with one sorted `INSERT … SELECT … ORDER BY check_seq, id`, so each
+   index page is written about once per merge. Pages are 16 KiB instead of 4 KiB. Readers
+   use the `pings` view over both tables. A micro-benchmark of this write pattern went from
+   23k to 195k events/s; in the container the sustained rate went from ~17.5k to ~23.5k/s,
+   where the CPU becomes the limit.
 
 A mid-way run reported ~50k 2xx/s, but every write was failing. SQLite could not find a
 temp directory in the `scratch` image (`SQLITE_IOERR_GETTEMPPATH`), and `/healthz` still
