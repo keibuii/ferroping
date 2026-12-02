@@ -146,6 +146,9 @@ pub async fn serve(
             staging,
             cache_dir,
         } => {
+            // Account and certificate keys live here: private to this user.
+            crate::db::ensure_private_dir(&cache_dir)
+                .with_context(|| format!("cannot prepare ACME cache {}", cache_dir.display()))?;
             let source = tls::acme_source(domains, email, staging, cache_dir);
             tls::serve(router, addr, source, stop_rx, max_connections, on_listening).await
         }

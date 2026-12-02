@@ -63,6 +63,8 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
         std::fs::create_dir_all(dir)
             .map_err(|e| DbError::Corrupt(format!("{}: {e}", dir.display())))?;
     }
+    make_db_files_private(path)
+        .map_err(|e| DbError::Corrupt(format!("{}: {e}", path.display())))?;
     let opts = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
@@ -86,6 +88,73 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
+}
+
+/// Create `dir` (and parents) with mode 0o700, or tighten it to 0o700 if it
+/// already exists with wider permissions (logged at info; never an error for
+/// being too open). No-op on non-unix platforms.
+///
+/// Why: the data directory holds the database (ping keys, webhook secrets),
+/// the cookie key and ACME account keys; other local users must not read them.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if dir.is_dir() {
+            let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+            if mode != 0o700 {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                tracing::info!(dir = %dir.display(), old_mode = format!("{mode:o}"), "tightened directory permissions to 700");
+            }
+            Ok(())
+        } else {
+            // `recursive(true)` applies the mode to every directory it creates.
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Make the database file (and any leftover `-wal`/`-shm`) readable by the
+/// service user only. A missing main file is pre-created with mode 0o600, so
+/// there is no window with a wider mode; SQLite gives new `-wal`/`-shm` files
+/// the main file's permission bits. No-op on non-unix platforms.
+fn make_db_files_private(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            match std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Format a timestamp for storage: fixed-width RFC 3339, millisecond precision.

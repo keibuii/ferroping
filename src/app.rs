@@ -140,7 +140,7 @@ pub async fn build(
 /// own locking cannot prevent that, so we refuse to start instead. The OS drops
 /// the lock when the process exits, even after a crash or `kill -9`.
 fn lock_data_dir(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
-    std::fs::create_dir_all(dir)
+    db::ensure_private_dir(dir)
         .with_context(|| format!("cannot create data_dir {}", dir.display()))?;
     let path = dir.join("ferroping.lock");
     let file = std::fs::OpenOptions::new()
@@ -432,6 +432,35 @@ mod tests {
         let mut cfg = Config::from_figment(Config::figment_defaults()).unwrap();
         cfg.data_dir = dir.path().to_path_buf();
         build(cfg, Arc::new(SystemClock)).await.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn data_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        // An operator-made directory that is too open must be tightened.
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::install_crypto_provider();
+        let mut cfg = Config::from_figment(Config::figment_defaults()).unwrap();
+        cfg.data_dir = data.clone();
+        let (_router, state, _background) = build(cfg, Arc::new(SystemClock)).await.unwrap();
+        // One write so the -wal file exists.
+        sqlx::query("CREATE TABLE IF NOT EXISTS perm_probe (x INTEGER)")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&data.join("ferroping.db")), 0o600);
+        assert_eq!(mode(&data.join("ferroping.db-wal")), 0o600);
+
+        // A directory that does not exist yet is created private.
+        let fresh = root.path().join("a/b");
+        db::ensure_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
     }
 
     #[tokio::test]
