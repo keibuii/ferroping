@@ -5,7 +5,7 @@
 -- high-volume pings table uses as its key (a much smaller, faster index).
 
 CREATE TABLE checks (
-  seq INTEGER PRIMARY KEY,
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused after a delete
   id TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',

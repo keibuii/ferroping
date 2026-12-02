@@ -342,3 +342,30 @@ async fn connect_keeps_temp_storage_in_memory() {
         .unwrap();
     assert_eq!(mode, 2, "2 = MEMORY");
 }
+
+/// A deleted check's `seq` is never handed to a new check, so nothing keyed by
+/// `seq` (now or in a future side store) can be mistaken for the new check's.
+#[tokio::test]
+async fn check_seq_is_never_reused() {
+    let (pool, _d) = test_pool().await;
+    let mk = || Check::new(Uuid::new_v4(), "x", period_secs(300), Duration::seconds(60), t0());
+    let a = mk();
+    let b = mk();
+    checks::insert(&pool, &a).await.unwrap();
+    checks::insert(&pool, &b).await.unwrap();
+    let seq_of = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM checks WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let b_seq = seq_of(b.id).await;
+    checks::delete(&pool, b.id).await.unwrap();
+    let c = mk();
+    checks::insert(&pool, &c).await.unwrap();
+    assert!(seq_of(c.id).await > b_seq);
+}
