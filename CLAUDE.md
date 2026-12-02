@@ -54,7 +54,7 @@ path, the writer or the schema.
     `Cargo.toml` version;
   - then it builds the binaries, the GitHub Release and the ghcr.io image (built from
     those binaries with `Dockerfile.release`).
-  - macOS targets are only built when the repository is public.
+  - Only Linux binaries (static musl, x86_64 and arm64) are built; there are no macOS builds.
 - **Dependabot** sends weekly update PRs.
 
 ## Architecture (the parts that span files)

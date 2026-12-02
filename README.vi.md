@@ -45,7 +45,7 @@ Mở <http://localhost:8000>, đăng nhập, tạo một check và sao chép URL
 
 ### File chạy
 
-Tải bản phát hành cho Linux (x86_64 / arm64, musl tĩnh) hoặc macOS ở
+Tải bản phát hành cho Linux (x86_64 / arm64, musl tĩnh) ở
 [Releases](https://github.com/KeiBuii/ferroping/releases), hoặc tự build:
 
 ```sh

@@ -22,7 +22,7 @@ All notable changes to this project are documented here. The format follows
   `/metrics` (Prometheus).
 - **Retention**: keeps the last N pings and status changes per check.
 - **Packaging**: a static container image (scratch, 18.6 MB), release binaries
-  for Linux (musl) and macOS, and examples for Docker Compose, Caddy, nginx and
+  for Linux (static musl, x86_64 and arm64), and examples for Docker Compose, Caddy, nginx and
   systemd.
 - **Benchmarks**: `bench/` with a load generator and a 1-CPU Docker harness.
 

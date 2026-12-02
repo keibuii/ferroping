@@ -19,8 +19,6 @@ jobs:
   version:
     name: Tag matches Cargo.toml
     runs-on: ubuntu-latest
-    outputs:
-      targets: ${{ steps.targets.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
       - name: Compare versions
@@ -31,25 +29,18 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
             exit 1
           fi
-      # macOS runners cost 10x the minutes of Linux ones on private repos, so
-      # macOS binaries are only built once the repository is public.
-      - name: Choose targets
-        id: targets
-        env:
-          PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          linux='{"target":"x86_64-unknown-linux-musl","os":"ubuntu-latest","zig":true,"arch":"amd64"},{"target":"aarch64-unknown-linux-musl","os":"ubuntu-latest","zig":true,"arch":"arm64"}'
-          mac='{"target":"x86_64-apple-darwin","os":"macos-latest","zig":false,"arch":""},{"target":"aarch64-apple-darwin","os":"macos-latest","zig":false,"arch":""}'
-          if [ "$PRIVATE" = "true" ]; then list="$linux"; else list="$linux,$mac"; fi
-          echo "matrix={\"include\":[$list]}" >> "$GITHUB_OUTPUT"
 
+  # Linux only (static musl binaries, also used for the container image).
   binaries:
     name: Build ${{ matrix.target }}
     needs: [ci, version]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.version.outputs.targets) }}
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, arch: amd64 }
+          - { target: aarch64-unknown-linux-musl, arch: arm64 }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -59,14 +50,9 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Install cargo-zigbuild
-        if: matrix.zig
         run: pip install ziglang && cargo install --locked cargo-zigbuild
-      - name: Build (zig)
-        if: matrix.zig
-        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
       - name: Build
-        if: ${{ !matrix.zig }}
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |
@@ -79,11 +65,9 @@ jobs:
         with:
           name: release-${{ matrix.target }}
           path: ferroping-*.tar.gz*
-      - name: Keep linux binary for the image
-        if: matrix.arch != ''
+      - name: Keep the binary for the image
         run: mkdir -p dist/${{ matrix.arch }} && cp target/${{ matrix.target }}/release/ferroping dist/${{ matrix.arch }}/
       - uses: actions/upload-artifact@v4
-        if: matrix.arch != ''
         with:
           name: dist-${{ matrix.arch }}
           path: dist/

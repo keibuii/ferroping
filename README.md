@@ -45,7 +45,7 @@ Open <http://localhost:8000>, log in, create a check, and copy its ping URL.
 
 ### Binary
 
-Download a release for Linux (x86_64 / arm64, static musl) or macOS from
+Download a release for Linux (x86_64 / arm64, static musl) from
 [Releases](https://github.com/KeiBuii/ferroping/releases), or build it yourself:
 
 ```sh
