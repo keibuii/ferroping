@@ -65,6 +65,9 @@ pub struct Background {
     writer: Option<JoinHandle<()>>,
     others: Vec<(&'static str, Option<JoinHandle<()>>)>,
     _paused_rx: Option<mpsc::Receiver<WriteEvent>>,
+    /// Exclusive lock on `<data_dir>/ferroping.lock`, released when dropped
+    /// (after the writer has flushed). See `lock_data_dir`.
+    _lock: std::fs::File,
 }
 
 impl Background {
@@ -115,11 +118,42 @@ pub async fn build(
     build_with(cfg, clock, WriterMode::Normal).await
 }
 
+/// Take an exclusive lock on the data directory, or fail if another ferroping
+/// holds it.
+///
+/// Two processes on one database would each trust their own in-memory
+/// registry: pings reaching one are unknown to the other's scheduler (false
+/// DOWN alerts), and both dispatchers would send the same outbox rows. SQLite's
+/// own locking cannot prevent that, so we refuse to start instead. The OS drops
+/// the lock when the process exits, even after a crash or `kill -9`.
+fn lock_data_dir(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("cannot create data_dir {}", dir.display()))?;
+    let path = dir.join("ferroping.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "another ferroping is already using {}; run only one instance per data_dir",
+            dir.display()
+        ),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("cannot lock {}", path.display()))
+        }
+    }
+}
+
 pub async fn build_with(
     cfg: Config,
     clock: Arc<dyn Clock>,
     mode: WriterMode,
 ) -> anyhow::Result<(Router, AppState, Background)> {
+    let lock = lock_data_dir(&cfg.data_dir)?;
     let pool = db::connect_tuned(&cfg.database_path(), cfg.sqlite_cache_mb)
         .await
         .with_context(|| format!("opening database {}", cfg.database_path().display()))?;
@@ -206,6 +240,7 @@ pub async fn build_with(
             ("retention", Some(retention)),
         ],
         _paused_rx: paused_rx,
+        _lock: lock,
     };
     Ok((router, state, background))
 }
@@ -300,6 +335,24 @@ mod tests {
         let mut cfg = Config::from_figment(Config::figment_defaults()).unwrap();
         cfg.data_dir = dir.path().to_path_buf();
         build(cfg, Arc::new(SystemClock)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_second_instance_on_the_same_data_dir_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, background) = test_app(&dir).await;
+        let mut cfg = Config::from_figment(Config::figment_defaults()).unwrap();
+        cfg.data_dir = dir.path().to_path_buf();
+        let err = build(cfg, Arc::new(SystemClock))
+            .await
+            .err()
+            .expect("must refuse");
+        assert!(err.to_string().contains("another ferroping"), "{err}");
+
+        // Once the first one has shut down, the directory is free again.
+        drop(router);
+        background.shutdown(state).await;
+        let _again = test_app(&dir).await;
     }
 
     #[tokio::test]
