@@ -28,7 +28,16 @@ pub struct BadRow {
 }
 
 /// Pending rows whose `next_attempt_at <= now`, oldest first, but only the
-/// oldest pending row of each (check, channel) pair.
+/// oldest pending row of each (check, channel) pair, and at most `per_channel`
+/// rows of each channel.
+///
+/// The per-channel cap is a window function (`ROW_NUMBER() OVER (PARTITION
+/// BY channel_id …)`: each row's rank within its channel) applied before the
+/// `LIMIT`. Capping afterwards, in Rust, let one dead channel with more due
+/// rows than `limit` fill the whole window and starve every other channel.
+/// The price is that every due row is ranked on each call, not only the first
+/// `limit`; the inner query keeps only ids for that, and the joins for the
+/// rest run on the rows that are returned.
 ///
 /// The `NOT EXISTS` keeps alerts in order: while an older row for the same
 /// check and channel is pending (even one still waiting for its retry), the
@@ -47,27 +56,37 @@ pub struct BadRow {
 pub async fn due(
     pool: &SqlitePool,
     now: DateTime<Utc>,
+    per_channel: u32,
     limit: u32,
 ) -> DbResult<Vec<Result<OutboxItem, BadRow>>> {
     let now = ts(now);
+    let per_channel = i64::from(per_channel);
     let limit = i64::from(limit);
     Ok(sqlx::query!(
         r#"SELECT o.id AS "id!", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,
                   c.name AS check_name, c.last_ping_at,
                   ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at
-           FROM outbox o
+           FROM (
+             SELECT o.id, o.next_attempt_at,
+                    ROW_NUMBER() OVER (PARTITION BY o.channel_id ORDER BY o.next_attempt_at, o.id) AS rank
+             FROM outbox o
+             JOIN flips f ON f.id = o.flip_id
+             WHERE o.state = 'pending' AND o.next_attempt_at <= ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM flips older_f
+                 CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
+                 WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
+                   AND older.state = 'pending' AND older.id < o.id)
+           ) AS due
+           JOIN outbox o ON o.id = due.id
            JOIN flips f ON f.id = o.flip_id
            JOIN checks c ON c.id = f.check_id
            JOIN channels ch ON ch.id = o.channel_id
-           WHERE o.state = 'pending' AND o.next_attempt_at <= ?
-             AND NOT EXISTS (
-               SELECT 1 FROM flips older_f
-               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
-               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
-                 AND older.state = 'pending' AND older.id < o.id)
-           ORDER BY o.next_attempt_at, o.id
+           WHERE due.rank <= ?
+           ORDER BY due.next_attempt_at, due.id
            LIMIT ?"#,
         now,
+        per_channel,
         limit
     )
     .fetch_all(pool)

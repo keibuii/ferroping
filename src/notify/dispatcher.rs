@@ -54,7 +54,7 @@ const BATCH: u32 = 100;
 const CONCURRENCY: usize = 16;
 /// Rows of one channel taken in one pass. They go one at a time, so this bounds
 /// how long a slow channel can make the pass last; the rest wait, untouched.
-const PER_CHANNEL_BATCH: usize = 10;
+const PER_CHANNEL_BATCH: u32 = 10;
 const MAX_IDLE: Duration = Duration::from_secs(60);
 /// Longest wait a `Retry-After` can ask for; a longer one is cut to this.
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(3600);
@@ -113,11 +113,12 @@ impl Dispatcher {
     /// them, and stop after the channel stalls. Each row is still marked on
     /// its own, so delivery stays at-least-once.
     pub async fn run_once(&self, now: DateTime<Utc>) -> DbResult<usize> {
-        let items = outbox::due(&self.pool, now, BATCH).await?;
+        let items = outbox::due(&self.pool, now, PER_CHANNEL_BATCH, BATCH).await?;
         let mut attempted = 0;
         let limit = Arc::new(Semaphore::new(CONCURRENCY));
-        // One lane per channel, and how many of its rows this pass has taken.
-        let mut per_channel: HashMap<uuid::Uuid, (Arc<Lane>, usize)> = HashMap::new();
+        // One lane per channel. (`outbox::due` already took at most
+        // PER_CHANNEL_BATCH rows of each.)
+        let mut lanes: HashMap<uuid::Uuid, Arc<Lane>> = HashMap::new();
         let mut sends = JoinSet::new();
         // The first database error, reported once every send has finished.
         let mut first_err = None;
@@ -152,17 +153,12 @@ impl Dispatcher {
                     continue;
                 }
             };
-            let (lane, taken) = per_channel.entry(item.channel.id).or_insert_with(|| {
-                let lane = Lane {
+            let lane = lanes.entry(item.channel.id).or_insert_with(|| {
+                Arc::new(Lane {
                     turn: Semaphore::new(1),
                     stalled: AtomicBool::new(false),
-                };
-                (Arc::new(lane), 0)
+                })
             });
-            if *taken == PER_CHANNEL_BATCH {
-                continue; // stays pending and due: the next pass takes it
-            }
-            *taken += 1;
             // `Dispatcher` is cheap to clone (a pool, a client and Arcs).
             let (d, limit, lane) = (self.clone(), limit.clone(), lane.clone());
             sends.spawn(async move {

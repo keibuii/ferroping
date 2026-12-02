@@ -736,3 +736,37 @@ async fn per_channel_batch_is_capped() {
     assert_eq!(d.run_once(t0()).await.unwrap(), 5);
     assert_eq!(server.received_requests().await.unwrap().len(), 15);
 }
+
+/// The per-channel cap is applied inside the query, not after it: a dead
+/// channel with more due rows than the whole window (100) must not fill it,
+/// or every healthy channel's alerts would wait behind it.
+#[tokio::test]
+async fn dead_channel_does_not_starve_others() {
+    let dead = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&dead)
+        .await;
+    let ok = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&ok)
+        .await;
+    let (pool, _d) = db::tests::test_pool().await;
+    let dead_ch = add_channel(&pool, &dead.uri()).await;
+    for _ in 0..150 {
+        add_check_with_down(&pool, vec![dead_ch]).await;
+    }
+    // Created last: the oldest rows in the window all belong to `dead`.
+    let ok_ch = add_channel(&pool, &ok.uri()).await;
+    add_check_with_down(&pool, vec![ok_ch]).await;
+
+    // Ten rows of the dead channel and the healthy channel's one row.
+    assert_eq!(ctx(pool.clone()).run_once(t0()).await.unwrap(), 11);
+    let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE state = 'sent'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sent, 1);
+}

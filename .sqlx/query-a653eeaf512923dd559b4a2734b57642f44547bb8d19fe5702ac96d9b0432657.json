@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT o.id AS \"id!\", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,\n                  c.name AS check_name, c.last_ping_at,\n                  ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at\n           FROM outbox o\n           JOIN flips f ON f.id = o.flip_id\n           JOIN checks c ON c.id = f.check_id\n           JOIN channels ch ON ch.id = o.channel_id\n           WHERE o.state = 'pending' AND o.next_attempt_at <= ?\n             AND NOT EXISTS (\n               SELECT 1 FROM flips older_f\n               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id\n               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id\n                 AND older.state = 'pending' AND older.id < o.id)\n           ORDER BY o.next_attempt_at, o.id\n           LIMIT ?",
+  "query": "SELECT o.id AS \"id!\", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,\n                  c.name AS check_name, c.last_ping_at,\n                  ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at\n           FROM (\n             SELECT o.id, o.next_attempt_at,\n                    ROW_NUMBER() OVER (PARTITION BY o.channel_id ORDER BY o.next_attempt_at, o.id) AS rank\n             FROM outbox o\n             JOIN flips f ON f.id = o.flip_id\n             WHERE o.state = 'pending' AND o.next_attempt_at <= ?\n               AND NOT EXISTS (\n                 SELECT 1 FROM flips older_f\n                 CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id\n                 WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id\n                   AND older.state = 'pending' AND older.id < o.id)\n           ) AS due\n           JOIN outbox o ON o.id = due.id\n           JOIN flips f ON f.id = o.flip_id\n           JOIN checks c ON c.id = f.check_id\n           JOIN channels ch ON ch.id = o.channel_id\n           WHERE due.rank <= ?\n           ORDER BY due.next_attempt_at, due.id\n           LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -159,7 +159,7 @@
       }
     ],
     "parameters": {
-      "Right": 2
+      "Right": 3
     },
     "nullable": [
       false,
@@ -178,5 +178,5 @@
       false
     ]
   },
-  "hash": "a06e2e974f338760c74a5cb864ad213b61aa9a2efd466b5f0d823eacc2503ccc"
+  "hash": "a653eeaf512923dd559b4a2734b57642f44547bb8d19fe5702ac96d9b0432657"
 }
