@@ -160,6 +160,7 @@ pub async fn build_with(
             interval: Duration::from_secs(state.cfg.retention_interval_secs.max(1)),
         },
         state.clock.clone(),
+        state.registry.clone(),
     );
     let router = http::router(state.clone());
     let background = Background {
