@@ -1,0 +1,190 @@
+mod common;
+
+use std::time::Duration;
+
+use common::{TestApp, eventually};
+use ferroping::app::WriterMode;
+use serde_json::json;
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+async fn hook_channel(app: &TestApp, url: &str) -> String {
+    let res = app
+        .client
+        .post(app.url("/api/v1/channels"))
+        .bearer_auth("test-key")
+        .json(&json!({"name": "hook", "kind": "webhook", "config": {"url": url}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    res.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+async fn create(app: &TestApp, body: serde_json::Value) -> String {
+    let res = app
+        .client
+        .post(app.url("/api/v1/checks"))
+        .bearer_auth("test-key")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    res.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn restart_marks_overdue_check_down_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let a = TestApp::spawn(|_| {}).await;
+    let ch = hook_channel(&a, &server.uri()).await;
+    let id = create(&a, json!({"name": "job", "schedule": {"kind": "period", "period_secs": 1}, "grace_secs": 0, "channels": [ch]})).await;
+    a.client
+        .get(a.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    let dir = a.shutdown().await;
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "no alert while stopped"
+    );
+
+    let b = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    eventually(Duration::from_secs(3), || async {
+        server.received_requests().await.unwrap().len() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["status"], "down");
+    assert_eq!(
+        b.count("SELECT COUNT(*) FROM flips WHERE to_status = 'down'")
+            .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn restart_resends_pending_outbox_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    let a = TestApp::spawn(|_| {}).await;
+    let ch = hook_channel(&a, &server.uri()).await;
+    let id = create(&a, json!({"name": "job", "channels": [ch]})).await;
+    let dir = a.shutdown().await;
+
+    // Simulate a crash right after a flip was committed but before it was sent.
+    {
+        let pool = ferroping::db::connect(&dir.path().join("ferroping.db"))
+            .await
+            .unwrap();
+        let now = ferroping::db::ts(chrono::Utc::now());
+        let flip_id = sqlx::query("INSERT INTO flips (check_id, from_status, to_status, at, reason) VALUES (?, 'up', 'down', ?, 'deadline missed')")
+            .bind(&id)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        sqlx::query("INSERT INTO outbox (flip_id, channel_id, next_attempt_at, updated_at) VALUES (?, ?, ?, ?)")
+            .bind(flip_id)
+            .bind(&ch)
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    let b = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    eventually(Duration::from_secs(3), || async {
+        server.received_requests().await.unwrap().len() == 1
+    })
+    .await;
+    eventually(Duration::from_secs(2), || async {
+        b.count("SELECT COUNT(*) FROM outbox WHERE state = 'sent'")
+            .await
+            == 1
+    })
+    .await;
+    let dir = b.shutdown().await;
+
+    let _c = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn metrics_exposes_counters() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    for _ in 0..3 {
+        app.client
+            .get(app.url(&format!("/ping/{id}")))
+            .send()
+            .await
+            .unwrap();
+    }
+    app.client
+        .get(app.url(&format!("/ping/{}", uuid::Uuid::new_v4())))
+        .send()
+        .await
+        .unwrap();
+    let body = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        body.contains("ferroping_pings_total{kind=\"success\"} 3"),
+        "{body}"
+    );
+    assert!(body.contains("ferroping_pings_unknown_total 1"), "{body}");
+    assert!(body.contains("ferroping_checks{status=\"up\"} 1"), "{body}");
+    assert!(body.contains("ferroping_outbox_pending 0"), "{body}");
+
+    let off = TestApp::spawn(|c| c.metrics_enabled = false).await;
+    assert_eq!(
+        off.client
+            .get(off.url("/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+}
+
+#[tokio::test]
+async fn healthz_ok() {
+    let app = TestApp::spawn(|_| {}).await;
+    let res = app.client.get(app.url("/healthz")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "ok");
+}

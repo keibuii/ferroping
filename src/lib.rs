@@ -30,6 +30,7 @@ pub mod db;
 pub mod metrics;
 pub mod model;
 pub mod notify;
+pub mod retention;
 pub mod schedule;
 pub mod scheduler;
 pub mod state;

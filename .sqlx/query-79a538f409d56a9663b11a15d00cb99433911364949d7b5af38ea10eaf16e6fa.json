@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM outbox WHERE state IN ('sent', 'failed') AND updated_at < ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "79a538f409d56a9663b11a15d00cb99433911364949d7b5af38ea10eaf16e6fa"
+}

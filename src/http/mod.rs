@@ -4,6 +4,7 @@ pub mod api;
 pub mod client_ip;
 pub mod dashboard;
 pub mod error;
+pub mod ops;
 pub mod ping;
 
 use axum::Router;
@@ -16,5 +17,6 @@ pub fn router(state: AppState) -> Router {
         .merge(ping::routes())
         .merge(api::routes(state.clone()))
         .merge(dashboard::routes())
+        .merge(ops::routes(state.cfg.metrics_enabled))
         .with_state(state)
 }

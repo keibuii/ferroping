@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM flips WHERE id IN (\n             SELECT id FROM (\n               SELECT id, ROW_NUMBER() OVER (PARTITION BY check_id ORDER BY id DESC) AS rn FROM flips\n             ) WHERE rn > ?)\n           AND id NOT IN (SELECT flip_id FROM outbox WHERE state = 'pending')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "8240b138f0addae234afcde65f5e14d6285f697b16abc012e9103f853ddff5ed"
+}

@@ -152,10 +152,19 @@ pub async fn build_with(
         state.outbox_wake.clone(),
         state.clock.clone(),
     );
+    let retention = crate::retention::spawn_retention(
+        state.pool.clone(),
+        crate::retention::RetentionConfig {
+            pings_kept: state.cfg.pings_kept_per_check,
+            flips_kept: state.cfg.flips_kept_per_check,
+            interval: Duration::from_secs(state.cfg.retention_interval_secs.max(1)),
+        },
+        state.clock.clone(),
+    );
     let router = http::router(state.clone());
     let background = Background {
         writer,
-        others: vec![scheduler_task, dispatcher],
+        others: vec![scheduler_task, dispatcher, retention],
         _paused_rx: paused_rx,
     };
     Ok((router, state, background))
