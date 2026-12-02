@@ -41,6 +41,8 @@ pub struct Dispatcher {
     pub http: reqwest::Client,
     pub base_url: String,
     pub metrics: Arc<Metrics>,
+    /// Read after each send, to stamp its result and schedule its retry.
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Dispatcher {
@@ -104,6 +106,12 @@ impl Dispatcher {
             }
             Err(e) => Err(e),
         };
+        // Stamp the result with when the send finished, not when the batch
+        // started: a batch can take a while (16 sends at a time, each up to
+        // SEND_TIMEOUT), and a backoff counted from the start would make late
+        // rows due again at once and burn their attempts in minutes.
+        // (`max`: never earlier than the `now` the batch was picked for.)
+        let now = self.clock.now().max(now);
         let attempts = item.attempts + 1;
         match result {
             Ok(()) => {

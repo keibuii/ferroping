@@ -1,4 +1,4 @@
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
 use uuid::Uuid;
 use wiremock::matchers::{body_partial_json, method, path};
@@ -190,13 +190,30 @@ async fn outbox_fixture(url: String) -> (db::SqlitePool, tempfile::TempDir, i64)
     (pool, dir, id)
 }
 
-fn ctx(pool: db::SqlitePool) -> dispatcher::Dispatcher {
+/// A clock that always reads the same time.
+struct FixedClock(DateTime<Utc>);
+
+impl crate::clock::Clock for FixedClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.0
+    }
+}
+
+/// A dispatcher whose clock reads `clock_now` once a send has finished.
+fn ctx_at(pool: db::SqlitePool, clock_now: DateTime<Utc>) -> dispatcher::Dispatcher {
     dispatcher::Dispatcher {
         pool,
         http: client(),
         base_url: "https://ping.example.com".into(),
         metrics: std::sync::Arc::new(crate::metrics::Metrics::default()),
+        clock: std::sync::Arc::new(FixedClock(clock_now)),
     }
+}
+
+/// A dispatcher whose sends take no time: results are stamped with the `now`
+/// passed to `run_once`.
+fn ctx(pool: db::SqlitePool) -> dispatcher::Dispatcher {
+    ctx_at(pool, DateTime::<Utc>::MIN_UTC)
 }
 
 async fn row(pool: &db::SqlitePool, id: i64) -> (String, i64, String) {
@@ -230,6 +247,25 @@ async fn dispatcher_sends_pending_and_marks_sent() {
             .unwrap()
             .starts_with("https://ping.example.com/checks/")
     );
+}
+
+/// The backoff counts from when a send *finished*. A batch can take a while
+/// (16 sends at a time, each up to 10 s), and counting from the batch start
+/// made late rows due again at once: their 5 attempts were spent in minutes,
+/// and the alert was given up on far too early.
+#[tokio::test]
+async fn retry_backoff_starts_when_the_send_finished() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    let finished = t0() + Duration::seconds(60); // the batch took a minute
+    ctx_at(pool.clone(), finished).run_once(t0()).await.unwrap();
+    let (_, attempts, next) = row(&pool, id).await;
+    assert_eq!(attempts, 1);
+    assert_eq!(next, db::ts(finished + Duration::seconds(10)));
 }
 
 #[tokio::test]

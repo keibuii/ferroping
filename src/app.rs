@@ -223,6 +223,7 @@ pub async fn build_with(
             http: state.http.clone(),
             base_url: state.cfg.base().to_string(),
             metrics: state.metrics.clone(),
+            clock: state.clock.clone(),
         },
         state.outbox_wake.clone(),
         state.clock.clone(),
