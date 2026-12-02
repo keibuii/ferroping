@@ -189,7 +189,7 @@ Thư mục [`examples/`](examples/) có:
 
 ## REST API
 
-Mọi endpoint nằm dưới `/api/v1`. Xác thực bằng `Authorization: Bearer <api_key>`
+Mọi endpoint nằm dưới `/api/v1` (xem [Phiên bản API](#phiên-bản-api)). Xác thực bằng `Authorization: Bearer <api_key>`
 hoặc `X-Api-Key: <api_key>`. Dữ liệu vào và ra đều là JSON. Lỗi có dạng
 `{"error": "...", "code": "..."}`.
 
@@ -231,6 +231,47 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 Mỗi cảnh báo gồm tên check, trạng thái mới, thời điểm ping cuối và link tới
 dashboard. Gửi lỗi thì được thử lại với backoff tăng dần, tối đa 5 lần. Sau đó
 cảnh báo được tính là thất bại trong log và trong `/metrics`.
+
+Kênh `webhook` nhận JSON dưới đây (`event` là `"test"` khi bấm nút **Test**):
+
+```json
+{
+  "version": 1,
+  "event": "flip",
+  "check_id": "…",
+  "check_name": "nightly-backup",
+  "status": "down",
+  "previous_status": "up",
+  "at": "2026-12-02T03:40:00Z",
+  "last_ping_at": "2026-12-01T03:02:11Z",
+  "reason": "deadline missed",
+  "url": "https://ping.example.com/checks/…",
+  "text": "…"
+}
+```
+
+## Phiên bản API
+
+Mọi hợp đồng mà chương trình khác phụ thuộc vào đều có phiên bản:
+
+| Hợp đồng | Phiên bản | Ở đâu |
+|---|---|---|
+| REST API | `v1` | trong URL: `/api/v1/…` |
+| Payload webhook | `1` | trường `"version"` |
+| Ping API | không có | `/ping/…` theo đúng URL của Healthchecks, để client sẵn có vẫn chạy |
+
+`/healthz`, `/metrics` và các trang dashboard không phải API có phiên bản.
+
+Trong cùng một phiên bản, chỉ có thay đổi kiểu thêm vào: endpoint mới, trường
+request tùy chọn mới, trường response mới. Client phải bỏ qua các trường
+response mà nó không biết. Thay đổi phá vỡ tương thích (xóa hoặc đổi tên trường,
+đổi kiểu hoặc ý nghĩa, biến trường tùy chọn thành bắt buộc) sẽ thành phiên bản
+mới, `/api/v2` hoặc `"version": 2`, chạy song song với bản cũ. Bản cũ được giữ
+ít nhất thêm một bản phát hành minor; việc ngừng hỗ trợ được báo trong
+`CHANGELOG.md`, và từ đó response của nó có header `Deprecation` và `Sunset`.
+
+Phiên bản API tách biệt với phiên bản phát hành (`0.1.0`, …): một bản phát hành
+mới vẫn có thể phục vụ `/api/v1` không đổi.
 
 ## Đánh đổi về độ bền dữ liệu
 

@@ -190,7 +190,7 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
 ## REST API
 
-All endpoints are under `/api/v1`. Authenticate with
+All endpoints are under `/api/v1` (see [API versioning](#api-versioning)). Authenticate with
 `Authorization: Bearer <api_key>` or `X-Api-Key: <api_key>`. Requests and
 responses are JSON. Errors look like `{"error": "...", "code": "..."}`.
 
@@ -233,6 +233,48 @@ Then link it to checks and press **Test**.
 Each alert includes the check name, its new status, the last ping time, and a
 link to the dashboard. A failed delivery is retried with exponential backoff,
 up to 5 attempts. It then counts as failed in the logs and in `/metrics`.
+
+A `webhook` channel receives this JSON (`event` is `"test"` for the **Test**
+button):
+
+```json
+{
+  "version": 1,
+  "event": "flip",
+  "check_id": "…",
+  "check_name": "nightly-backup",
+  "status": "down",
+  "previous_status": "up",
+  "at": "2026-12-02T03:40:00Z",
+  "last_ping_at": "2026-12-01T03:02:11Z",
+  "reason": "deadline missed",
+  "url": "https://ping.example.com/checks/…",
+  "text": "…"
+}
+```
+
+## API versioning
+
+Every contract that other programs depend on carries a version:
+
+| Contract | Version | Where |
+|---|---|---|
+| REST API | `v1` | in the URL: `/api/v1/…` |
+| Webhook payload | `1` | the `"version"` field |
+| Ping API | none | `/ping/…` follows Healthchecks' URLs, so existing clients keep working |
+
+`/healthz`, `/metrics` and the dashboard pages are not versioned APIs.
+
+Within a version, changes are only additive: new endpoints, new optional
+request fields, new response fields. Clients must ignore response fields they do
+not know. A breaking change (removing or renaming a field, changing its type or
+meaning, making an optional field required) gets a new version, `/api/v2` or
+`"version": 2`, served beside the old one. The old version stays for at least
+one more minor release; its deprecation is announced in `CHANGELOG.md`, and its
+responses then carry `Deprecation` and `Sunset` headers.
+
+The API version is separate from the release version (`0.1.0`, …): a new
+release can keep serving `/api/v1` unchanged.
 
 ## Durability trade-offs
 

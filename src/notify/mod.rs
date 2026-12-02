@@ -9,6 +9,13 @@
 
 pub mod dispatcher;
 
+/// Version of the webhook JSON payload, sent as its `"version"` field.
+///
+/// Receivers can rely on every field of a version staying the same. Adding a
+/// field is not a breaking change; removing, renaming or changing the meaning
+/// of one is, and bumps this number.
+pub const WEBHOOK_VERSION: u32 = 1;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -77,6 +84,7 @@ impl Notification {
 
     fn webhook_json(&self) -> serde_json::Value {
         json!({
+            "version": WEBHOOK_VERSION,
             "event": if self.is_test { "test" } else { "flip" },
             "check_id": self.check_id,
             "check_name": self.check_name,

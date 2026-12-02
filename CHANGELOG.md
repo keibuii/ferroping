@@ -21,6 +21,14 @@ All notable changes to this project are documented here. The format follows
 - **Operations**: `/healthz` (fails while database writes are failing) and
   `/metrics` (Prometheus).
 - **Retention**: keeps the last N pings and status changes per check.
+- **API versioning**: the REST API is mounted once under `/api/v1`, and webhook
+  JSON carries `"version": 1`. The compatibility policy is in the README.
+- **Hardening**: a 10 s header read timeout and a cap on open connections
+  (`max_connections`) on every listener, and a bounded shutdown drain; empty
+  `api_key`, `admin_password` and `secret_key` are refused at startup; a lock
+  file stops two instances from sharing one `data_dir`; if a background task
+  (writer, scheduler, dispatcher, retention) stops, the process exits non-zero
+  so its service manager restarts it.
 - **Packaging**: a static container image (scratch, 18.6 MB), release binaries
   for Linux (static musl, x86_64 and arm64), and examples for Docker Compose, Caddy, nginx and
   systemd.

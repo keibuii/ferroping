@@ -52,6 +52,7 @@ async fn webhook_posts_expected_json() {
     Mock::given(method("POST"))
         .and(path("/hook"))
         .and(body_partial_json(json!({
+            "version": 1,
             "event": "flip", "check_name": "backup-db", "status": "down",
             "previous_status": "up", "reason": "deadline missed"
         })))

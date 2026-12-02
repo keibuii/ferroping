@@ -107,7 +107,7 @@ state.
   whose `(n_pings, status)` changed since the last pass. It works per check through
   the `(check_seq, id)` index, 200 checks per transaction.
 
-**Shared logic.** `http/api/checks.rs` and `http/api/channels.rs` hold service
+**Shared logic.** `http/api/v1/checks.rs` and `http/api/v1/channels.rs` hold service
 functions used by both the REST API and the dashboard (`http/dashboard/`, askama
 templates in `templates/`, HTMX, static files embedded from `static/`). Changes made
 there update both the DB and the `Registry`/scheduler.
@@ -142,4 +142,9 @@ required: the `scratch` Docker image has no `/tmp`, and without it SQLite fails 
   Every module starts with a `//!` doc that says what it does and lists the
   "Rust concepts shown here". Keep that style in new modules. Comments explain *why*.
 - **Ping UUIDs are secrets.** Log them only through `model::mask_id`.
+- **Every public contract has a version.** REST routes live in `http/api/v1/`, are
+  written without the prefix and mounted once with `Router::nest(v1::PREFIX, …)`.
+  A breaking change goes into a new `v2` module beside v1, never into v1. Outbound
+  webhook JSON carries `"version"` (`notify::WEBHOOK_VERSION`). `/ping/…` stays
+  unversioned for Healthchecks compatibility. See "API versioning" in the README.
 - **Commits** follow Conventional Commits (`feat:`, `fix:`, `perf:`, `docs:`, `bench:`, …).
