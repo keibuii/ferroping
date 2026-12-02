@@ -323,3 +323,32 @@ async fn static_htmx_served() {
         .unwrap();
     assert_eq!(res.status(), 404);
 }
+
+#[tokio::test]
+async fn login_lockout_renders_page_with_429() {
+    let app = TestApp::spawn(|_| {}).await;
+    for _ in 0..10 {
+        let res = app
+            .client
+            .post(app.url("/login"))
+            .form(&[("password", "nope")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 401);
+    }
+    // The right password is refused too, with the login page, not JSON.
+    let res = app
+        .client
+        .post(app.url("/login"))
+        .form(&[("password", "admin-pass")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 429);
+    assert!(res.headers().get(SET_COOKIE).is_none());
+    assert!(res.headers().contains_key("retry-after"));
+    let body = res.text().await.unwrap();
+    assert!(body.contains("Too many attempts, try again in 15 minutes"));
+    assert!(body.contains("<form"));
+}

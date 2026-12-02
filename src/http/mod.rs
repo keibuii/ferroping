@@ -6,6 +6,7 @@ pub mod dashboard;
 pub mod error;
 pub mod ops;
 pub mod ping;
+pub mod rate_limit;
 
 use axum::Router;
 

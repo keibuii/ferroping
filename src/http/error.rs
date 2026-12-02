@@ -6,6 +6,7 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
@@ -31,6 +32,9 @@ pub enum ApiError {
     /// The write queue is full (the database is slow or failing); retry later.
     #[error("busy: the write queue is full, retry later")]
     Busy,
+    /// Too many wrong secrets from this IP; carries how long to wait.
+    #[error("too many failed attempts, retry later")]
+    TooManyAttempts(std::time::Duration),
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }
@@ -45,6 +49,7 @@ impl ApiError {
             ApiError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             ApiError::Upstream(_) => (StatusCode::BAD_GATEWAY, "notify_failed"),
             ApiError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            ApiError::TooManyAttempts(_) => (StatusCode::TOO_MANY_REQUESTS, "too_many_attempts"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }
@@ -56,11 +61,19 @@ impl IntoResponse for ApiError {
             tracing::error!(error = %format!("{e:#}"), "internal error");
         }
         let (status, code) = self.status_and_code();
-        (
+        let retry_after = match &self {
+            ApiError::TooManyAttempts(d) => Some(d.as_secs().max(1)),
+            _ => None,
+        };
+        let mut res = (
             status,
             Json(json!({ "error": self.to_string(), "code": code })),
         )
-            .into_response()
+            .into_response();
+        if let Some(secs) = retry_after {
+            res.headers_mut().insert(RETRY_AFTER, secs.into());
+        }
+        res
     }
 }
 

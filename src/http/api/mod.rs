@@ -6,18 +6,21 @@
 //! Rust concepts shown here:
 //! - `axum::middleware::from_fn_with_state`: a function that runs before
 //!   every handler of a router (here, the API key check).
-//! - `subtle::ConstantTimeEq`: comparing secrets without timing leaks.
+//! - Hashing both secrets before a constant-time compare, so neither timing
+//!   nor length leaks; a per-IP limiter locks out repeated failures.
 
 pub mod v1;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use subtle::ConstantTimeEq;
+use std::net::SocketAddr;
+use std::time::Instant;
 
 use super::error::ApiError;
+use super::rate_limit::{limiter_key, secrets_match};
 use crate::app::AppState;
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -46,12 +49,25 @@ async fn require_api_key(
     let Some(expected) = state.cfg.api_key.as_deref().filter(|k| !k.is_empty()) else {
         return Err(ApiError::ApiDisabled);
     };
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let ip = limiter_key(peer, req.headers(), &state.cfg.trusted_proxies);
+    // Before comparing: a locked IP is refused even with the right key.
+    state
+        .auth_failures
+        .check(ip, Instant::now())
+        .map_err(ApiError::TooManyAttempts)?;
+    // Hash-then-compare: constant time and independent of the key's length.
     let ok = presented_key(req.headers())
-        // Constant-time comparison: no timing hints about how much of the key matched.
-        .map(|k| bool::from(k.as_bytes().ct_eq(expected.as_bytes())))
+        .map(|k| secrets_match(k, expected))
         .unwrap_or(false);
     if !ok {
+        tracing::warn!(ip = %ip, "invalid API key");
+        state.auth_failures.fail(ip, Instant::now());
         return Err(ApiError::Unauthorized);
     }
+    state.auth_failures.succeed(ip);
     Ok(next.run(req).await)
 }

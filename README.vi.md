@@ -199,7 +199,11 @@ Thư mục [`examples/`](examples/) có:
 - **Đặt `FERROPING_BASE_URL`** là URL `https://` công khai. Cookie phiên sẽ
   được đánh dấu `Secure` khi URL này là https.
 - **Đặt `FERROPING_TRUSTED_PROXIES`** là địa chỉ của proxy, để IP client được
-  lưu là IP thật và không bị giả mạo.
+  lưu là IP thật và không bị giả mạo. Việc này cũng liên quan đến bảo mật: sau
+  10 lần nhập sai mật khẩu dashboard hoặc API key trong 15 phút, IP đó bị khóa 15
+  phút (HTTP 429, kể cả khi gửi đúng bí mật). Nếu không đặt `trusted_proxies`,
+  mọi client dùng chung IP của proxy, nên một kẻ tấn công có thể khóa tất cả mọi
+  người. `/ping/` không bị giới hạn kiểu này.
 - **Tắt hoặc lọc access log của proxy cho `/ping/`.** Khóa ping trong URL ping
   là bí mật: ai có nó đều gửi ping được. ferroping che khóa ping trong log của
   mình, nhưng proxy thì ghi lại đầy đủ mọi URL. `examples/nginx.conf` có sẵn

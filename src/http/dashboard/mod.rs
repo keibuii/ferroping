@@ -11,7 +11,11 @@
 pub mod auth;
 
 use askama::Template;
-use axum::extract::{Path, State};
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -28,6 +32,7 @@ use super::api::v1::checks::{
     delete_check, pause_check, update_check,
 };
 use super::error::ApiError;
+use super::rate_limit::limiter_key;
 use crate::app::AppState;
 use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
@@ -169,13 +174,38 @@ struct LoginForm {
 
 async fn login(
     State(state): State<AppState>,
+    parts: Parts,
     jar: PrivateCookieJar,
     Form(f): Form<LoginForm>,
 ) -> Response {
+    // `ConnectInfo` is absent over a Unix socket, hence the `Option`.
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let ip = limiter_key(peer, &parts.headers, &state.cfg.trusted_proxies);
+    // Before comparing: a locked IP is refused even with the right password.
+    if let Err(wait) = state.auth_failures.check(ip, Instant::now()) {
+        let minutes = wait.as_secs().div_ceil(60).max(1);
+        let mut res = render_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            &LoginPage {
+                enabled: state.cfg.admin_password.is_some(),
+                error: Some(format!(
+                    "Too many attempts, try again in {minutes} minutes."
+                )),
+            },
+        );
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, wait.as_secs().max(1).into());
+        return res;
+    }
     if password_ok(&state.cfg, &f.password) {
+        state.auth_failures.succeed(ip);
         (start_session(&state, jar), Redirect::to("/")).into_response()
     } else {
-        tracing::warn!("failed dashboard login");
+        tracing::warn!(ip = %ip, "failed dashboard login");
+        state.auth_failures.fail(ip, Instant::now());
         render_status(
             StatusCode::UNAUTHORIZED,
             &LoginPage {

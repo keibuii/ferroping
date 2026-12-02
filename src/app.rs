@@ -48,6 +48,8 @@ pub struct AppState {
     /// once could interleave and leave the database and the registry holding
     /// different configs. Admin traffic is low, so one lock costs nothing.
     pub config_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Wrong dashboard passwords and API keys, per client IP.
+    pub auth_failures: Arc<crate::http::rate_limit::FailureLimiter>,
 }
 
 /// Test hook: `Paused` keeps the writer queue but never drains it.
@@ -241,6 +243,7 @@ pub async fn build_with(
         http: http_client,
         cookie_key,
         config_lock: Arc::new(tokio::sync::Mutex::new(())),
+        auth_failures: Default::default(),
     };
     let dispatcher = spawn_dispatcher(
         Dispatcher {
@@ -265,6 +268,7 @@ pub async fn build_with(
         state.clock.clone(),
         state.registry.clone(),
         state.metrics.clone(),
+        state.auth_failures.clone(),
     );
     let router = http::router(state.clone());
     let background = Background {

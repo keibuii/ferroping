@@ -623,3 +623,54 @@ async fn api_is_served_only_under_its_version_prefix() {
     assert_eq!(get("/api/v2/checks").await.unwrap().status(), 404);
     assert_eq!(get("/api/checks").await.unwrap().status(), 404);
 }
+
+async fn get_checks(app: &TestApp, key: &str, xff: Option<&str>) -> reqwest::Response {
+    let mut req = app.client.get(app.url("/api/v1/checks")).bearer_auth(key);
+    if let Some(x) = xff {
+        req = req.header("X-Forwarded-For", x);
+    }
+    req.send().await.unwrap()
+}
+
+#[tokio::test]
+async fn api_key_lockout() {
+    let app = TestApp::spawn(|_| {}).await;
+    for _ in 0..10 {
+        assert_eq!(get_checks(&app, "wrong", None).await.status(), 401);
+    }
+    // Locked: even the right key is refused.
+    let res = get_checks(&app, KEY, None).await;
+    assert_eq!(res.status(), 429);
+    assert!(res.headers().contains_key("retry-after"));
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["code"], "too_many_attempts");
+}
+
+#[tokio::test]
+async fn lockout_is_per_ip_and_spares_pings() {
+    let app = TestApp::spawn(|c| c.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()]).await;
+    let id = app.create_check(60, 60).await;
+    let key = app.ping_key(id);
+    for _ in 0..10 {
+        let r = get_checks(&app, "wrong", Some("203.0.113.7")).await;
+        assert_eq!(r.status(), 401);
+    }
+    assert_eq!(
+        get_checks(&app, KEY, Some("203.0.113.7")).await.status(),
+        429
+    );
+    // A different client behind the same proxy is unaffected.
+    assert_eq!(
+        get_checks(&app, KEY, Some("203.0.113.8")).await.status(),
+        200
+    );
+    // The locked IP can still ping: the limiter is not on that path.
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{key}")))
+        .header("X-Forwarded-For", "203.0.113.7")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+}

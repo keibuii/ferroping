@@ -128,6 +128,7 @@ pub fn spawn_retention(
     clock: Arc<dyn Clock>,
     registry: Arc<Registry>,
     metrics: Arc<Metrics>,
+    auth_failures: Arc<crate::http::rate_limit::FailureLimiter>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(cfg.interval);
@@ -135,6 +136,8 @@ pub fn spawn_retention(
         let mut seen = HashMap::new();
         loop {
             tick.tick().await;
+            // Cheap; keeps the login/API-key failure map from growing forever.
+            auth_failures.prune(std::time::Instant::now());
             let current = registry
                 .list()
                 .into_iter()

@@ -12,7 +12,6 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::PrivateCookieJar;
 use axum_extra::extract::cookie::{Cookie, Key, SameSite};
 use base64::Engine;
-use subtle::ConstantTimeEq;
 
 use crate::app::AppState;
 use crate::config::Config;
@@ -75,7 +74,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn password_ok(cfg: &Config, given: &str) -> bool {
     match cfg.admin_password.as_deref() {
         Some(expected) if !expected.is_empty() => {
-            given.as_bytes().ct_eq(expected.as_bytes()).into()
+            crate::http::rate_limit::secrets_match(given, expected)
         }
         _ => false,
     }
