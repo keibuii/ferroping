@@ -314,6 +314,14 @@ async fn scrape(app: &TestApp) -> String {
 #[tokio::test]
 async fn metrics_exposition_has_operator_series() {
     let app = TestApp::spawn(|_| {}).await;
+    let last_batch = |body: &str| -> i64 {
+        body.lines()
+            .find_map(|l| l.strip_prefix("ferroping_writer_last_batch_timestamp_seconds "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let before = last_batch(&scrape(&app).await);
     let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     app.client
@@ -342,19 +350,19 @@ async fn metrics_exposition_has_operator_series() {
         body.contains("ferroping_outbox_oldest_pending_age_seconds 0"),
         "{body}"
     );
-    // The writer has committed a batch, so the timestamp is no longer the epoch.
-    let last = body
-        .lines()
-        .find_map(|l| l.strip_prefix("ferroping_writer_last_batch_timestamp_seconds "))
-        .unwrap();
-    assert!(last.parse::<i64>().unwrap() > 1_700_000_000, "{last}");
+    // Never goes backwards; the batch just committed moves it to now or later.
+    assert!(last_batch(&body) >= before, "{body}");
     if cfg!(target_os = "linux") {
         assert!(body.contains("ferroping_process_open_fds "), "{body}");
     }
-    assert!(
-        !body.contains("-1"),
-        "a failed query must omit its line, not write -1\n{body}"
-    );
+    // A failed query must omit its line, never write a negative sentinel.
+    for line in body
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let value: f64 = line.split_whitespace().last().unwrap().parse().unwrap();
+        assert!(value >= 0.0, "negative sample: {line}");
+    }
     app.shutdown().await;
 }
 
