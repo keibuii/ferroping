@@ -39,9 +39,16 @@ async fn start(
     state.registry.insert(check);
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        serve(router, mode, redirect, 100, async {
-            let _ = rx.await;
-        })
+        serve(
+            router,
+            mode,
+            redirect,
+            100,
+            async {
+                let _ = rx.await;
+            },
+            || {},
+        )
         .await
         .unwrap();
     });
@@ -78,9 +85,16 @@ async fn unix_socket_refuses_to_delete_regular_file() {
     let path = dir.path().join("important.txt");
     std::fs::write(&path, b"keep me").unwrap();
     let router = axum::Router::new();
-    let err = serve(router, ListenMode::Unix(path.clone()), None, 100, async {})
-        .await
-        .unwrap_err();
+    let err = serve(
+        router,
+        ListenMode::Unix(path.clone()),
+        None,
+        100,
+        async {},
+        || {},
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("not a socket"), "{err}");
     assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
 }

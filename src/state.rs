@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 
+use crate::metrics::Impairment;
 use crate::model::{Check, CheckId, Flip, PingKey, PingKind, Status};
 use crate::schedule::{deadline, is_running};
 
@@ -171,18 +172,14 @@ pub fn on_ping(check: &mut Check, input: PingInput) -> PingOutcome {
 
 /// Mark the check down if its deadline has passed. Returns the flip, if any.
 ///
-/// `impaired_at` is the last time ferroping itself could not see pings
-/// (startup, failing writer, full queue, wall-clock jump). Until one grace
-/// period after it, the flip is held back: the job may have pinged into the
-/// void, and a false DOWN storm is worse than a late real alert. A check
-/// already Down has no deadline, so a restart never alerts for it again.
-pub fn on_deadline(
-    check: &mut Check,
-    now: DateTime<Utc>,
-    impaired_at: DateTime<Utc>,
-) -> Option<Flip> {
+/// `impaired` is the current episode in which ferroping itself could not see
+/// pings (startup, failing writer, full queue, wall-clock jump). The flip is
+/// held back until `hold_end`: the job may have pinged into the void, and a
+/// false DOWN storm is worse than a slightly late real alert. A check already
+/// Down has no deadline, so a restart never alerts for it again.
+pub fn on_deadline(check: &mut Check, now: DateTime<Utc>, impaired: Impairment) -> Option<Flip> {
     let due = deadline(check)?;
-    if now < due || now < impaired_at + check.grace {
+    if now < due || now < hold_end(due, check.grace, impaired) {
         return None;
     }
     let reason = if is_running(check) {
@@ -191,6 +188,16 @@ pub fn on_deadline(
         "deadline missed"
     };
     transition(check, Status::Down, now, reason.to_string())
+}
+
+/// When a flip that came due at `due` may happen, given an impairment
+/// episode: one grace after the last impairment, but never later than one
+/// grace after max(due, episode start). The second bound keeps the promise
+/// "at most one grace late" even if impairments never stop (say, a job that
+/// keeps hitting a full queue). With no impairment (the epoch) it is `due`
+/// or earlier, so nothing is held.
+fn hold_end(due: DateTime<Utc>, grace: chrono::Duration, impaired: Impairment) -> DateTime<Utc> {
+    (impaired.at + grace).min(due.max(impaired.since) + grace)
 }
 
 /// Suspend monitoring until the next ping.
@@ -279,9 +286,9 @@ impl Registry {
         &self,
         id: &CheckId,
         now: DateTime<Utc>,
-        impaired_at: DateTime<Utc>,
+        impaired: Impairment,
     ) -> Option<(Flip, RuntimeSnapshot)> {
-        self.expire_then(id, now, impaired_at, |f, s| (f, s))
+        self.expire_then(id, now, impaired, |f, s| (f, s))
     }
 
     /// Mark the check down if due; `then` runs under the lock with the flip.
@@ -289,12 +296,12 @@ impl Registry {
         &self,
         id: &CheckId,
         now: DateTime<Utc>,
-        impaired_at: DateTime<Utc>,
+        impaired: Impairment,
         then: impl FnOnce(Flip, RuntimeSnapshot) -> R,
     ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
         let check = entry.value_mut();
-        let flip = on_deadline(check, now, impaired_at)?;
+        let flip = on_deadline(check, now, impaired)?;
         Some(then(flip, RuntimeSnapshot::from(&*check)))
     }
 
@@ -322,10 +329,12 @@ impl Registry {
         Some(entry.value().clone())
     }
 
-    /// When a DOWN flip held back by an impairment at `impaired_at` may happen:
-    /// one grace period later (see `on_deadline`).
-    pub fn resume_at(&self, id: &CheckId, impaired_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        self.checks.get(id).map(|c| impaired_at + c.grace)
+    /// When a DOWN flip held back by the `impaired` episode may happen (see
+    /// `on_deadline`). `None` if the check is gone or has no deadline.
+    pub fn resume_at(&self, id: &CheckId, impaired: Impairment) -> Option<DateTime<Utc>> {
+        let c = self.checks.get(id)?;
+        let due = deadline(c.value())?;
+        Some(hold_end(due, c.grace, impaired))
     }
 
     pub fn deadline_of(&self, id: &CheckId) -> Option<DateTime<Utc>> {
@@ -355,8 +364,13 @@ mod tests {
     }
 
     /// "Never impaired": the epoch, so no hold applies.
-    fn never() -> DateTime<Utc> {
-        DateTime::<Utc>::default()
+    fn never() -> Impairment {
+        Impairment::default()
+    }
+
+    /// One impairment episode from `since` to `at`.
+    fn episode(since: DateTime<Utc>, at: DateTime<Utc>) -> Impairment {
+        Impairment { since, at }
     }
 
     fn check(status: Status) -> Check {
@@ -548,22 +562,43 @@ mod tests {
     fn on_deadline_holds_for_one_grace_after_impairment() {
         let mut c = check(Status::Up);
         c.last_ping_at = Some(t0()); // due at t0 + 1h + 60s
-        let impaired = t0() + Duration::hours(2);
-        let held = impaired + Duration::seconds(59);
+        let t = t0() + Duration::hours(2);
+        let impaired = episode(t, t);
+        let held = t + Duration::seconds(59);
         assert!(on_deadline(&mut c, held, impaired).is_none());
         assert_eq!(c.status, Status::Up);
-        let f = on_deadline(&mut c, impaired + Duration::seconds(60), impaired).unwrap();
+        let f = on_deadline(&mut c, t + Duration::seconds(60), impaired).unwrap();
         assert_eq!((f.from, f.to), (Status::Up, Status::Down));
     }
 
+    /// An episode that keeps going (the last impairment is always recent) does
+    /// not hold a flip past one grace after max(deadline, episode start).
     #[test]
-    fn resume_at_is_impairment_plus_grace() {
+    fn on_deadline_hold_is_capped_by_the_episode() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0()); // due at t0 + 1h + 60s
+        let due = t0() + Duration::seconds(3660);
+        let start = t0() + Duration::seconds(3600); // episode began before due
+        let now = due + Duration::seconds(60);
+        let ongoing = episode(start, now); // impaired right now, too
+        assert!(on_deadline(&mut c, now - Duration::seconds(1), ongoing).is_none());
+        assert!(on_deadline(&mut c, now, ongoing).is_some());
+    }
+
+    #[test]
+    fn resume_at_is_the_end_of_the_hold() {
         let r = Registry::new();
-        let c = check(Status::Up);
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0() - Duration::hours(2)); // due t0 - 1h + 60s
         let id = c.id;
         r.insert(c);
-        assert_eq!(r.resume_at(&id, t0()), Some(t0() + Duration::seconds(60)));
-        assert_eq!(r.resume_at(&uuid::Uuid::new_v4(), t0()), None);
+        let g = Duration::seconds(60);
+        // A restart at t0: one grace after it.
+        assert_eq!(r.resume_at(&id, episode(t0(), t0())), Some(t0() + g));
+        // A long episode, still going at t0 + 10 min: capped at start + grace.
+        let long = episode(t0(), t0() + Duration::minutes(10));
+        assert_eq!(r.resume_at(&id, long), Some(t0() + g));
+        assert_eq!(r.resume_at(&uuid::Uuid::new_v4(), long), None);
     }
 
     #[test]

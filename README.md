@@ -108,10 +108,12 @@ These follow Healthchecks:
 **Difference from Healthchecks: no false DOWN storm after ferroping was impaired.**
 After a restart, a failing database write, a full ping queue (pings answered 503) or a
 wall-clock jump, ferroping may have missed pings that were sent. It then holds new
-`up` → `down` changes until one *grace* period after the impairment ended; a ping in
-that window cancels the change. The trade-off: after any impairment, detection of a real
-outage is delayed by up to one grace period. A check that was already `down` stays
-`down` across a restart and is not alerted again.
+`up` → `down` changes for one *grace* period after the impairment, and a ping in that
+window cancels the change. Impairments less than 5 minutes apart form one episode, and the
+hold never runs past one grace after the later of the check's deadline and the episode's
+start, so even endless 503s cannot silence alerts. The trade-off: after ferroping was
+impaired, a real outage is reported at most one grace period late. A check that was
+already `down` stays `down` across a restart and is not alerted again.
 
 ### Migrating from Healthchecks
 

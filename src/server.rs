@@ -105,12 +105,16 @@ impl ListenMode {
 ///
 /// At most `max_connections` connections are open at once; past that, new
 /// clients wait in the kernel's accept queue.
+///
+/// `on_listening` runs once, right after the main listener is bound, i.e.
+/// from the moment clients can reach us.
 pub async fn serve(
     router: Router,
     mode: ListenMode,
     redirect: Option<SocketAddr>,
     max_connections: usize,
     shutdown: impl Future<Output = ()> + Send + 'static,
+    on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
     // Fan the single shutdown future out to every listener.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -122,13 +126,17 @@ pub async fn serve(
     let redirect_task = redirect.map(|addr| tokio::spawn(serve_redirect(addr, stop_rx.clone())));
 
     let result = match mode {
-        ListenMode::Tcp(addr) => serve_tcp(router, addr, stop_rx, max_connections).await,
-        ListenMode::Unix(path) => serve_unix(router, path, stop_rx, max_connections).await,
+        ListenMode::Tcp(addr) => {
+            serve_tcp(router, addr, stop_rx, max_connections, on_listening).await
+        }
+        ListenMode::Unix(path) => {
+            serve_unix(router, path, stop_rx, max_connections, on_listening).await
+        }
         #[cfg(feature = "tls")]
         ListenMode::TlsFiles { addr, cert, key } => {
             let config = tls::config_from_files(&cert, &key)?;
             let source = tls::Source::Static(config);
-            tls::serve(router, addr, source, stop_rx, max_connections).await
+            tls::serve(router, addr, source, stop_rx, max_connections, on_listening).await
         }
         #[cfg(feature = "tls")]
         ListenMode::Acme {
@@ -139,7 +147,7 @@ pub async fn serve(
             cache_dir,
         } => {
             let source = tls::acme_source(domains, email, staging, cache_dir);
-            tls::serve(router, addr, source, stop_rx, max_connections).await
+            tls::serve(router, addr, source, stop_rx, max_connections, on_listening).await
         }
         #[cfg(not(feature = "tls"))]
         ListenMode::TlsFiles { .. } | ListenMode::Acme { .. } => {
@@ -310,11 +318,13 @@ async fn serve_tcp(
     addr: SocketAddr,
     stop: tokio::sync::watch::Receiver<bool>,
     max_connections: usize,
+    on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
     tracing::info!(%addr, "listening (http)");
+    on_listening();
     serve_listener(listener, router, stop, max_connections, |io, _| async {
         Some((io, false))
     })
@@ -327,6 +337,7 @@ async fn serve_unix(
     path: PathBuf,
     stop: tokio::sync::watch::Receiver<bool>,
     max_connections: usize,
+    on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::FileTypeExt;
     // A socket file left by a previous run blocks `bind`; remove it, but never
@@ -344,6 +355,7 @@ async fn serve_unix(
     let listener = tokio::net::UnixListener::bind(&path)
         .with_context(|| format!("binding {}", path.display()))?;
     tracing::info!(path = %path.display(), "listening (unix socket)");
+    on_listening();
     // No peer address over a unix socket: the proxy's X-Forwarded-For is the
     // only source, so `trusted_proxies` should include the proxy.
     let served = serve_listener(listener, router, stop, max_connections, |io, _| async {
@@ -360,6 +372,7 @@ async fn serve_unix(
     _path: PathBuf,
     _stop: tokio::sync::watch::Receiver<bool>,
     _max_connections: usize,
+    _on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
     bail!("unix sockets are not supported on this platform")
 }
@@ -504,11 +517,13 @@ mod tls {
         source: Source,
         stop: tokio::sync::watch::Receiver<bool>,
         max_connections: usize,
+        on_listening: impl FnOnce(),
     ) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding {addr}"))?;
         tracing::info!(%addr, "listening (https)");
+        on_listening();
         let source = Arc::new(source);
         super::serve_listener(listener, router, stop, max_connections, move |tcp, peer| {
             let source = source.clone();

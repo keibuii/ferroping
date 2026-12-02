@@ -334,7 +334,11 @@ pub async fn run_until(
         }
     };
     let max_connections = state.cfg.max_connections;
-    let server = crate::server::serve(router, mode, redirect, max_connections, stop);
+    // Build time already counted as an impairment, but binding (or loading
+    // TLS files) can be slow: restart the hold from when pings can arrive.
+    let (metrics, clock) = (state.metrics.clone(), state.clock.clone());
+    let on_listening = move || metrics.start_episode(clock.now());
+    let server = crate::server::serve(router, mode, redirect, max_connections, stop, on_listening);
     tokio::pin!(server);
     let mut died = None;
     let served = tokio::select! {
@@ -428,6 +432,34 @@ mod tests {
         assert_eq!(name, "doomed");
         assert!(how.unwrap_err().is_panic());
         background.shutdown(state).await; // must not poll the finished handle again
+    }
+
+    /// The restart hold starts when the server can actually be reached, not
+    /// when the state was built: a slow bind must not eat the hold.
+    #[tokio::test]
+    async fn listening_starts_a_new_impairment_episode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, background) = test_app(&dir).await;
+        let built = state.metrics.impairment();
+        assert!(built.since > chrono::DateTime::<chrono::Utc>::default());
+        tokio::time::sleep(Duration::from_millis(20)).await; // a "slow bind"
+        let metrics = state.metrics.clone();
+        let mode = ListenMode::Tcp("127.0.0.1:0".parse().unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            let _ = stop_rx.await;
+        };
+        let server = tokio::spawn(run_until(router, state, background, mode, None, stop));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while metrics.impairment().since == built.since {
+            assert!(tokio::time::Instant::now() < deadline, "no mark at listen");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let listening = metrics.impairment();
+        assert!(listening.since >= built.since + chrono::Duration::milliseconds(20));
+        assert_eq!(listening.at, listening.since);
+        stop_tx.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     /// A background task that dies must stop the server and make `run` fail,

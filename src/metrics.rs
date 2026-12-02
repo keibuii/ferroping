@@ -5,12 +5,26 @@
 //!
 //! Rust concepts shown here:
 //! - Atomics (`AtomicU64`, `AtomicI64`) shared through `Arc` without a lock.
-//! - `fetch_max`: an atomic "keep the larger value", so concurrent writers can
-//!   never move a timestamp backwards.
+//! - A `Mutex<()>` guarding a *pair* of atomics: each atomic alone is
+//!   race-free, but "update both or neither" needs a lock. It is only taken
+//!   on cold paths, after a lock-free check filters out the common case.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+
+/// Impairments closer together than this belong to one episode. A quieter
+/// gap ends the episode, and the next impairment starts a new one.
+pub const EPISODE_GAP: TimeDelta = TimeDelta::minutes(5);
+
+/// The current impairment episode: when it started and when it was last
+/// seen. Both are the epoch if ferroping was never impaired.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Impairment {
+    pub since: DateTime<Utc>,
+    pub at: DateTime<Utc>,
+}
 
 /// Cron evaluations that failed at runtime. A process-wide static because
 /// `schedule::deadline` is a pure function with no `Metrics` handle.
@@ -41,24 +55,76 @@ pub struct Metrics {
     pub merge_failing: std::sync::atomic::AtomicBool,
     /// The latest moment (Unix milliseconds) at which ferroping itself could
     /// not observe pings: startup, a failing writer, a full ping queue, or a
-    /// wall-clock jump. New DOWN flips are held until one grace period after
-    /// it (see `state::on_deadline`). 0 (the epoch) means "never".
+    /// wall-clock jump. New DOWN flips are held around it (see
+    /// `state::on_deadline`). 0 (the epoch) means "never".
     pub impaired_at_ms: AtomicI64,
+    /// Start (Unix milliseconds) of the episode `impaired_at_ms` belongs to.
+    /// It caps the hold, so endless impairments cannot suppress alerts.
+    pub impaired_since_ms: AtomicI64,
+    /// Serialises updates of the two fields above, and reads of the pair.
+    impairment_lock: Mutex<()>,
 }
 
 impl Metrics {
     /// Record that ferroping was impaired at `at`. Keeps the latest time, so a
-    /// late caller with an older timestamp cannot shorten a hold.
+    /// late caller with an older timestamp cannot shorten a hold. Starts a new
+    /// episode if the previous impairment is more than `EPISODE_GAP` ago.
     pub fn note_impaired(&self, at: DateTime<Utc>) {
-        self.impaired_at_ms
-            .fetch_max(at.timestamp_millis(), Ordering::Relaxed);
+        let ms = at.timestamp_millis();
+        // Lock-free fast path: during a 503 storm most calls carry a time
+        // already recorded (same millisecond), and must not queue on the lock.
+        if ms <= self.impaired_at_ms.load(Ordering::Relaxed) {
+            return;
+        }
+        // Two fields must change together, which one atomic cannot express
+        // (a CAS loop over both would need them packed into one word). The
+        // lock is held for two loads and two stores.
+        let _guard = self.lock();
+        let current = self.impaired_at_ms.load(Ordering::Relaxed);
+        if ms <= current {
+            return; // someone recorded a later time meanwhile
+        }
+        if ms - current > EPISODE_GAP.num_milliseconds() {
+            self.impaired_since_ms.store(ms, Ordering::Relaxed);
+        }
+        self.impaired_at_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Start a new episode at `at` regardless of the gap. Used when the server
+    /// starts accepting: until then nobody could reach us at all, so the time
+    /// spent building and binding must not count against the hold.
+    pub fn start_episode(&self, at: DateTime<Utc>) {
+        let ms = at.timestamp_millis();
+        let _guard = self.lock();
+        self.impaired_since_ms.store(ms, Ordering::Relaxed);
+        self.impaired_at_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// The current episode, read consistently (both fields under the lock).
+    pub fn impairment(&self) -> Impairment {
+        let _guard = self.lock();
+        Impairment {
+            since: from_ms(self.impaired_since_ms.load(Ordering::Relaxed)),
+            at: from_ms(self.impaired_at_ms.load(Ordering::Relaxed)),
+        }
     }
 
     /// The last impairment time (the epoch if there was none).
     pub fn impaired_at(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(self.impaired_at_ms.load(Ordering::Relaxed))
-            .unwrap_or_default()
+        from_ms(self.impaired_at_ms.load(Ordering::Relaxed))
     }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        // The guarded data is `()`: a panic elsewhere cannot leave it broken,
+        // so a poisoned lock is safe to reuse.
+        self.impairment_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn from_ms(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms).unwrap_or_default()
 }
 
 /// Index of a ping kind in `Metrics::pings_by_kind`.
@@ -100,5 +166,46 @@ mod tests {
         m.note_impaired(t);
         m.note_impaired(t - chrono::Duration::seconds(5));
         assert_eq!(m.impaired_at(), t);
+    }
+
+    #[test]
+    fn new_episode_after_gap() {
+        let m = Metrics::default();
+        let t = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        m.note_impaired(t);
+        let later = t + chrono::Duration::minutes(4);
+        m.note_impaired(later); // within EPISODE_GAP: same episode
+        assert_eq!(
+            m.impairment(),
+            Impairment {
+                since: t,
+                at: later
+            }
+        );
+        let next = later + EPISODE_GAP + chrono::Duration::seconds(1);
+        m.note_impaired(next); // after a quiet gap: a new episode
+        assert_eq!(
+            m.impairment(),
+            Impairment {
+                since: next,
+                at: next
+            }
+        );
+    }
+
+    #[test]
+    fn start_episode_resets_the_start() {
+        let m = Metrics::default();
+        let t = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        m.note_impaired(t);
+        let listening = t + chrono::Duration::seconds(5);
+        m.start_episode(listening);
+        assert_eq!(
+            m.impairment(),
+            Impairment {
+                since: listening,
+                at: listening
+            }
+        );
     }
 }

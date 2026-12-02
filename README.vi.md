@@ -107,10 +107,13 @@ Giống Healthchecks:
 **Khác Healthchecks: không có cơn bão báo DOWN giả sau khi chính ferroping gặp sự cố.**
 Sau khi khởi động lại, khi ghi database thất bại, khi hàng đợi ping đầy (ping bị trả 503)
 hoặc khi đồng hồ hệ thống nhảy, ferroping có thể đã bỏ lỡ những ping được gửi tới. Khi đó
-nó hoãn các lần chuyển `up` → `down` mới cho đến một khoảng *ân hạn* sau khi sự cố kết
-thúc; một ping đến trong khoảng đó sẽ hủy lần chuyển. Đánh đổi: sau mỗi sự cố, việc phát
-hiện một sự cố thật bị trễ tối đa một khoảng ân hạn. Check đã `down` từ trước vẫn giữ
-`down` sau khi khởi động lại và không bị báo lại.
+nó hoãn các lần chuyển `up` → `down` mới thêm một khoảng *ân hạn* sau sự cố; một ping đến
+trong khoảng đó sẽ hủy lần chuyển. Các sự cố cách nhau dưới 5 phút được gộp thành một đợt,
+và việc hoãn không bao giờ kéo dài quá một khoảng ân hạn tính từ thời điểm muộn hơn giữa
+hạn chót của check và lúc đợt sự cố bắt đầu, nên kể cả 503 liên tục cũng không thể chặn
+cảnh báo. Đánh đổi: sau khi ferroping gặp sự cố, một sự cố thật được báo trễ tối đa một
+khoảng ân hạn. Check đã `down` từ trước vẫn giữ `down` sau khi khởi động lại và không bị
+báo lại.
 
 ### Chuyển từ Healthchecks sang
 

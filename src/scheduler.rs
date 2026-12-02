@@ -10,9 +10,9 @@
 //! config change). After expiring a check, the scheduler re-reads its deadline
 //! itself, because a ping may have arrived while it waited for a writer slot.
 //!
-//! After ferroping itself was impaired (see `Metrics::impaired_at`), a due
-//! check is not flipped until one grace period later; the scheduler pushes it
-//! back at that time instead. It also notices wall-clock jumps by comparing
+//! After ferroping itself was impaired (see `Metrics::impairment`), a due
+//! check is not flipped until the hold ends (at most one grace late, see
+//! `state::on_deadline`); the scheduler pushes it back at that time instead. It also notices wall-clock jumps by comparing
 //! wall time with tokio's monotonic `Instant`, and counts them as impairments.
 //!
 //! Rust concepts shown here:
@@ -163,7 +163,7 @@ pub fn spawn_scheduler(
                             // the hold ends; a ping before then wins, because
                             // the pop above sees the later deadline.
                             Some(_) => {
-                                if let Some(at) = registry.resume_at(&id, metrics.impaired_at()) {
+                                if let Some(at) = registry.resume_at(&id, metrics.impairment()) {
                                     queue.push(id, at);
                                 }
                             }
@@ -231,7 +231,7 @@ pub(crate) async fn expire_due(
     let Ok(permit) = writer_tx.reserve().await else {
         return false;
     };
-    registry.expire_then(id, now, metrics.impaired_at(), |flip, snapshot| {
+    registry.expire_then(id, now, metrics.impairment(), |flip, snapshot| {
         tracing::info!(check = %id, reason = %flip.reason, "check is down");
         permit.send(WriteEvent::Flip { flip, snapshot });
     });
@@ -559,6 +559,36 @@ mod tests {
         tokio::time::advance(Duration::from_secs(61)).await; // t0 + 76s
         settle().await;
         expect_down(h.rx.try_recv().expect("check must still be scheduled"));
+    }
+
+    /// Impairments that never stop (a 503 every 10 s, say from one job
+    /// looping on its ping URL) must not suppress alerts forever: a check
+    /// flips at most one grace after max(its deadline, the episode start).
+    #[tokio::test(start_paused = true)]
+    async fn continuous_503s_delay_a_flip_by_at_most_one_grace() {
+        let mut h = harness();
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(30), Status::Up);
+        c.last_ping_at = Some(t0()); // due at t0 + 90s
+        let id = c.id;
+        h.registry.insert(c);
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        h.metrics.note_impaired(h.clock.now()); // the episode starts at t0
+        let mut flipped_at = None;
+        for s in 1..=200 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle().await;
+            if s % 10 == 0 {
+                h.metrics.note_impaired(h.clock.now());
+            }
+            if let Ok(ev) = h.rx.try_recv() {
+                let f = expect_down(ev);
+                flipped_at = Some(h.clock.now());
+                assert_eq!(f.at, h.clock.now());
+                break;
+            }
+        }
+        // max(t0 + 90s, t0) + 30s grace.
+        assert_eq!(flipped_at, Some(t0() + CDuration::seconds(120)));
     }
 
     /// RF-2: a check that was already down before the restart already sent its
