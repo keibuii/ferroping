@@ -266,7 +266,12 @@ async fn outbox_due_respects_state_and_time() {
     insert_outbox(&pool, flip, ch.id, "pending", t0() + Duration::seconds(30)).await;
     insert_outbox(&pool, flip, ch.id, "sent", t0() - Duration::seconds(1)).await;
 
-    let items = outbox::due(&pool, t0(), 100).await.unwrap();
+    let items: Vec<_> = outbox::due(&pool, t0(), 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].id, due);
     assert_eq!(items[0].check_name, "backup");
@@ -303,7 +308,7 @@ async fn mark_retry_then_failed() {
     let again = outbox::due(&pool, t0() + Duration::seconds(10), 10)
         .await
         .unwrap();
-    assert_eq!(again[0].attempts, 1);
+    assert_eq!(again[0].as_ref().unwrap().attempts, 1);
 
     outbox::mark_failed(&pool, id, 5, "still boom", t0())
         .await

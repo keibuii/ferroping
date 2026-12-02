@@ -5,7 +5,7 @@
 use chrono::{DateTime, Utc};
 
 use super::channels::{ChannelRow, row_to_channel};
-use super::{DbResult, SqlitePool, opt_ts, parse_enum, parse_ts, parse_uuid, ts};
+use super::{DbError, DbResult, SqlitePool, opt_ts, parse_enum, parse_ts, parse_uuid, ts};
 use crate::model::Flip;
 
 /// A notification waiting to be sent, joined with everything needed to send it.
@@ -19,11 +19,28 @@ pub struct OutboxItem {
     pub channel: ChannelRow,
 }
 
+/// A due row that could not be decoded (a corrupt flip, check or channel).
+/// Only its id is known for sure, so the caller can still mark it failed.
+#[derive(Debug)]
+pub struct BadRow {
+    pub id: i64,
+    pub error: DbError,
+}
+
 /// Pending rows whose `next_attempt_at <= now`, oldest first.
-pub async fn due(pool: &SqlitePool, now: DateTime<Utc>, limit: u32) -> DbResult<Vec<OutboxItem>> {
+///
+/// Each row is decoded on its own: one corrupt row comes back as `Err(BadRow)`
+/// and the others stay usable. (Collecting into one `Result` would make a
+/// single bad row hide every alert behind it.) The outer `Result` is only for
+/// the query itself failing.
+pub async fn due(
+    pool: &SqlitePool,
+    now: DateTime<Utc>,
+    limit: u32,
+) -> DbResult<Vec<Result<OutboxItem, BadRow>>> {
     let now = ts(now);
     let limit = i64::from(limit);
-    sqlx::query!(
+    Ok(sqlx::query!(
         r#"SELECT o.id AS "id!", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,
                   c.name AS check_name, c.last_ping_at,
                   ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at
@@ -41,22 +58,33 @@ pub async fn due(pool: &SqlitePool, now: DateTime<Utc>, limit: u32) -> DbResult<
     .await?
     .into_iter()
     .map(|r| {
-        Ok(OutboxItem {
-            id: r.id,
-            attempts: r.attempts,
-            flip: Flip {
-                check_id: parse_uuid(&r.check_id)?,
-                from: parse_enum(&r.from_status)?,
-                to: parse_enum(&r.to_status)?,
-                at: parse_ts(&r.at)?,
-                reason: r.reason,
-            },
-            check_name: r.check_name,
-            last_ping_at: opt_ts(r.last_ping_at)?,
-            channel: row_to_channel(&r.channel_id, r.channel_name, &r.kind, &r.config, &r.channel_created_at)?,
-        })
+        let id = r.id;
+        // An inner closure lets `?` bail out of this one row only.
+        (|| -> DbResult<OutboxItem> {
+            Ok(OutboxItem {
+                id,
+                attempts: r.attempts,
+                flip: Flip {
+                    check_id: parse_uuid(&r.check_id)?,
+                    from: parse_enum(&r.from_status)?,
+                    to: parse_enum(&r.to_status)?,
+                    at: parse_ts(&r.at)?,
+                    reason: r.reason,
+                },
+                check_name: r.check_name,
+                last_ping_at: opt_ts(r.last_ping_at)?,
+                channel: row_to_channel(
+                    &r.channel_id,
+                    r.channel_name,
+                    &r.kind,
+                    &r.config,
+                    &r.channel_created_at,
+                )?,
+            })
+        })()
+        .map_err(|error| BadRow { id, error })
     })
-    .collect()
+    .collect())
 }
 
 pub async fn mark_sent(pool: &SqlitePool, id: i64, now: DateTime<Utc>) -> DbResult<()> {

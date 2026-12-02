@@ -57,6 +57,24 @@ impl Dispatcher {
         let limit = Arc::new(Semaphore::new(CONCURRENCY));
         let mut sends = JoinSet::new();
         for item in items {
+            let item = match item {
+                Ok(item) => item,
+                Err(bad) => {
+                    // Retrying cannot fix a row that does not decode, so fail
+                    // it for good; the rows behind it still get sent.
+                    outbox::mark_failed(
+                        &self.pool,
+                        bad.id,
+                        MAX_ATTEMPTS,
+                        &format!("unreadable row: {}", bad.error),
+                        self.clock.now().max(now),
+                    )
+                    .await?;
+                    add(&self.metrics.notifications_failed_total, 1);
+                    tracing::error!(outbox_id = bad.id, error = %bad.error, "outbox row unreadable, marked failed");
+                    continue;
+                }
+            };
             // `Dispatcher` is cheap to clone (a pool, a client and Arcs).
             let (d, limit) = (self.clone(), limit.clone());
             sends.spawn(async move {

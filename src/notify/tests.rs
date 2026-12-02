@@ -251,6 +251,67 @@ async fn dispatcher_sends_pending_and_marks_sent() {
     );
 }
 
+/// One row that cannot be decoded must not stop the others: the dispatcher
+/// fails that row for good and still sends the rest. The corruption is a
+/// channel `config` that is not JSON, which makes `outbox::due`'s row mapping
+/// fail (a valid-JSON-but-wrong-shape config would only fail later, in
+/// `build_notifier`, which is a different path).
+#[tokio::test]
+async fn bad_row_is_failed_and_others_are_sent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (pool, _d, good) = outbox_fixture(server.uri()).await;
+    // A second channel and outbox row for the same flip, then corrupt it.
+    let bad_channel = ChannelRow {
+        id: Uuid::new_v4(),
+        name: "broken".into(),
+        kind: ChannelKind::Webhook,
+        config: json!({ "url": server.uri() }),
+        created_at: t0(),
+    };
+    channels::insert(&pool, &bad_channel).await.unwrap();
+    let bad = sqlx::query(
+        "INSERT INTO outbox (flip_id, channel_id, next_attempt_at, updated_at)
+         SELECT flip_id, ?, next_attempt_at, updated_at FROM outbox WHERE id = ?",
+    )
+    .bind(bad_channel.id.to_string())
+    .bind(good)
+    .execute(&pool)
+    .await
+    .unwrap()
+    .last_insert_rowid();
+    sqlx::query("UPDATE channels SET config = 'not json' WHERE id = ?")
+        .bind(bad_channel.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let d = ctx(pool.clone());
+    assert_eq!(d.run_once(t0()).await.unwrap(), 2);
+    assert_eq!(row(&pool, good).await.0, "sent");
+    let (state, attempts, _) = row(&pool, bad).await;
+    assert_eq!(
+        (state.as_str(), attempts),
+        ("failed", dispatcher::MAX_ATTEMPTS)
+    );
+    let err: String = sqlx::query_scalar("SELECT last_error FROM outbox WHERE id = ?")
+        .bind(bad)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(err.starts_with("unreadable row"), "{err}");
+    assert_eq!(
+        d.metrics
+            .notifications_failed_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
 /// The backoff counts from when a send *finished*. A batch can take a while
 /// (16 sends at a time, each up to 10 s), and counting from the batch start
 /// made late rows due again at once: their 5 attempts were spent in minutes,
