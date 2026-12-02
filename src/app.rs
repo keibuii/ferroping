@@ -5,6 +5,10 @@
 //!   only bumps reference counts), so every request handler gets its own copy.
 //! - Graceful shutdown: dropping every `Sender` closes the channel, which makes
 //!   the writer drain what is left and exit.
+//! - `std::future::poll_fn` builds a future by hand: here it polls several
+//!   `JoinHandle`s and finishes with whichever task ends first.
+//! - `tokio::select!` races futures; `tokio::pin!` lets a future be polled in
+//!   one `select!` and then awaited to completion afterwards.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -49,24 +53,55 @@ pub enum WriterMode {
 }
 
 /// Background tasks owned by the application.
+///
+/// Each task should run until shutdown. If one ends early (a panic, or a bug
+/// that returns), ferroping would keep answering HTTP while no longer saving
+/// pings, flipping checks or sending alerts: a monitor that is silently blind.
+/// `first_exit` lets `run` notice that and stop the process instead, so the
+/// service manager restarts it.
 pub struct Background {
-    writer: JoinHandle<()>,
-    others: Vec<JoinHandle<()>>,
+    /// `None` once the task has been awaited (a finished `JoinHandle` must not
+    /// be polled again).
+    writer: Option<JoinHandle<()>>,
+    others: Vec<(&'static str, Option<JoinHandle<()>>)>,
     _paused_rx: Option<mpsc::Receiver<WriteEvent>>,
 }
 
 impl Background {
+    /// Resolves when any background task ends, with its name and how it ended.
+    /// Never resolves while all tasks are still running.
+    pub async fn first_exit(&mut self) -> (&'static str, Result<(), tokio::task::JoinError>) {
+        std::future::poll_fn(|cx| {
+            let tasks = std::iter::once(("writer", &mut self.writer))
+                .chain(self.others.iter_mut().map(|(name, h)| (*name, h)));
+            for (name, slot) in tasks {
+                if let Some(h) = slot
+                    && let std::task::Poll::Ready(res) = std::pin::Pin::new(h).poll(cx)
+                {
+                    *slot = None;
+                    return std::task::Poll::Ready((name, res));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
     /// Stop background tasks and let the writer flush everything queued.
     /// Call after the HTTP server has stopped.
     pub async fn shutdown(self, state: AppState) {
-        for h in &self.others {
+        let others: Vec<_> = self.others.into_iter().filter_map(|(_, h)| h).collect();
+        for h in &others {
             h.abort();
         }
-        for h in self.others {
+        for h in others {
             let _ = h.await;
         }
         drop(state); // drops our Sender; the scheduler's went with its task
-        match tokio::time::timeout(Duration::from_secs(10), self.writer).await {
+        let Some(writer) = self.writer else {
+            return; // already ended (and reported by `first_exit`)
+        };
+        match tokio::time::timeout(Duration::from_secs(10), writer).await {
             Ok(_) => tracing::info!("writer flushed"),
             Err(_) => tracing::warn!("writer did not finish within 10s"),
         }
@@ -164,8 +199,12 @@ pub async fn build_with(
     );
     let router = http::router(state.clone());
     let background = Background {
-        writer,
-        others: vec![scheduler_task, dispatcher, retention],
+        writer: Some(writer),
+        others: vec![
+            ("scheduler", Some(scheduler_task)),
+            ("dispatcher", Some(dispatcher)),
+            ("retention", Some(retention)),
+        ],
         _paused_rx: paused_rx,
     };
     Ok((router, state, background))
@@ -207,7 +246,94 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         })
         .transpose()?;
     let (router, state, background) = build(cfg, Arc::new(SystemClock)).await?;
-    crate::server::serve(router, mode, redirect, shutdown_signal()).await?;
+    run_until(router, state, background, mode, redirect, shutdown_signal()).await
+}
+
+/// Serve until `stop` resolves or a background task ends, then shut down in
+/// order. Returns an error if a background task ended on its own, so the
+/// process exits non-zero and its service manager restarts it.
+pub async fn run_until(
+    router: Router,
+    state: AppState,
+    mut background: Background,
+    mode: crate::server::ListenMode,
+    redirect: Option<SocketAddr>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let (died_tx, died_rx) = tokio::sync::oneshot::channel::<()>();
+    let stop = async move {
+        tokio::select! {
+            _ = stop => {}
+            _ = died_rx => {}
+        }
+    };
+    let server = crate::server::serve(router, mode, redirect, stop);
+    tokio::pin!(server);
+    let mut died = None;
+    let served = tokio::select! {
+        r = &mut server => r,
+        (name, how) = background.first_exit() => {
+            match &how {
+                Err(e) if e.is_panic() => tracing::error!(task = name, "background task panicked; shutting down"),
+                _ => tracing::error!(task = name, "background task stopped unexpectedly; shutting down"),
+            }
+            died = Some(name);
+            let _ = died_tx.send(());
+            server.await
+        }
+    };
     background.shutdown(state).await;
-    Ok(())
+    served?;
+    match died {
+        Some(name) => anyhow::bail!("background task `{name}` stopped unexpectedly"),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ListenMode;
+
+    async fn test_app(dir: &tempfile::TempDir) -> (Router, AppState, Background) {
+        crate::install_crypto_provider();
+        let mut cfg = Config::from_figment(Config::figment_defaults()).unwrap();
+        cfg.data_dir = dir.path().to_path_buf();
+        build(cfg, Arc::new(SystemClock)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn first_exit_reports_a_panicked_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, mut background) = test_app(&dir).await;
+        drop(router); // holds a writer Sender; the writer only exits once all are gone
+        background
+            .others
+            .push(("doomed", Some(tokio::spawn(async { panic!("boom") }))));
+        let (name, how) = background.first_exit().await;
+        assert_eq!(name, "doomed");
+        assert!(how.unwrap_err().is_panic());
+        background.shutdown(state).await; // must not poll the finished handle again
+    }
+
+    /// A background task that dies must stop the server and make `run` fail,
+    /// instead of leaving a process that answers HTTP but monitors nothing.
+    #[tokio::test]
+    async fn a_dead_background_task_stops_the_server_with_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, mut background) = test_app(&dir).await;
+        background
+            .others
+            .push(("doomed", Some(tokio::spawn(async { panic!("boom") }))));
+        let mode = ListenMode::Tcp("127.0.0.1:0".parse().unwrap());
+        let never = std::future::pending::<()>();
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_until(router, state, background, mode, None, never),
+        )
+        .await
+        .expect("server should stop on its own");
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("doomed"), "{err}");
+    }
 }
