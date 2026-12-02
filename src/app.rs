@@ -128,7 +128,13 @@ impl Background {
         let _ = self.drain.send(true);
         if let Some(writer) = self.writer {
             match tokio::time::timeout(Duration::from_secs(10), writer).await {
-                Ok(_) => tracing::info!("writer flushed"),
+                Ok(Ok(())) => tracing::info!("writer flushed"),
+                // Panicked (or was cancelled): whatever it still held is
+                // lost. Its connection went back with the unwinding, so
+                // checkpointing and closing below is still safe.
+                Ok(Err(e)) => {
+                    tracing::error!(error = %e, "writer ended abnormally during shutdown")
+                }
                 Err(_) => {
                     // It still holds its connection, so `pool.close()` would
                     // wait for it forever. SQLite replays the WAL on the next
