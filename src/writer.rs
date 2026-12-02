@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
@@ -310,10 +311,16 @@ pub fn spawn_writer(
 const MERGE_EVERY_BATCHES: u32 = 10;
 
 /// A failed merge loses nothing (the rows stay staged and visible), so it is
-/// only logged; the next merge retries.
-async fn merge_or_warn(pool: &SqlitePool) {
-    if let Err(e) = merge_staged(pool).await {
-        tracing::warn!(error = %e, "merging staged pings failed; will retry");
+/// only logged and counted; the next merge retries. Shared by the writer and
+/// retention so both feed the same metrics.
+pub(crate) async fn merge_or_warn(pool: &SqlitePool, metrics: &Metrics) {
+    match merge_staged(pool).await {
+        Ok(_) => metrics.merge_failing.store(false, Ordering::Relaxed),
+        Err(e) => {
+            add(&metrics.merge_errors_total, 1);
+            metrics.merge_failing.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "merging staged pings failed; will retry");
+        }
     }
 }
 
@@ -368,13 +375,13 @@ async fn run_writer(
         since_merge += 1;
         if since_merge >= MERGE_EVERY_BATCHES {
             since_merge = 0;
-            merge_or_warn(&pool).await;
+            merge_or_warn(&pool, &metrics).await;
         }
     }
     if !buf.is_empty() {
         flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
     }
-    merge_or_warn(&pool).await;
+    merge_or_warn(&pool, &metrics).await;
     tracing::debug!("writer stopped");
 }
 
@@ -725,6 +732,29 @@ mod tests {
             let got = checks::get(&pool, c.id).await.unwrap().unwrap();
             assert!(got.n_pings > 0, "every check got its snapshot");
         }
+    }
+
+    /// A failing merge is counted and flags `merge_failing`; the next good one clears it.
+    #[tokio::test]
+    async fn merge_or_warn_counts_failures_and_recovers() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let a = make_check(&pool, 0).await;
+        write_batch(&pool, &[ping_event(&a, 1)]).await.unwrap();
+        sqlx::query("CREATE TRIGGER no_merge BEFORE INSERT ON pings_main BEGIN SELECT RAISE(ABORT, 'x'); END")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let metrics = Metrics::default();
+        merge_or_warn(&pool, &metrics).await;
+        assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
+        assert!(metrics.merge_failing.load(Ordering::Relaxed));
+        sqlx::query("DROP TRIGGER no_merge")
+            .execute(&pool)
+            .await
+            .unwrap();
+        merge_or_warn(&pool, &metrics).await;
+        assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
+        assert!(!metrics.merge_failing.load(Ordering::Relaxed));
     }
 
     #[tokio::test]

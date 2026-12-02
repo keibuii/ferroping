@@ -251,6 +251,7 @@ pub async fn build_with(
         },
         state.clock.clone(),
         state.registry.clone(),
+        state.metrics.clone(),
     );
     let router = http::router(state.clone());
     let background = Background {

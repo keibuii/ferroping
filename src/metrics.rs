@@ -28,6 +28,10 @@ pub struct Metrics {
     pub notifications_failed_total: AtomicU64,
     /// Check rows that could not be loaded at startup (a gauge, set once).
     pub checks_unreadable: AtomicU64,
+    /// Failed merges of staged pings into `pings_main` (writer and retention).
+    pub merge_errors_total: AtomicU64,
+    /// True while the most recent merge failed; cleared by the next success.
+    pub merge_failing: std::sync::atomic::AtomicBool,
 }
 
 /// Index of a ping kind in `Metrics::pings_by_kind`.

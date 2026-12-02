@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
 use crate::db::{DbResult, ts};
+use crate::metrics::Metrics;
 use crate::model::{CheckId, Status};
 use crate::state::Registry;
 
@@ -57,12 +58,15 @@ pub async fn run_once(
     cfg: &RetentionConfig,
     now: DateTime<Utc>,
     changed: &[CheckId],
+    metrics: &Metrics,
 ) -> DbResult<RetentionStats> {
     let mut stats = RetentionStats::default();
     // Trim works on pings_main only; first move staged pings there so the
-    // newest ones count towards what is kept.
+    // newest ones count towards what is kept. A failed merge is counted and
+    // logged, not returned: trimming old rows must keep working, and the staged
+    // rows are only left out of the count for this pass.
     if !changed.is_empty() {
-        crate::writer::merge_staged(pool).await?;
+        crate::writer::merge_or_warn(pool, metrics).await;
     }
     let ping_offset = i64::from(cfg.pings_kept.max(1)) - 1;
     let flip_offset = i64::from(cfg.flips_kept.max(1)) - 1;
@@ -123,6 +127,7 @@ pub fn spawn_retention(
     cfg: RetentionConfig,
     clock: Arc<dyn Clock>,
     registry: Arc<Registry>,
+    metrics: Arc<Metrics>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(cfg.interval);
@@ -136,7 +141,7 @@ pub fn spawn_retention(
                 .map(|c| (c.id, (c.n_pings, c.status)))
                 .collect();
             let changed = changed_checks(current, &mut seen);
-            match run_once(&pool, &cfg, clock.now(), &changed).await {
+            match run_once(&pool, &cfg, clock.now(), &changed, &metrics).await {
                 Ok(s) => tracing::debug!(?s, checks = changed.len(), "retention pass"),
                 Err(e) => {
                     // Retry these checks next time.
@@ -155,6 +160,7 @@ mod tests {
     use crate::model::{Check, Status};
     use crate::schedule::period_secs;
     use chrono::{Duration as CDuration, TimeZone, Utc};
+    use std::sync::atomic::Ordering;
     use uuid::Uuid;
 
     fn t0() -> chrono::DateTime<Utc> {
@@ -199,7 +205,9 @@ mod tests {
             flips_kept: 3,
             interval: std::time::Duration::from_secs(300),
         };
-        let stats = run_once(&pool, &cfg, t0(), &ids).await.unwrap();
+        let stats = run_once(&pool, &cfg, t0(), &ids, &Metrics::default())
+            .await
+            .unwrap();
         assert_eq!(stats.pings_deleted, 100);
         assert_eq!(stats.flips_deleted, 4);
         for id in ids {
@@ -246,7 +254,9 @@ mod tests {
             flips_kept: 100,
             interval: std::time::Duration::from_secs(300),
         };
-        let stats = run_once(&pool, &cfg, t0(), &[]).await.unwrap();
+        let stats = run_once(&pool, &cfg, t0(), &[], &Metrics::default())
+            .await
+            .unwrap();
         assert_eq!(stats.outbox_deleted, 2);
     }
 
@@ -293,7 +303,9 @@ mod tests {
             flips_kept: 100,
             interval: std::time::Duration::from_secs(300),
         };
-        let stats = run_once(&pool, &cfg, t0(), &[a]).await.unwrap();
+        let stats = run_once(&pool, &cfg, t0(), &[a], &Metrics::default())
+            .await
+            .unwrap();
         assert_eq!(stats.pings_deleted, 20);
         assert_eq!(pings_of(&pool, a).await, 100);
         assert_eq!(pings_of(&pool, b).await, 120);
@@ -317,6 +329,37 @@ mod tests {
         let plan = plan.join(" | ");
         assert!(plan.contains("pings_check"), "{plan}");
         assert!(!plan.contains("SCAN pings"), "{plan}");
+    }
+
+    /// A merge that keeps failing must not stop retention: old rows in
+    /// `pings_main` are still trimmed, and the failure is counted.
+    #[tokio::test]
+    async fn retention_trims_even_if_merge_fails() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let id = check_with_pings(&pool, 120).await;
+        // Move the 120 pings to pings_main, then stage one more, so a merge has work to do.
+        crate::writer::merge_staged(&pool).await.unwrap();
+        sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET', 'x')")
+            .bind(id.to_string())
+            .bind(ts(t0()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Make every insert into pings_main fail.
+        sqlx::query("CREATE TRIGGER no_merge BEFORE INSERT ON pings_main BEGIN SELECT RAISE(ABORT, 'x'); END")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cfg = RetentionConfig {
+            pings_kept: 100,
+            flips_kept: 100,
+            interval: std::time::Duration::from_secs(300),
+        };
+        let metrics = Metrics::default();
+        let stats = run_once(&pool, &cfg, t0(), &[id], &metrics).await.unwrap();
+        assert_eq!(stats.pings_deleted, 20);
+        assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
+        assert!(metrics.merge_failing.load(Ordering::Relaxed));
     }
 
     #[test]

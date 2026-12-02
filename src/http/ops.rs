@@ -117,6 +117,12 @@ pub async fn render(state: &AppState) -> String {
     );
     counter(
         &mut out,
+        "ferroping_merge_errors_total",
+        "Failed merges of staged pings into the main ping table.",
+        load(&m.merge_errors_total),
+    );
+    counter(
+        &mut out,
         "ferroping_notifications_sent_total",
         "Notifications delivered.",
         load(&m.notifications_sent_total),
@@ -158,6 +164,18 @@ pub async fn render(state: &AppState) -> String {
         "Notifications waiting to be sent.",
     );
     let _ = writeln!(out, "ferroping_outbox_pending {pending}");
+    // Rows waiting in `pings_new`: grows if merges keep failing. Omitted (never -1)
+    // when the count errors or takes over a second, so a busy DB cannot stall a scrape.
+    let staged =
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pings_new").fetch_one(&state.pool);
+    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), staged).await {
+        gauge_header(
+            &mut out,
+            "ferroping_pings_staged",
+            "Pings waiting in the staging table to be merged.",
+        );
+        let _ = writeln!(out, "ferroping_pings_staged {n}");
+    }
     gauge_header(
         &mut out,
         "ferroping_scheduled_checks",
