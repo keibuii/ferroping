@@ -1,0 +1,283 @@
+//! Runtime configuration.
+//!
+//! Values are merged in this order (later wins): built-in defaults → optional TOML
+//! file (`--config path`) → environment variables prefixed with `FERROPING_`.
+//!
+//! Rust concepts shown here:
+//! - `serde::Deserialize` derive: turning untyped input into a typed struct.
+//! - `#[serde(deserialize_with = ...)]`: custom parsing for one field
+//!   (comma-separated lists in env vars).
+//! - A hand-written `Debug` impl so secrets never end up in logs.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use figment::Figment;
+use figment::providers::{Env, Format, Serialized, Toml};
+use ipnet::IpNet;
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Log output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    Pretty,
+    Json,
+}
+
+/// Error returned when the configuration cannot be loaded or is invalid.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Figment(#[from] Box<figment::Error>),
+}
+
+impl From<figment::Error> for ConfigError {
+    fn from(e: figment::Error) -> Self {
+        ConfigError::Figment(Box::new(e))
+    }
+}
+
+/// All settings of a ferroping instance. See README for the meaning of each field.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// `host:port` or `unix:/path/to.sock`.
+    pub listen: String,
+    pub data_dir: PathBuf,
+    /// Public URL used to build ping URLs and links (never derived from `listen`).
+    pub base_url: String,
+    pub admin_password: Option<String>,
+    pub api_key: Option<String>,
+    /// Base64 key (>= 64 bytes) for signing session cookies. Generated if absent.
+    pub secret_key: Option<String>,
+    /// Ping bodies are truncated to this many bytes.
+    pub ping_body_limit: usize,
+    pub writer_batch_max: usize,
+    pub writer_flush_ms: u64,
+    pub writer_queue_capacity: usize,
+    pub pings_kept_per_check: u32,
+    pub flips_kept_per_check: u32,
+    pub retention_interval_secs: u64,
+    #[serde(deserialize_with = "list_or_csv")]
+    pub trusted_proxies: Vec<IpNet>,
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+    #[serde(deserialize_with = "list_or_csv")]
+    pub acme_domains: Vec<String>,
+    pub acme_email: Option<String>,
+    pub acme_staging: bool,
+    pub http_redirect_listen: Option<String>,
+    pub metrics_enabled: bool,
+    pub log_format: LogFormat,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            listen: "127.0.0.1:8000".into(),
+            data_dir: PathBuf::from("./data"),
+            base_url: "http://127.0.0.1:8000".into(),
+            admin_password: None,
+            api_key: None,
+            secret_key: None,
+            ping_body_limit: 10_240,
+            writer_batch_max: 5_000,
+            writer_flush_ms: 150,
+            writer_queue_capacity: 100_000,
+            pings_kept_per_check: 100,
+            flips_kept_per_check: 100,
+            retention_interval_secs: 300,
+            trusted_proxies: Vec::new(),
+            tls_cert: None,
+            tls_key: None,
+            acme_domains: Vec::new(),
+            acme_email: None,
+            acme_staging: false,
+            http_redirect_listen: None,
+            metrics_enabled: true,
+            log_format: LogFormat::Pretty,
+        }
+    }
+}
+
+impl Config {
+    /// A figment holding only the built-in defaults.
+    pub fn figment_defaults() -> Figment {
+        Figment::from(Serialized::defaults(Config::default()))
+    }
+
+    /// Load defaults ← TOML file (if any) ← `FERROPING_*` env vars.
+    pub fn load(path: Option<&Path>) -> Result<Config, ConfigError> {
+        let mut f = Config::figment_defaults();
+        if let Some(p) = path {
+            if !p.exists() {
+                return Err(ConfigError::Invalid(format!(
+                    "config file not found: {}",
+                    p.display()
+                )));
+            }
+            f = f.merge(Toml::file(p));
+        }
+        f = f.merge(Env::prefixed("FERROPING_"));
+        Config::from_figment(f)
+    }
+
+    pub fn from_figment(f: Figment) -> Result<Config, ConfigError> {
+        let c: Config = f.extract()?;
+        c.validate()?;
+        Ok(c)
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.writer_queue_capacity == 0 || self.writer_batch_max == 0 {
+            return Err(ConfigError::Invalid(
+                "writer_queue_capacity and writer_batch_max must be > 0".into(),
+            ));
+        }
+        if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
+            return Err(ConfigError::Invalid(
+                "base_url must start with http:// or https://".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Path of the SQLite database file.
+    pub fn database_path(&self) -> PathBuf {
+        self.data_dir.join("ferroping.db")
+    }
+
+    /// Whether users reach ferroping over HTTPS (controls the cookie `Secure` flag).
+    pub fn is_https(&self) -> bool {
+        self.base_url.starts_with("https://")
+    }
+
+    /// `base_url` without a trailing slash.
+    pub fn base(&self) -> &str {
+        self.base_url.trim_end_matches('/')
+    }
+}
+
+fn redact(v: &Option<String>) -> &'static str {
+    if v.is_some() { "<redacted>" } else { "<unset>" }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("listen", &self.listen)
+            .field("data_dir", &self.data_dir)
+            .field("base_url", &self.base_url)
+            .field("admin_password", &redact(&self.admin_password))
+            .field("api_key", &redact(&self.api_key))
+            .field("secret_key", &redact(&self.secret_key))
+            .field("ping_body_limit", &self.ping_body_limit)
+            .field("writer_batch_max", &self.writer_batch_max)
+            .field("writer_flush_ms", &self.writer_flush_ms)
+            .field("writer_queue_capacity", &self.writer_queue_capacity)
+            .field("pings_kept_per_check", &self.pings_kept_per_check)
+            .field("flips_kept_per_check", &self.flips_kept_per_check)
+            .field("retention_interval_secs", &self.retention_interval_secs)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("acme_domains", &self.acme_domains)
+            .field("acme_email", &self.acme_email)
+            .field("acme_staging", &self.acme_staging)
+            .field("http_redirect_listen", &self.http_redirect_listen)
+            .field("metrics_enabled", &self.metrics_enabled)
+            .field("log_format", &self.log_format)
+            .finish()
+    }
+}
+
+/// Accept either a real list (TOML array) or a comma-separated string (env var).
+fn list_or_csv<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: std::str::FromStr + Deserialize<'de>,
+    T::Err: fmt::Display,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw<T> {
+        List(Vec<T>),
+        Csv(String),
+    }
+    match Raw::<T>::deserialize(d)? {
+        Raw::List(v) => Ok(v),
+        Raw::Csv(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.parse::<T>().map_err(serde::de::Error::custom))
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::result_large_err)] // figment::Jail's closure signature
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_apply_without_file_or_env() {
+        let c = Config::from_figment(Config::figment_defaults()).unwrap();
+        assert_eq!(c.listen, "127.0.0.1:8000");
+        assert_eq!(c.ping_body_limit, 10_240);
+        assert_eq!(c.writer_flush_ms, 150);
+        assert_eq!(c.writer_batch_max, 5_000);
+        assert_eq!(c.writer_queue_capacity, 100_000);
+        assert_eq!(c.pings_kept_per_check, 100);
+        assert!(c.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn env_overrides_and_lists_are_comma_separated() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("FERROPING_LISTEN", "unix:/run/f.sock");
+            jail.set_env("FERROPING_TRUSTED_PROXIES", "127.0.0.1/32, 10.0.0.0/8");
+            jail.set_env("FERROPING_ACME_DOMAINS", "a.example.com,b.example.com");
+            let c = Config::load(None).unwrap();
+            assert_eq!(c.listen, "unix:/run/f.sock");
+            assert_eq!(c.trusted_proxies.len(), 2);
+            assert_eq!(c.acme_domains, vec!["a.example.com", "b.example.com"]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn toml_file_is_read_and_env_wins() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "f.toml",
+                "listen = \"0.0.0.0:9000\"\nping_body_limit = 42\n",
+            )?;
+            jail.set_env("FERROPING_PING_BODY_LIMIT", "7");
+            let c = Config::load(Some(std::path::Path::new("f.toml"))).unwrap();
+            assert_eq!(c.listen, "0.0.0.0:9000");
+            assert_eq!(c.ping_body_limit, 7);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let mut c = Config::from_figment(Config::figment_defaults()).unwrap();
+        c.admin_password = Some("hunter2".into());
+        c.api_key = Some("k3y".into());
+        let s = format!("{c:?}");
+        assert!(!s.contains("hunter2"));
+        assert!(!s.contains("k3y"));
+    }
+
+    #[test]
+    fn https_detection_uses_base_url() {
+        let mut c = Config::from_figment(Config::figment_defaults()).unwrap();
+        assert!(!c.is_https());
+        c.base_url = "https://ping.example.com".into();
+        assert!(c.is_https());
+    }
+}

@@ -1,0 +1,50 @@
+[package]
+name = "ferroping"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Lightweight, high-throughput heartbeat (dead man's switch) monitor"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/KeiBuii/ferroping"
+readme = "README.md"
+keywords = ["monitoring", "heartbeat", "cron", "healthcheck", "self-hosted"]
+categories = ["command-line-utilities", "web-programming::http-server"]
+
+[dependencies]
+anyhow = "1.0.105"
+askama = "0.16.1"
+async-trait = "0.1.92"
+axum = "0.8.9"
+axum-extra = { version = "0.12.6", features = ["cookie-private"] }
+base64 = "0.23.1"
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+croner = "5.0.1"
+dashmap = "6.2.1"
+figment = { version = "0.10.19", features = ["env", "toml"] }
+ipnet = { version = "2.12.3", features = ["serde"] }
+rand = "0.10.4"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "http2"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "chrono", "uuid", "macros"] }
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["trace", "limit"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[dev-dependencies]
+figment = { version = "0.10.19", features = ["test", "env", "toml"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
+wiremock = "0.6.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
