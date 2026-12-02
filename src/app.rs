@@ -3,8 +3,9 @@
 //! Rust concepts shown here:
 //! - `#[derive(Clone)]` on a struct of `Arc`s: cloning `AppState` is cheap (it
 //!   only bumps reference counts), so every request handler gets its own copy.
-//! - Graceful shutdown: dropping every `Sender` closes the channel, which makes
-//!   the writer drain what is left and exit.
+//! - Graceful shutdown in order: stop the tasks that feed the writer, set the
+//!   writer's `watch` "drain" flag so it writes what is queued and exits (even
+//!   if some `Sender` is still alive), then checkpoint and close the database.
 //! - `std::future::poll_fn` builds a future by hand: here it polls several
 //!   `JoinHandle`s and finishes with whichever task ends first.
 //! - `tokio::select!` races futures; `tokio::pin!` lets a future be polled in
@@ -17,7 +18,7 @@ use std::time::Duration;
 use anyhow::Context;
 use axum::Router;
 use sqlx::SqlitePool;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::clock::{Clock, SystemClock};
@@ -78,6 +79,9 @@ pub struct Background {
     writer: Option<JoinHandle<()>>,
     others: Vec<(&'static str, Option<JoinHandle<()>>)>,
     _paused_rx: Option<mpsc::Receiver<WriteEvent>>,
+    /// Set to `true` at shutdown: the writer stops waiting for new events,
+    /// writes what is already queued and exits.
+    drain: watch::Sender<bool>,
     /// Exclusive lock on `<data_dir>/ferroping.lock`, released when dropped
     /// (after the writer has flushed). See `lock_data_dir`.
     _lock: std::fs::File,
@@ -103,9 +107,13 @@ impl Background {
         .await
     }
 
-    /// Stop background tasks and let the writer flush everything queued.
-    /// Call after the HTTP server has stopped.
+    /// Stop background tasks, let the writer flush everything queued, then
+    /// checkpoint and close the database. Call after the HTTP server has
+    /// stopped, so no ping handler is still queueing.
     pub async fn shutdown(self, state: AppState) {
+        // 1. The scheduler, dispatcher and retention use the pool and (the
+        //    scheduler) the writer channel. Stopping them first means no
+        //    `down` flip can be queued after the writer has drained.
         let others: Vec<_> = self.others.into_iter().filter_map(|(_, h)| h).collect();
         for h in &others {
             h.abort();
@@ -113,14 +121,35 @@ impl Background {
         for h in others {
             let _ = h.await;
         }
-        drop(state); // drops our Sender; the scheduler's went with its task
-        let Some(writer) = self.writer else {
-            return; // already ended (and reported by `first_exit`)
-        };
-        match tokio::time::timeout(Duration::from_secs(10), writer).await {
-            Ok(_) => tracing::info!("writer flushed"),
-            Err(_) => tracing::warn!("writer did not finish within 10s"),
+        let pool = state.pool.clone();
+        drop(state);
+        // 2. Drain the writer. It writes what is queued, merges staged pings
+        //    and closes its own connection (step 3) before it returns.
+        let _ = self.drain.send(true);
+        if let Some(writer) = self.writer {
+            match tokio::time::timeout(Duration::from_secs(10), writer).await {
+                Ok(_) => tracing::info!("writer flushed"),
+                Err(_) => {
+                    // It still holds its connection, so `pool.close()` would
+                    // wait for it forever. SQLite replays the WAL on the next
+                    // start; nothing committed is lost.
+                    tracing::warn!("writer did not finish within 10s; database left open");
+                    return;
+                }
+            }
+        } // else: already ended (and reported by `first_exit`)
+        // 4. Fold the WAL into the database file and truncate it, so the
+        //    `.db` file alone is a complete copy (backups, `cp`).
+        match sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&pool)
+            .await
+        {
+            Ok((0, _, _)) => tracing::info!("database checkpointed"),
+            Ok(_) => tracing::warn!("WAL checkpoint was blocked by a reader; WAL not truncated"),
+            Err(e) => tracing::warn!(error = %e, "WAL checkpoint failed"),
         }
+        // 5. Wait for every connection to come back and close it.
+        pool.close().await;
     }
 }
 
@@ -204,6 +233,7 @@ pub async fn build_with(
     );
     let outbox_wake = Arc::new(Notify::new());
     let (writer_tx, writer_rx) = mpsc::channel(cfg.writer_queue_capacity);
+    let (drain, drain_rx) = watch::channel(false);
     let (writer, paused_rx) = match mode {
         WriterMode::Normal => (
             spawn_writer(
@@ -216,6 +246,7 @@ pub async fn build_with(
                 outbox_wake.clone(),
                 metrics.clone(),
                 clock.clone(),
+                drain_rx,
             ),
             None,
         ),
@@ -299,6 +330,7 @@ pub async fn build_with(
             ("retention", Some(retention)),
         ],
         _paused_rx: paused_rx,
+        drain,
         _lock: lock,
     };
     Ok((router, state, background))
@@ -434,10 +466,116 @@ mod tests {
     }
 
     async fn test_app(dir: &tempfile::TempDir) -> (Router, AppState, Background) {
+        test_app_with(dir, |_| {}).await
+    }
+
+    async fn test_app_with(
+        dir: &tempfile::TempDir,
+        f: impl FnOnce(&mut Config),
+    ) -> (Router, AppState, Background) {
         crate::install_crypto_provider();
         let mut cfg = Config::from_figment(Config::figment_defaults()).unwrap();
         cfg.data_dir = dir.path().to_path_buf();
+        f(&mut cfg);
         build(cfg, Arc::new(SystemClock)).await.unwrap()
+    }
+
+    /// A check in the database, and a ping event for it as the handler would queue it.
+    async fn check_and_ping(pool: &SqlitePool) -> (crate::model::Check, WriteEvent) {
+        let c = crate::model::Check::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            "c",
+            crate::schedule::period_secs(300),
+            chrono::Duration::seconds(60),
+            chrono::Utc::now(),
+        );
+        db::checks::insert(pool, &c).await.unwrap();
+        let ev = WriteEvent::Ping {
+            record: crate::state::PingRecord {
+                check_id: c.id,
+                kind: crate::model::PingKind::Success,
+                rid: None,
+                at: chrono::Utc::now(),
+                method: "GET".into(),
+                remote_addr: None,
+                user_agent: None,
+                body: String::new(),
+                duration_ms: None,
+            },
+            snapshot: crate::state::RuntimeSnapshot::from(&c),
+            flip: None,
+        };
+        (c, ev)
+    }
+
+    /// Count pings in a database that ferroping has already closed.
+    async fn pings_on_disk(dir: &tempfile::TempDir) -> i64 {
+        let pool = db::connect(&dir.path().join("ferroping.db")).await.unwrap();
+        let n = sqlx::query_scalar("SELECT COUNT(*) FROM pings")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        n
+    }
+
+    /// A clean stop folds the WAL back into the database file and truncates
+    /// it, so a backup of `ferroping.db` alone is complete. Something else
+    /// still holding a pool handle must not prevent that.
+    #[tokio::test]
+    async fn shutdown_leaves_an_empty_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, background) = test_app(&dir).await;
+        let pool = state.pool.clone();
+        for _ in 0..20 {
+            let (_c, ev) = check_and_ping(&pool).await;
+            state.writer_tx.send(ev).await.unwrap();
+        }
+        let wal = dir.path().join("ferroping.db-wal");
+        assert!(
+            std::fs::metadata(&wal).unwrap().len() > 0,
+            "the test needs a WAL"
+        );
+        drop(router);
+        background.shutdown(state).await;
+        // TRUNCATE leaves a 0-byte file; closing the last connection may also
+        // delete it. Either is a clean WAL.
+        match std::fs::metadata(&wal) {
+            Ok(m) => assert_eq!(m.len(), 0, "WAL left with data after shutdown"),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        }
+        assert!(pool.is_closed(), "shutdown closes the pool");
+        drop(pool);
+        assert_eq!(pings_on_disk(&dir).await, 20);
+    }
+
+    /// Shutdown must not wait for every `Sender` to be dropped: some other
+    /// owner may keep one alive. The drain flag stops the writer, and what was
+    /// already queued still reaches the database. Multi-thread, so the writer
+    /// runs on its own thread with its own runtime, as in production.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_stops_on_drain_even_with_live_senders() {
+        let dir = tempfile::tempdir().unwrap();
+        // A long flush interval: the events are still queued or buffered,
+        // not yet committed, when shutdown starts.
+        let (router, state, background) =
+            test_app_with(&dir, |cfg| cfg.writer_flush_ms = 60_000).await;
+        let live_tx = state.writer_tx.clone();
+        for _ in 0..25 {
+            let (_c, ev) = check_and_ping(&state.pool).await;
+            live_tx.send(ev).await.unwrap();
+        }
+        drop(router);
+        let started = std::time::Instant::now();
+        background.shutdown(state).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown took {:?}",
+            started.elapsed()
+        );
+        assert!(live_tx.is_closed(), "the writer no longer accepts events");
+        assert_eq!(pings_on_disk(&dir).await, 25, "queued events were written");
     }
 
     #[cfg(unix)]
@@ -551,7 +689,7 @@ mod tests {
     async fn first_exit_reports_a_panicked_task() {
         let dir = tempfile::tempdir().unwrap();
         let (router, state, mut background) = test_app(&dir).await;
-        drop(router); // holds a writer Sender; the writer only exits once all are gone
+        drop(router);
         background
             .others
             .push(("doomed", Some(tokio::spawn(async { panic!("boom") }))));

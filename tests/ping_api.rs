@@ -281,7 +281,12 @@ async fn graceful_shutdown_flushes_queued_pings() {
             .unwrap();
     }
     let pool = app.state.pool.clone();
-    app.shutdown().await;
+    let dir = app.shutdown().await;
+    assert!(pool.is_closed(), "shutdown closes the pool");
+    // Read the file back with a fresh connection, as the next start would.
+    let pool = ferroping::db::connect(&dir.path().join("ferroping.db"))
+        .await
+        .unwrap();
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings")
         .fetch_one(&pool)
         .await

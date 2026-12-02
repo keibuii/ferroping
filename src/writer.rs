@@ -15,14 +15,22 @@
 //!   channel — no sharing, no locks.
 //! - `tokio::select!`: wait for whichever happens first (a new event or a timer).
 //! - `JoinHandle`: a handle to await a spawned task's completion.
+//! - `tokio::sync::watch`: a single value many tasks can observe. Shutdown sets
+//!   the "drain" flag to `true`; the writer sees it even while other `Sender`s
+//!   of its channel are still alive.
+//! - `PoolConnection`: a connection checked out of the pool. The writer keeps
+//!   one for its whole life, so its per-connection settings stay its own.
+//! - `impl Acquire<'c>`: one function that accepts either a pool or a single
+//!   connection (`merge_staged`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use sqlx::SqlitePool;
-use tokio::sync::{Notify, mpsc};
+use sqlx::pool::PoolConnection;
+use sqlx::{Sqlite, SqliteConnection, SqlitePool};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
@@ -193,9 +201,12 @@ async fn update_runtimes(
 /// written page by page. Returns the number of rows moved.
 ///
 /// Safe to call from any connection at any time: it is one transaction, and
-/// SQLite runs write transactions one after another.
-pub async fn merge_staged(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+/// SQLite runs write transactions one after another. The writer passes its own
+/// connection; retention and tests pass the pool.
+pub async fn merge_staged<'c>(
+    conn: impl sqlx::Acquire<'c, Database = Sqlite>,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = conn.begin().await?;
     let moved = sqlx::query(
         "INSERT INTO pings_main (id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
          SELECT id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
@@ -227,7 +238,8 @@ pub async fn write_batch(
 /// loss the last commits can roll back. That is acceptable for ping history,
 /// but not for a status change and its queued alerts, so a batch with a flip
 /// commits with `FULL` (one extra fsync; flips are rare). The setting belongs
-/// to the connection, so it is set for every batch.
+/// to the connection, so it is set for every batch. The writer runs on its own
+/// connection, so the toggle never leaks into the pool's other users.
 async fn write_batch_on(
     conn: &mut sqlx::SqliteConnection,
     events: &[WriteEvent],
@@ -284,7 +296,10 @@ async fn write_batch_on(
 pub(crate) static WRITER_THREAD_STARTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Spawn the writer loop. It ends after the channel is closed and drained.
+/// Spawn the writer loop. It ends when `drain` is set to `true` (shutdown) or
+/// when every `Sender` is gone; either way it first writes everything already
+/// queued. If the `drain` sender is dropped without being set, only the channel
+/// closing stops the writer.
 ///
 /// On a multi-thread runtime (production) the loop gets its own OS thread with
 /// a single-threaded runtime: it awaits SQLite ~20 times per batch, and on the
@@ -298,8 +313,9 @@ pub fn spawn_writer(
     outbox_wake: Arc<Notify>,
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
+    drain: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    let run = run_writer(pool, rx, cfg, outbox_wake, metrics, clock);
+    let run = run_writer(pool, rx, cfg, outbox_wake, metrics, clock, drain);
     match tokio::runtime::Handle::current().runtime_flavor() {
         tokio::runtime::RuntimeFlavor::CurrentThread => tokio::spawn(run),
         _ => tokio::task::spawn_blocking(move || {
@@ -322,13 +338,41 @@ const MERGE_EVERY_BATCHES: u32 = 10;
 /// A failed merge loses nothing (the rows stay staged and visible), so it is
 /// only logged and counted; the next merge retries. Shared by the writer and
 /// retention so both feed the same metrics.
-pub(crate) async fn merge_or_warn(pool: &SqlitePool, metrics: &Metrics) {
-    match merge_staged(pool).await {
+pub(crate) async fn merge_or_warn<'c>(
+    conn: impl sqlx::Acquire<'c, Database = Sqlite>,
+    metrics: &Metrics,
+) {
+    match merge_staged(conn).await {
         Ok(_) => metrics.merge_failing.store(false, Ordering::Relaxed),
         Err(e) => {
             add(&metrics.merge_errors_total, 1);
             metrics.merge_failing.store(true, Ordering::Relaxed);
             tracing::warn!(error = %e, "merging staged pings failed; will retry");
+        }
+    }
+}
+
+/// Resolves once `drain` is `true`. If its sender is dropped without setting
+/// it, never resolves: then only the channel closing stops the writer.
+async fn drained(drain: &mut watch::Receiver<bool>) {
+    if drain.wait_for(|d| *d).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Check one connection out of the pool for the writer's whole life, retrying
+/// with backoff if the pool cannot give one (the database just opened, so this
+/// should succeed at once).
+async fn acquire_dedicated(pool: &SqlitePool) -> PoolConnection<Sqlite> {
+    let mut pause = RETRY_MIN;
+    loop {
+        match pool.acquire().await {
+            Ok(conn) => return conn,
+            Err(e) => {
+                tracing::error!(error = %e, "writer cannot get a database connection; will retry");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(RETRY_MAX);
+            }
         }
     }
 }
@@ -340,18 +384,26 @@ async fn run_writer(
     outbox_wake: Arc<Notify>,
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
+    mut drain: watch::Receiver<bool>,
 ) {
+    // Acquired here, inside whichever runtime runs the writer (its own thread
+    // in production, the test runtime otherwise), and closed below before the
+    // task ends, so shutdown can then close the pool without waiting for it.
+    let mut conn = acquire_dedicated(&pool).await;
     let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
-    let mut closed = false;
+    let mut stop = false;
     let mut since_merge = 0u32;
-    while !closed {
+    while !stop {
         // Wait (without a timer) for the first event of the next batch.
-        match rx.recv().await {
-            Some(ev) => {
-                metrics.release_queued_bytes(ev.body_len());
-                buf.push(ev);
-            }
-            None => break,
+        tokio::select! {
+            ev = rx.recv() => match ev {
+                Some(ev) => {
+                    metrics.release_queued_bytes(ev.body_len());
+                    buf.push(ev);
+                }
+                None => break,
+            },
+            _ = drained(&mut drain) => break,
         }
         let mut urgent = buf[0].has_flip();
         let flush_at = tokio::time::Instant::now() + cfg.flush_interval;
@@ -365,7 +417,7 @@ async fn run_writer(
                     continue;
                 }
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    closed = true;
+                    stop = true;
                     break;
                 }
                 Err(mpsc::error::TryRecvError::Empty) if urgent => break,
@@ -379,24 +431,71 @@ async fn run_writer(
                         buf.push(ev);
                     }
                     None => {
-                        closed = true;
+                        stop = true;
                         break;
                     }
                 },
                 _ = tokio::time::sleep_until(flush_at) => break,
+                // Shutdown: stop waiting for more; this batch is written
+                // below and the rest of the queue after the loop.
+                _ = drained(&mut drain) => {
+                    stop = true;
+                    break;
+                }
             }
         }
-        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics, &*clock).await;
+        flush_until_written(
+            &mut conn,
+            &rx,
+            &drain,
+            &mut buf,
+            &outbox_wake,
+            &metrics,
+            &*clock,
+        )
+        .await;
         since_merge += 1;
         if since_merge >= MERGE_EVERY_BATCHES {
             since_merge = 0;
-            merge_or_warn(&pool, &metrics).await;
+            merge_or_warn(&mut *conn, &metrics).await;
         }
     }
-    if !buf.is_empty() {
-        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics, &*clock).await;
+    // Refuse new events from here on: a ping handler's `try_reserve` now
+    // fails (503 "shutting down") instead of queueing into a channel nobody
+    // reads. Events already queued stay receivable.
+    rx.close();
+    // Write everything still queued, in batches of the usual size. Each batch
+    // is retried like any other, so none is dropped half-way.
+    loop {
+        while buf.len() < cfg.batch_max {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    metrics.release_queued_bytes(ev.body_len());
+                    buf.push(ev);
+                }
+                Err(_) => break, // Empty or Disconnected: nothing more queued
+            }
+        }
+        if buf.is_empty() {
+            break;
+        }
+        flush_until_written(
+            &mut conn,
+            &rx,
+            &drain,
+            &mut buf,
+            &outbox_wake,
+            &metrics,
+            &*clock,
+        )
+        .await;
     }
-    merge_or_warn(&pool, &metrics).await;
+    merge_or_warn(&mut *conn, &metrics).await;
+    // Release the dedicated connection now rather than on drop: a drop would
+    // hand it back from a runtime that is about to stop.
+    if let Err(e) = conn.close().await {
+        tracing::warn!(error = %e, "closing the writer's connection failed");
+    }
     tracing::debug!("writer stopped");
 }
 
@@ -404,14 +503,14 @@ async fn run_writer(
 /// returned; on failure it is left untouched for the caller to retry, because
 /// dropping it could drop a flip and with it an alert.
 async fn flush(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     buf: &mut Vec<WriteEvent>,
     wake: &Notify,
     metrics: &Metrics,
     clock: &dyn Clock,
 ) -> bool {
     let n = buf.len() as u64;
-    match write_batch(pool, buf).await {
+    match write_batch_on(conn, buf).await {
         Ok(stats) => {
             buf.clear();
             // The first success after a failure ends the impairment. Pings
@@ -452,15 +551,19 @@ async fn flush(
 /// First and longest pause between retries of a failed batch.
 const RETRY_MIN: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(5);
-/// After the channel has closed (shutdown), give up on a failing batch after
+/// Once shutdown has started (drain set or channel closed), give up on a failing batch after
 /// this long so shutdown cannot hang forever on a broken disk.
 const SHUTDOWN_RETRY_BUDGET: Duration = Duration::from_secs(10);
 
 /// Flush `buf`, retrying with backoff until it succeeds. New events wait in the
 /// bounded channel meanwhile, so callers see 503s instead of silent data loss.
+///
+/// A failed batch's transaction is rolled back before the pause, so the writer
+/// never holds SQLite's write lock while it waits.
 async fn flush_until_written(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     rx: &mpsc::Receiver<WriteEvent>,
+    drain: &watch::Receiver<bool>,
     buf: &mut Vec<WriteEvent>,
     wake: &Notify,
     metrics: &Metrics,
@@ -468,8 +571,8 @@ async fn flush_until_written(
 ) {
     let mut pause = RETRY_MIN;
     let mut shutdown_started: Option<tokio::time::Instant> = None;
-    while !flush(pool, buf, wake, metrics, clock).await {
-        if rx.is_closed() {
+    while !flush(conn, buf, wake, metrics, clock).await {
+        if rx.is_closed() || *drain.borrow() {
             let since = *shutdown_started.get_or_insert_with(tokio::time::Instant::now);
             if since.elapsed() >= SHUTDOWN_RETRY_BUDGET {
                 tracing::error!(
@@ -616,6 +719,7 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
             Arc::new(crate::clock::SystemClock),
+            no_drain(),
         );
         for i in 0..10 {
             tx.send(ping_event(&c, i)).await.unwrap();
@@ -644,9 +748,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
         let mut buf = vec![ping_event(&c, 1)];
         let failed_at = clock.now().timestamp_millis();
-        assert!(!flush(&pool, &mut buf, &wake, &metrics, &clock).await);
+        assert!(!flush(&mut conn, &mut buf, &wake, &metrics, &clock).await);
         assert!(failing());
         assert_eq!(buf.len(), 1, "a failed batch is kept for the retry");
         assert!(
@@ -659,7 +764,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(flush(&pool, &mut buf, &wake, &metrics, &clock).await);
+        assert!(flush(&mut conn, &mut buf, &wake, &metrics, &clock).await);
         assert!(!failing());
         assert!(buf.is_empty());
         assert!(
@@ -670,7 +775,7 @@ mod tests {
         // Later successes are not impairments.
         clock.jump(CDuration::hours(1));
         let mut buf = vec![ping_event(&c, 2)];
-        assert!(flush(&pool, &mut buf, &wake, &metrics, &clock).await);
+        assert!(flush(&mut conn, &mut buf, &wake, &metrics, &clock).await);
         assert!(metrics.impaired_at() < clock.now() - CDuration::minutes(30));
     }
 
@@ -693,6 +798,7 @@ mod tests {
             Arc::new(Notify::new()),
             metrics.clone(),
             Arc::new(crate::clock::SystemClock),
+            no_drain(),
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))
             .await
@@ -862,6 +968,7 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
             Arc::new(crate::clock::SystemClock),
+            no_drain(),
         );
         for n in 1..=30 {
             tx.send(ping_event(&a, n)).await.unwrap();
@@ -960,6 +1067,92 @@ mod tests {
         assert!(checks::get(&pool, a.id).await.unwrap().is_none());
     }
 
+    /// Drain with a `Sender` still alive: the writer stops waiting, writes the
+    /// batch it was filling and everything still queued (in several batches),
+    /// merges, and from then on the channel refuses new events.
+    #[tokio::test]
+    async fn drain_writes_everything_queued_and_closes_the_channel() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 1).await;
+        let (tx, rx) = mpsc::channel(100);
+        let (drain, drain_rx) = watch::channel(false);
+        let handle = spawn_writer(
+            pool.clone(),
+            rx,
+            WriterConfig {
+                batch_max: 7, // the 40 queued events need several batches
+                flush_interval: Duration::from_secs(60),
+            },
+            Arc::new(Notify::new()),
+            Arc::new(Metrics::default()),
+            Arc::new(crate::clock::SystemClock),
+            drain_rx,
+        );
+        for n in 1..=40 {
+            tx.send(ping_event(&c, n)).await.unwrap();
+        }
+        drain.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("writer stops on drain")
+            .unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 40);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
+        assert!(matches!(
+            tx.try_reserve(),
+            Err(mpsc::error::TrySendError::Closed(()))
+        ));
+    }
+
+    /// The writer toggles `synchronous` on its own connection only: every
+    /// connection the rest of the app can get stays on NORMAL.
+    #[tokio::test]
+    async fn full_sync_stays_on_the_writer_connection() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 1).await;
+        let (tx, rx) = mpsc::channel(100);
+        let (drain, drain_rx) = watch::channel(false);
+        let handle = spawn_writer(
+            pool.clone(),
+            rx,
+            cfg(Duration::from_millis(5)),
+            Arc::new(Notify::new()),
+            Arc::new(Metrics::default()),
+            Arc::new(crate::clock::SystemClock),
+            drain_rx,
+        );
+        tx.send(flip_event(&c, Status::Up, Status::Down))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            if count(&pool, "SELECT COUNT(*) FROM flips").await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM flips").await, 1);
+        // Hold every shared connection at once, so each one is inspected.
+        let mut conns = Vec::new();
+        for _ in 0..db::SHARED_CONNECTIONS {
+            conns.push(pool.acquire().await.unwrap());
+        }
+        for conn in &mut conns {
+            let sync: i64 = sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            assert_eq!(sync, 1, "a shared connection was left on FULL");
+        }
+        drop(conns);
+        drain.send(true).unwrap();
+        handle.await.unwrap();
+    }
+
+    /// A drain flag nobody will set: these writers stop when the channel closes.
+    fn no_drain() -> watch::Receiver<bool> {
+        watch::channel(false).1
+    }
+
     fn cfg(flush: Duration) -> WriterConfig {
         WriterConfig {
             batch_max: 5_000,
@@ -979,6 +1172,7 @@ mod tests {
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
             Arc::new(crate::clock::SystemClock),
+            no_drain(),
         );
         for i in 0..10 {
             tx.send(ping_event(&c, i)).await.unwrap();
@@ -1002,6 +1196,7 @@ mod tests {
             wake.clone(),
             metrics.clone(),
             Arc::new(crate::clock::SystemClock),
+            no_drain(),
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))
             .await

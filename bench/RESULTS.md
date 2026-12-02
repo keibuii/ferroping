@@ -184,3 +184,12 @@ channel. Not benchmarked yet; the final run is a later task of the hardening pla
 The clock read for a ping moved inside the per-check lock (`Registry::apply_ping_then` takes a
 `now` closure), so `last_ping_at` cannot go backwards when two pings race. Same number of clock
 reads and locks as before; not benchmarked separately.
+
+## 2026-12-03: writer on its own connection; checkpoint on shutdown (not yet benchmarked)
+
+The writer now checks one connection out of the pool at start and keeps it (the pool grew
+from 8 to 9 so the other users still share 8). Batches no longer pay a pool `acquire` each,
+and the per-batch `PRAGMA synchronous` toggle stays on that connection. `merge_staged` runs
+on the same connection. `connect_tuned` sets `journal_size_limit = 64 MiB`; shutdown runs
+`wal_checkpoint(TRUNCATE)` and closes the pool (off the hot path). Not benchmarked
+separately; the final run is a later task of the hardening plan.

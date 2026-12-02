@@ -49,6 +49,10 @@ pub type DbResult<T> = Result<T, DbError>;
 /// SQLite page cache per connection, in MiB, when the caller does not choose.
 pub const DEFAULT_CACHE_MB: u32 = 16;
 
+/// Pool connections shared by HTTP handlers, the dispatcher and retention.
+/// The pool holds one more, which the writer keeps for itself.
+pub const SHARED_CONNECTIONS: u32 = 8;
+
 /// [`connect_tuned`] with the default page cache.
 pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     connect_tuned(path, DEFAULT_CACHE_MB).await
@@ -81,9 +85,14 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
         // directory needed, which matters in the `scratch` container image.
         .pragma("temp_store", "MEMORY")
         // Negative cache_size means KiB rather than pages.
-        .pragma("cache_size", format!("-{}", u64::from(cache_mb) * 1024));
+        .pragma("cache_size", format!("-{}", u64::from(cache_mb) * 1024))
+        // After a checkpoint, shrink a WAL that a burst grew back to 64 MiB
+        // instead of leaving it at its high-water mark forever.
+        .pragma("journal_size_limit", "67108864");
     let pool = SqlitePoolOptions::new()
-        .max_connections(8)
+        // The writer keeps one connection for itself (`writer::run_writer`);
+        // everyone else shares the rest.
+        .max_connections(SHARED_CONNECTIONS + 1)
         .connect_with(opts)
         .await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
