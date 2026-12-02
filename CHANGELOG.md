@@ -1,0 +1,39 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - unreleased
+
+### Added
+
+- **Ping API** compatible with Healthchecks: success, `start`, `fail`, `log`,
+  exit codes, `rid`, stored request bodies.
+- **Schedules**: period and cron (with time zones) schedules, grace periods, run
+  durations.
+- **Notifications** via Telegram, Slack, Discord and webhooks, through a durable
+  outbox with retries.
+- **Web dashboard** (askama + HTMX) and REST API `/api/v1` with API-key auth.
+- **Listen modes**: plain HTTP, Unix socket, TLS from files, and automatic TLS
+  with Let's Encrypt (TLS-ALPN-01). An optional HTTP → HTTPS redirect.
+  Proxy-aware client IPs through `trusted_proxies`.
+- **Operations**: `/healthz` (fails while database writes are failing) and
+  `/metrics` (Prometheus).
+- **Retention**: keeps the last N pings and status changes per check.
+- **Packaging**: a static container image (scratch, 18.6 MB), release binaries
+  for Linux (musl) and macOS, and examples for Docker Compose, Caddy, nginx and
+  systemd.
+- **Benchmarks**: `bench/` with a load generator and a 1-CPU Docker harness.
+
+### Known limitations and possible follow-ups
+
+- A crash can lose up to one write batch (150 ms) of ping history, and a `fail`
+  ping in the few milliseconds before its status change is written.
+- Every check is kept in memory: about 500–600 bytes each.
+- While merging staged pings (about every 1.5 s at full load), ferroping holds
+  SQLite's write lock for up to about 0.5 s. Other writes wait for it.
+- Ideas measured and set aside for now (see `bench/RESULTS.md`):
+  - a writer on rusqlite;
+  - an LSM store (fjall) for pings;
+  - merging staged pings in slices (would need staged rows clustered by check).

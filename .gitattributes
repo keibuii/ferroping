@@ -1,0 +1,22 @@
+# Normalize line endings: text files are stored with LF and checked out with LF,
+# so shell scripts and SQL migrations keep working on every OS.
+* text=auto eol=lf
+
+*.rs      text diff=rust
+*.toml    text
+*.md      text diff=markdown
+*.sql     text
+*.html    text diff=html
+*.css     text diff=css
+*.yml     text
+*.sh      text eol=lf
+
+# Generated or vendored: keep them out of diffs and language statistics.
+Cargo.lock          linguist-generated=true -diff
+.sqlx/*.json        linguist-generated=true -diff
+static/htmx.min.js  linguist-vendored=true -diff
+
+# Binary
+*.png  binary
+*.ico  binary
+*.db   binary

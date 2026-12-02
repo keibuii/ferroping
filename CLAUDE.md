@@ -1,0 +1,133 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+ferroping is a Healthchecks-compatible heartbeat monitor: one Rust binary (axum + tokio)
+with an embedded SQLite database. Its design goal is high ping throughput on 1 CPU.
+The spec is `docs/superpowers/specs/2026-12-02-ferroping-v0.1-design.md`. Its data flow
+is in `docs/architecture.md`.
+
+## Commands
+
+```sh
+cargo run                                   # needs DATABASE_URL (from .env) or SQLX_OFFLINE=true
+cargo test --all-features                   # whole suite
+cargo test --lib writer                     # unit tests whose path contains "writer"
+cargo test --test ping_api                  # one integration test file (tests/ping_api.rs)
+cargo test --lib writer::tests::name -- --exact
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --no-default-features --all-targets -- -D warnings   # build without TLS; CI checks both
+```
+
+Through the `rtk` hook, `cargo test` output is compressed. Use `rtk proxy cargo test …`
+when you need the full output (panics, assertion messages).
+
+### SQL / sqlx workflow
+
+- **Compile-time checks.** `sqlx::query!` is checked against `dev.db` (`.env` has
+  `DATABASE_URL=sqlite://dev.db`). Without it, the build uses `.sqlx/`.
+- **After changing any `query!` SQL:** run `cargo sqlx prepare -- --all-targets` and
+  commit `.sqlx/`. CI and Docker build with `SQLX_OFFLINE=true`.
+- **Schema changes.** The schema has not been released yet, so changes are edited
+  directly into `migrations/0001_init.sql`. After such an edit, recreate the dev DB
+  before preparing:
+  `rm -f dev.db dev.db-wal dev.db-shm && sqlx database create && sqlx migrate run`
+  (in zsh, use explicit file names: a glob that matches nothing aborts the command).
+- **Dynamic SQL** (`sqlx::query(String)`) must be wrapped in `sqlx::AssertSqlSafe(...)`.
+
+### Benchmarks
+
+`bench/run.sh [plain|tls|caddy]` runs in Docker with ferroping pinned to one CPU.
+Variables: `RATE=20000`, `CHECKS=10000`, `DURATION`, … The headline number is
+**saved/s**, read from `/metrics`, not 2xx/s. The script fails if
+`ferroping_writer_errors_total` is not 0. Every performance experiment, including the
+reverted ones, is recorded in `bench/RESULTS.md`. Add to it when you change the hot
+path, the writer or the schema.
+
+## Architecture (the parts that span files)
+
+**Hot path.** `http/ping.rs` handles a ping:
+1. looks the UUID up in the in-memory `Registry` (`state.rs`, a `DashMap` holding every
+   check; an unknown UUID gets a 404 without touching the DB);
+2. reserves a slot in the writer's bounded channel with `try_reserve`, or answers
+   `503 Retry-After: 1`;
+3. applies the ping in memory (status, deadline, duration);
+4. sends a `WriteEvent`.
+
+Status is authoritative in memory. The DB is the durable copy, reloaded at startup
+(`app::build_with`).
+
+**Single writer.** `writer.rs` is the only code that writes pings, flips and runtime
+state.
+- It runs on its own thread: under a multi-thread runtime, `spawn_blocking` starts a
+  `current_thread` runtime; under a `current_thread` runtime (tests) it runs inline.
+- It batches up to `writer_batch_max` events or `writer_flush_ms`.
+- Any flip forces an immediate commit.
+- Invariant: a flip row and its `outbox` rows are inserted in the **same transaction**,
+  so an alert is never lost after commit.
+- A failed batch is kept and retried with backoff, never dropped. Meanwhile
+  `metrics.writer_failing` makes `/healthz` return 503.
+- Events for checks deleted while queued are skipped row by row (`WHERE EXISTS` or a
+  NULL `seq`), never failing the batch.
+
+**Ping storage is split.**
+- The writer appends to `pings_new`.
+- Every 10 batches (and on shutdown, and before retention) `merge_staged` moves the
+  rows into `pings_main` with one `INSERT … ORDER BY check_seq, id`.
+- `pings` is a **VIEW** (UNION ALL of both), with an `INSTEAD OF INSERT` trigger that
+  routes inserts to `pings_new`. Read through `pings`; write only `pings_new`.
+- Ping ids come from `pings_new`'s AUTOINCREMENT and are copied on merge.
+- Pings reference checks by the integer `checks.seq` (AUTOINCREMENT, never reused),
+  not the UUID text.
+- `page_size` is 16 KiB and must be set before WAL is enabled.
+- Why it is built this way: random index-page writes were the throughput limit at
+  100k checks (see `bench/RESULTS.md`).
+
+**Other background tasks**, all spawned in `app.rs`:
+- **`scheduler.rs`**: a min-heap of deadlines with lazy invalidation (an entry whose
+  time no longer matches the check's current deadline is skipped). It emits `down`
+  flips through the same writer channel.
+- **`notify/dispatcher.rs`**: delivers due `outbox` rows with exponential backoff, up
+  to `MAX_ATTEMPTS`. The writer wakes it through a `Notify` after commits that created
+  outbox rows.
+- **`retention.rs`**: every `retention_interval_secs`, trims history only for checks
+  whose `(n_pings, status)` changed since the last pass. It works per check through
+  the `(check_seq, id)` index, 200 checks per transaction.
+
+**Shared logic.** `http/api/checks.rs` and `http/api/channels.rs` hold service
+functions used by both the REST API and the dashboard (`http/dashboard/`, askama
+templates in `templates/`, HTMX, static files embedded from `static/`). Changes made
+there update both the DB and the `Registry`/scheduler.
+
+**Listeners.** `server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. TLS uses a
+hand-written accept loop (tokio-rustls + hyper-util), gated by the default `tls` Cargo
+feature. Config comes from `config.rs` (figment): defaults ← TOML ← `FERROPING_*` env.
+When you add a config field, also add it to both READMEs' config tables (`README.md`
+and `README.vi.md`).
+
+**SQLite pragmas.** They are set in `db::connect_tuned`. `temp_store = MEMORY` is
+required: the `scratch` Docker image has no `/tmp`, and without it SQLite fails with
+`SQLITE_IOERR_GETTEMPPATH`.
+
+## Testing patterns
+
+- **Unit tests** live in `#[cfg(test)] mod tests` beside the code, or in
+  `src/db/tests.rs` and `src/notify/tests.rs`. `db::tests::test_pool()` gives a
+  migrated pool on a temp file.
+- **Integration tests** (`tests/*.rs`) use `tests/common/mod.rs`:
+  - `TestApp::spawn(|cfg| …)` starts the full app in-process;
+  - `WriterMode::Paused` keeps the queue undrained, to test 503s and backpressure;
+  - `eventually(timeout, || …)` polls for asynchronous effects;
+  - `app.count(sql)` runs a quick SQL count.
+- **Query plans.** For hot queries, tests assert on `EXPLAIN QUERY PLAN` output. Read
+  column 4 (`detail`) with `query_as::<_, (i64, i64, i64, String)>`.
+- **Time.** The scheduler's tests use `TokioClock` with paused Tokio time.
+
+## Conventions
+
+- **Comments for Rust learners.** The code is written for a reader learning Rust.
+  Every module starts with a `//!` doc that says what it does and lists the
+  "Rust concepts shown here". Keep that style in new modules. Comments explain *why*.
+- **Ping UUIDs are secrets.** Log them only through `model::mask_id`.
+- **Commits** follow Conventional Commits (`feat:`, `fix:`, `perf:`, `docs:`, `bench:`, …).

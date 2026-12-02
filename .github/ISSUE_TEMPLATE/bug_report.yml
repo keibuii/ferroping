@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: Commands, requests or configuration that show the problem.
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: ferroping version
+      description: Output of `ferroping --version`, or the image tag.
+    validations:
+      required: true
+  - type: dropdown
+    id: deploy
+    attributes:
+      label: How do you run it?
+      options:
+        - Docker image
+        - Release binary
+        - Built from source
+        - Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant log lines. Ping UUIDs are masked in ferroping's logs, but check for secrets before pasting.
+      render: text

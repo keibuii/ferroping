@@ -1,0 +1,284 @@
+# ferroping
+
+**Công cụ giám sát heartbeat nhẹ, chịu tải cao, viết bằng Rust 🦀**
+
+[English](README.md)
+
+Cron job, tác vụ backup hay worker của bạn gửi ping tới ferroping mỗi khi chạy.
+Nếu ping không đến đúng hạn, hoặc tác vụ báo lỗi, ferroping cảnh báo cho bạn qua
+Telegram, Slack, Discord hoặc webhook.
+
+URL ping tương thích với [Healthchecks.io](https://healthchecks.io), nên các
+script hiện có vẫn chạy được. ferroping chỉ là một file chạy duy nhất, kèm sẵn
+cơ sở dữ liệu SQLite, và được thiết kế để xử lý hàng chục nghìn ping mỗi giây
+trên một CPU.
+
+## Tính năng
+
+- **API ping tương thích Healthchecks**: `/ping/<uuid>`, `/start`, `/fail`,
+  `/log`, `/<mã-thoát>`, kèm `rid` cho các lần chạy song song.
+- **Lịch theo chu kỳ hoặc theo cron**, cron theo múi giờ bất kỳ, có thời gian ân hạn.
+- **Đo thời gian chạy** tính từ ping `start` đến ping kết thúc.
+- **Thông báo** qua Telegram, Slack, Discord và webhook. Cảnh báo được ghi vào
+  một hàng đợi bền vững (outbox) và được thử lại với backoff, nên khởi động lại
+  hay API chat chập chờn cũng không làm mất cảnh báo.
+- **Dashboard web** (render phía server, không cần build JavaScript) và **REST API**.
+- **Chạy độc lập** (HTTP thường, TLS từ file, hoặc tự lấy chứng chỉ Let's
+  Encrypt) **hoặc sau bất kỳ reverse proxy nào** (Caddy, nginx, Traefik,
+  Cloudflare Tunnel…). Cũng có thể lắng nghe qua Unix socket.
+- **`/metrics`** theo định dạng Prometheus và **`/healthz`** cho load balancer.
+- **Gọn nhẹ**: image container 18.6 MB, khoảng 15 MB RAM với 10.000 check.
+
+## Bắt đầu nhanh
+
+### Docker
+
+```sh
+docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
+  -e FERROPING_BASE_URL=http://localhost:8000 \
+  -e FERROPING_ADMIN_PASSWORD=change-me \
+  -e FERROPING_API_KEY=change-me-too \
+  ghcr.io/keibuii/ferroping:latest
+```
+
+Mở <http://localhost:8000>, đăng nhập, tạo một check và sao chép URL ping của nó.
+
+### File chạy
+
+Tải bản phát hành cho Linux (x86_64 / arm64, musl tĩnh) hoặc macOS ở
+[Releases](https://github.com/KeiBuii/ferroping/releases), hoặc tự build:
+
+```sh
+cargo install --git https://github.com/KeiBuii/ferroping
+FERROPING_ADMIN_PASSWORD=change-me ferroping
+```
+
+`ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi thoát.
+
+### Gửi ping
+
+```sh
+# ở cuối một cron job
+curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<uuid>
+
+# hoặc bọc tác vụ: báo bắt đầu, rồi báo mã thoát
+curl -fsS -m 10 http://localhost:8000/ping/<uuid>/start
+./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<uuid>/$?
+```
+
+[`examples/cron-wrapper.sh`](examples/cron-wrapper.sh) làm sẵn việc này, và gửi
+kèm những dòng output cuối của tác vụ.
+
+## API ping
+
+Mọi endpoint đều nhận `GET`, `HEAD` và `POST`.
+
+| Endpoint | Ý nghĩa |
+|---|---|
+| `/ping/<uuid>` | Thành công |
+| `/ping/<uuid>/start` | Tác vụ bắt đầu (để đo thời gian chạy) |
+| `/ping/<uuid>/fail` | Tác vụ lỗi: check chuyển sang down ngay |
+| `/ping/<uuid>/log` | Chỉ lưu thông điệp, không đổi trạng thái |
+| `/ping/<uuid>/<0-255>` | Mã thoát: 0 là thành công, khác 0 là lỗi |
+
+- **`?rid=<id>`** ghép một `start` với lần kết thúc tương ứng khi các lần chạy chồng nhau.
+- **Body của request** (POST) được lưu cùng ping, cắt còn `ping_body_limit`
+  (mặc định 10 KiB). Request lớn hơn 1 MiB bị từ chối.
+- **Phản hồi**: `200 OK`. UUID không tồn tại trả `404 not found`. Khi hàng đợi
+  ghi đã đầy, ferroping trả `503` kèm `Retry-After: 1` thay vì dùng bộ nhớ vô hạn.
+- **Check đang tạm dừng** sẽ chạy lại khi nhận ping kế tiếp.
+
+### Quy tắc trạng thái
+
+Giống Healthchecks:
+
+- **Ping đầu tiên**: check mới chuyển sang `up` khi nhận ping thành công đầu tiên.
+- **Lịch theo chu kỳ**: down khi không có ping nào trong *chu kỳ + ân hạn*.
+- **Lịch cron**: down khi lần chạy dự kiến trễ quá *ân hạn*.
+- **Lần chạy chưa xong**: có `start` mà quá *ân hạn* không thấy báo kết thúc thì down.
+- **Khi nào được báo**: chỉ khi chuyển giữa `up` và `down`. Nhiều ping liên
+  tiếp cùng trạng thái thì không báo.
+
+### Chuyển từ Healthchecks sang
+
+Chỉ URL ping là tương thích; REST API là thiết kế riêng của ferroping.
+
+1. **Tạo lại từng check** bằng `POST /api/v1/checks`, truyền UUID cũ vào
+   `"id"`, để các tác vụ giữ nguyên URL.
+2. **Cập nhật script**: thay `https://hc-ping.com` (hoặc host Healthchecks của
+   bạn) bằng `base_url` của ferroping.
+
+## Cấu hình
+
+Cấu hình được đọc theo thứ tự sau, cái sau ghi đè cái trước:
+
+1. giá trị mặc định;
+2. file TOML (`--config đường-dẫn` hoặc `FERROPING_CONFIG`; xem
+   [`examples/ferroping.toml`](examples/ferroping.toml));
+3. biến môi trường.
+
+Mỗi khóa bên dưới cũng là một khóa TOML, viết thường và bỏ tiền tố
+(`FERROPING_LISTEN` → `listen`). Với biến môi trường, danh sách viết cách nhau
+bằng dấu phẩy.
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, hoặc `unix:/đường/dẫn.sock` |
+| `FERROPING_DATA_DIR` | `./data` (`/data` trong Docker) | Cơ sở dữ liệu, khóa bí mật và chứng chỉ ACME |
+| `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | URL công khai, dùng trong URL ping và link cảnh báo |
+| `FERROPING_ADMIN_PASSWORD` | chưa đặt | Mật khẩu dashboard. Không đặt thì không đăng nhập dashboard được |
+| `FERROPING_API_KEY` | chưa đặt | Khóa REST API. Không đặt thì API bị tắt |
+| `FERROPING_SECRET_KEY` | tự sinh | Base64, ít nhất 64 byte; dùng để mã hóa cookie phiên. Không đặt thì tự sinh vào `<data_dir>/secret.key` |
+| `FERROPING_PING_BODY_LIMIT` | `10240` | Số byte của body ping được lưu |
+| `FERROPING_WRITER_BATCH_MAX` | `5000` | Số sự kiện trong một transaction |
+| `FERROPING_WRITER_FLUSH_MS` | `150` | Thời gian tối đa một ping chờ trước khi được ghi |
+| `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Số ping được phép chờ ghi; vượt quá thì trả `503` |
+| `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check |
+| `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check |
+| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn lịch sử cũ một lần |
+| `FERROPING_SQLITE_CACHE_MB` | `16` | Bộ nhớ đệm trang SQLite cho mỗi kết nối |
+| `FERROPING_TRUSTED_PROXIES` | trống | IP/CIDR được phép đặt IP client qua `X-Forwarded-For` / `Forwarded` |
+| `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` | chưa đặt | File PEM: phục vụ HTTPS bằng chứng chỉ này |
+| `FERROPING_ACME_DOMAINS` | trống | Lấy chứng chỉ Let's Encrypt cho các domain này |
+| `FERROPING_ACME_EMAIL` | chưa đặt | Email liên hệ cho Let's Encrypt |
+| `FERROPING_ACME_STAGING` | `false` | Dùng server staging của Let's Encrypt (để thử) |
+| `FERROPING_HTTP_REDIRECT_LISTEN` | chưa đặt | Khi bật TLS, nghe thêm ở đây (ví dụ `0.0.0.0:80`) và chuyển hướng sang HTTPS |
+| `FERROPING_METRICS_ENABLED` | `true` | Bật `/metrics` |
+| `FERROPING_LOG_FORMAT` | `pretty` | `pretty` hoặc `json` |
+
+Mức chi tiết của log đặt bằng `RUST_LOG` (ví dụ `RUST_LOG=ferroping=debug`).
+
+## Triển khai
+
+| Chế độ | Khi nào dùng | Cấu hình |
+|---|---|---|
+| HTTP thường | Sau proxy lo phần TLS, hoặc chạy ở máy | `FERROPING_LISTEN=127.0.0.1:8000` |
+| Unix socket | Sau proxy trên cùng máy | `FERROPING_LISTEN=unix:/run/ferroping/ferroping.sock` |
+| TLS từ file | Chạy độc lập, có chứng chỉ riêng | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` |
+| TLS tự động | Chạy độc lập, có domain công khai | `FERROPING_ACME_DOMAINS`, `FERROPING_ACME_EMAIL` |
+
+- **TLS tự động** dùng challenge TLS-ALPN-01, nên Let's Encrypt phải truy cập
+  được ferroping ở cổng 443. Chứng chỉ được lưu ở `<data_dir>/acme`.
+- **Cổng dưới 1024** cần quyền `CAP_NET_BIND_SERVICE` nếu không chạy bằng root.
+  Unit systemd trong `examples/` đã đặt sẵn quyền này. Với Docker, map
+  `443:8443` như trong `examples/docker-compose.yml`.
+- **Bản build chỉ dùng sau proxy** có thể bỏ phần TLS:
+  `cargo build --release --no-default-features`.
+
+### Ví dụ
+
+Thư mục [`examples/`](examples/) có:
+
+- `docker-compose.yml`: chạy độc lập với Let's Encrypt;
+- `docker-compose.caddy.yml` kèm `Caddyfile`, và `nginx.conf`: chạy sau proxy;
+- `ferroping.service`: unit systemd đã được siết bảo mật.
+
+### Chạy sau reverse proxy
+
+- **Đặt `FERROPING_BASE_URL`** là URL `https://` công khai. Cookie phiên sẽ
+  được đánh dấu `Secure` khi URL này là https.
+- **Đặt `FERROPING_TRUSTED_PROXIES`** là địa chỉ của proxy, để IP client được
+  lưu là IP thật và không bị giả mạo.
+- **Tắt hoặc lọc access log của proxy cho `/ping/`.** UUID trong URL ping chính
+  là khóa bí mật: ai có nó đều gửi ping được. ferroping che UUID trong log của
+  mình, nhưng proxy thì ghi lại đầy đủ mọi URL. `examples/nginx.conf` có sẵn
+  `access_log off` cho đường dẫn này.
+
+## REST API
+
+Mọi endpoint nằm dưới `/api/v1`. Xác thực bằng `Authorization: Bearer <api_key>`
+hoặc `X-Api-Key: <api_key>`. Dữ liệu vào và ra đều là JSON. Lỗi có dạng
+`{"error": "...", "code": "..."}`.
+
+| Phương thức và đường dẫn | Tác dụng |
+|---|---|
+| `GET /checks`, `POST /checks` | Liệt kê, tạo mới |
+| `GET`, `PATCH`, `DELETE /checks/{id}` | Xem, sửa, xóa |
+| `POST /checks/{id}/pause` | Tạm dừng đến ping kế tiếp |
+| `GET /checks/{id}/pings`, `GET /checks/{id}/flips` | Lịch sử ping, các lần đổi trạng thái |
+| `GET /channels`, `POST /channels` | Liệt kê, tạo mới |
+| `GET`, `PATCH`, `DELETE /channels/{id}` | Xem, sửa, xóa |
+| `POST /channels/{id}/test` | Gửi tin nhắn thử |
+
+```sh
+curl -X POST http://localhost:8000/api/v1/checks \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "nightly-backup", "schedule": {"kind": "cron", "cron": "0 3 * * *", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 1800}'
+```
+
+Lịch theo chu kỳ có dạng `{"kind": "period", "period_secs": 3600}`. Các trường
+tùy chọn:
+
+- `id`: giữ UUID có sẵn;
+- `description`, `tags`;
+- `channels`: danh sách id kênh cần báo.
+
+## Thông báo
+
+Tạo kênh trong dashboard (**Channels → New**) hoặc bằng `POST /api/v1/channels`,
+với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các check và bấm **Test**.
+
+| `kind` | `config` |
+|---|---|
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Tạo bot bằng @BotFather và thêm bot vào nhóm chat |
+| `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
+| `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
+| `webhook` | `{"url": "https://example.com/hook"}`: nhận một POST JSON |
+
+Mỗi cảnh báo gồm tên check, trạng thái mới, thời điểm ping cuối và link tới
+dashboard. Gửi lỗi thì được thử lại với backoff tăng dần, tối đa 5 lần. Sau đó
+cảnh báo được tính là thất bại trong log và trong `/metrics`.
+
+## Đánh đổi về độ bền dữ liệu
+
+ferroping ghi vào SQLite theo từng lô; đó là lý do nó nhanh. Hệ quả là:
+
+- **Lịch sử ping**: khi bị sập (mất điện, `kill -9`) có thể mất tối đa một lô
+  lịch sử ping, tức tối đa 150 ms theo mặc định. Trạng thái và cảnh báo không
+  bị ảnh hưởng bởi việc này.
+- **Đổi trạng thái**: được ghi ngay. Mỗi lần đổi được lưu trong cùng
+  transaction với các cảnh báo của nó, và cảnh báo chưa gửi sẽ được gửi lại sau
+  khi khởi động lại. Các hạn bị lỡ trong lúc ferroping tắt được phát hiện ngay
+  khi khởi động.
+- **Kẽ hở duy nhất**: một ping `fail` trong vài mili giây trước khi lần đổi
+  trạng thái của nó được ghi. Nếu sập cứng đúng lúc đó, có thể mất đúng một cảnh
+  báo này.
+- **Đĩa lỗi**: nếu SQLite không ghi được, ferroping giữ lại lô và thử lại. Ping
+  nhận `503` và `/healthz` báo lỗi cho đến khi đĩa hoạt động lại.
+
+## Hiệu năng
+
+Đo trong container Docker giới hạn **1 CPU**, với 100.000 check được ping lần
+lượt (trường hợp tệ nhất cho cơ sở dữ liệu). Chi tiết và cách đo:
+[`bench/RESULTS.md`](bench/RESULTS.md).
+
+| Kịch bản | Ping nhận/s | Ping lưu/s | Độ trễ p99 |
+|---|---|---|---|
+| HTTP thường, gửi 25.000/s | 25.000 | **23.500** | 3,0 ms |
+| HTTP thường, 10.000 check, quá tải | 35.800 | **32.600** | 3,9 ms |
+| TLS (file chứng chỉ), quá tải | 18.300 | 15.200 | 3,9 ms |
+| Sau Caddy chạy trên cùng CPU | 8.200 | 8.100 | 21,6 ms |
+
+Bộ nhớ: khoảng 15 MB lúc rảnh với 10.000 check; 70–100 MB với 100.000 check.
+
+## Lộ trình
+
+Những thứ sau chưa có trong v0.1 và là ứng viên cho các phiên bản sau:
+
+- nhiều người dùng, nhóm và phân quyền;
+- kênh email, Zalo, PagerDuty và SMS;
+- gửi số liệu kèm ping, quy tắc ngưỡng, phát hiện thời gian chạy bất thường;
+- nhóm check, chủ động kiểm tra khi lỡ ping;
+- lưu trữ ngoài SQLite, chạy dự phòng (high availability);
+- ping qua email, URL ping theo slug, trang trạng thái và badge.
+
+## Đóng góp
+
+Xem [CONTRIBUTING.md](CONTRIBUTING.md). [docs/architecture.md](docs/architecture.md)
+giải thích cách các phần ghép với nhau. Code có chú thích dành cho người đang
+học Rust: mỗi module mở đầu bằng ghi chú về các khái niệm Rust mà nó minh họa.
+
+## Giấy phép
+
+Phát hành theo [Apache License 2.0](LICENSE-APACHE) hoặc
+[giấy phép MIT](LICENSE-MIT), tùy bạn chọn.

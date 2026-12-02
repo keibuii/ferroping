@@ -1,0 +1,286 @@
+# ferroping
+
+**Lightweight, high-throughput heartbeat monitor written in Rust 🦀**
+
+[Tiếng Việt](README.vi.md)
+
+Your cron jobs, backups and workers ping ferroping when they run. If a ping
+doesn't arrive on time, or a job reports a failure, ferroping alerts you on
+Telegram, Slack, Discord or a webhook.
+
+The ping URLs are compatible with [Healthchecks.io](https://healthchecks.io), so
+existing scripts keep working. ferroping is a single static binary with an
+embedded SQLite database, built to handle tens of thousands of pings per second
+on one CPU.
+
+## Features
+
+- **Healthchecks-compatible ping API**: `/ping/<uuid>`, `/start`, `/fail`,
+  `/log`, `/<exit-code>`, with `rid` for concurrent runs.
+- **Period and cron schedules**, cron in any time zone, with a grace period.
+- **Run durations** measured from a `start` ping to the completion ping.
+- **Notifications** via Telegram, Slack, Discord and webhooks. Alerts go through
+  a durable outbox and are retried with backoff, so a restart or a flaky chat
+  API doesn't lose them.
+- **Web dashboard** (server-rendered, no JavaScript build) and a **REST API**.
+- **Runs standalone** (plain HTTP, TLS from files, or automatic Let's Encrypt
+  certificates) **or behind any reverse proxy** (Caddy, nginx, Traefik,
+  Cloudflare Tunnel…). It can also listen on a Unix socket.
+- **`/metrics`** in Prometheus format and **`/healthz`** for load balancers.
+- **Small**: an 18.6 MB container image and ~15 MB of RAM with 10 000 checks.
+
+## Quick start
+
+### Docker
+
+```sh
+docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
+  -e FERROPING_BASE_URL=http://localhost:8000 \
+  -e FERROPING_ADMIN_PASSWORD=change-me \
+  -e FERROPING_API_KEY=change-me-too \
+  ghcr.io/keibuii/ferroping:latest
+```
+
+Open <http://localhost:8000>, log in, create a check, and copy its ping URL.
+
+### Binary
+
+Download a release for Linux (x86_64 / arm64, static musl) or macOS from
+[Releases](https://github.com/KeiBuii/ferroping/releases), or build it yourself:
+
+```sh
+cargo install --git https://github.com/KeiBuii/ferroping
+FERROPING_ADMIN_PASSWORD=change-me ferroping
+```
+
+`ferroping check-config` prints the effective configuration (secrets redacted)
+and exits.
+
+### Send a ping
+
+```sh
+# at the end of a cron job
+curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<uuid>
+
+# or wrap the job: start, then the exit code
+curl -fsS -m 10 http://localhost:8000/ping/<uuid>/start
+./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<uuid>/$?
+```
+
+[`examples/cron-wrapper.sh`](examples/cron-wrapper.sh) does this for you and also
+sends the last lines of the job's output.
+
+## Ping API
+
+Every endpoint accepts `GET`, `HEAD` and `POST`.
+
+| Endpoint | Meaning |
+|---|---|
+| `/ping/<uuid>` | Success |
+| `/ping/<uuid>/start` | The job started (used to measure its duration) |
+| `/ping/<uuid>/fail` | The job failed: the check goes down immediately |
+| `/ping/<uuid>/log` | Store a message, no status change |
+| `/ping/<uuid>/<0-255>` | Exit code: 0 is success, anything else is a failure |
+
+- **`?rid=<id>`** pairs a `start` with its completion when runs overlap.
+- **Request bodies** (POST) are stored with the ping, cut to `ping_body_limit`
+  (10 KiB by default). Requests over 1 MiB are rejected.
+- **Responses**: `200 OK`. An unknown UUID returns `404 not found`. When the
+  write queue is full, ferroping returns `503` with `Retry-After: 1` instead of
+  using unbounded memory.
+- **Paused checks** resume on their next ping.
+
+### Status rules
+
+These follow Healthchecks:
+
+- **First ping**: a new check becomes `up` on its first success.
+- **Period schedule**: down when no ping arrives within *period + grace*.
+- **Cron schedule**: down when the expected run is more than *grace* late.
+- **Unfinished run**: a `start` with no completion within *grace* means down.
+- **When you're notified**: only on a change between `up` and `down`. Repeated
+  pings in the same state are quiet.
+
+### Migrating from Healthchecks
+
+Only the ping URLs are compatible; the REST API is ferroping's own.
+
+1. **Recreate each check** with `POST /api/v1/checks`, passing its existing UUID
+   as `"id"`, so your jobs keep their URLs.
+2. **Update your scripts**: replace `https://hc-ping.com` (or your own Healthchecks
+   host) with your ferroping `base_url`.
+
+## Configuration
+
+Settings are read in this order, later wins:
+
+1. built-in defaults;
+2. a TOML file (`--config path` or `FERROPING_CONFIG`; see
+   [`examples/ferroping.toml`](examples/ferroping.toml));
+3. environment variables.
+
+Each key below is also a TOML key, written in lowercase without the prefix
+(`FERROPING_LISTEN` → `listen`). Lists are comma-separated in environment
+variables.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, or `unix:/path/to.sock` |
+| `FERROPING_DATA_DIR` | `./data` (`/data` in Docker) | Database, secret key and ACME certificates |
+| `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | Public URL, used in ping URLs and alert links |
+| `FERROPING_ADMIN_PASSWORD` | unset | Dashboard password. Unset means the dashboard login is disabled |
+| `FERROPING_API_KEY` | unset | REST API key. Unset means the API is disabled |
+| `FERROPING_SECRET_KEY` | generated | Base64, at least 64 bytes; encrypts session cookies. If unset, it is generated into `<data_dir>/secret.key` |
+| `FERROPING_PING_BODY_LIMIT` | `10240` | Bytes of a ping body that are stored |
+| `FERROPING_WRITER_BATCH_MAX` | `5000` | Events per database transaction |
+| `FERROPING_WRITER_FLUSH_MS` | `150` | Longest time a ping waits before it is written |
+| `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Pings that may wait for the database; beyond that, `503` |
+| `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check |
+| `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check |
+| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old history is trimmed |
+| `FERROPING_SQLITE_CACHE_MB` | `16` | SQLite page cache per connection |
+| `FERROPING_TRUSTED_PROXIES` | empty | IPs/CIDRs allowed to set the client IP through `X-Forwarded-For` / `Forwarded` |
+| `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` | unset | PEM files: serve HTTPS with this certificate |
+| `FERROPING_ACME_DOMAINS` | empty | Get certificates from Let's Encrypt for these domains |
+| `FERROPING_ACME_EMAIL` | unset | Contact address for Let's Encrypt |
+| `FERROPING_ACME_STAGING` | `false` | Use the Let's Encrypt staging server (for testing) |
+| `FERROPING_HTTP_REDIRECT_LISTEN` | unset | With TLS on, also listen here (e.g. `0.0.0.0:80`) and redirect to HTTPS |
+| `FERROPING_METRICS_ENABLED` | `true` | Serve `/metrics` |
+| `FERROPING_LOG_FORMAT` | `pretty` | `pretty` or `json` |
+
+Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
+
+## Deployment
+
+| Mode | When | Settings |
+|---|---|---|
+| Plain HTTP | Behind a proxy that handles TLS, or local use | `FERROPING_LISTEN=127.0.0.1:8000` |
+| Unix socket | Behind a proxy on the same host | `FERROPING_LISTEN=unix:/run/ferroping/ferroping.sock` |
+| TLS from files | Standalone, with your own certificate | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` |
+| Automatic TLS | Standalone, public domain | `FERROPING_ACME_DOMAINS`, `FERROPING_ACME_EMAIL` |
+
+- **Automatic TLS** uses the TLS-ALPN-01 challenge, so Let's Encrypt must reach
+  ferroping on port 443. Certificates are cached in `<data_dir>/acme`.
+- **Ports below 1024** need the `CAP_NET_BIND_SERVICE` capability when not
+  running as root. The systemd unit in `examples/` sets it. In Docker, map
+  `443:8443` as `examples/docker-compose.yml` does.
+- **A proxy-only build** can drop the TLS code:
+  `cargo build --release --no-default-features`.
+
+### Examples
+
+[`examples/`](examples/) has:
+
+- `docker-compose.yml`: standalone with Let's Encrypt;
+- `docker-compose.caddy.yml` with a `Caddyfile`, and `nginx.conf`: behind a proxy;
+- `ferroping.service`: a hardened systemd unit.
+
+### Behind a reverse proxy
+
+- **Set `FERROPING_BASE_URL`** to the public `https://` URL. Session cookies
+  are marked `Secure` when it is https.
+- **Set `FERROPING_TRUSTED_PROXIES`** to the proxy's address, so stored client
+  IPs are real and cannot be spoofed.
+- **Turn off or filter the proxy's access log for `/ping/`.** The UUID in a ping
+  URL is its secret: anyone who has it can send pings. ferroping masks UUIDs in
+  its own logs, but your proxy logs every full URL. `examples/nginx.conf` shows
+  `access_log off` for that location.
+
+## REST API
+
+All endpoints are under `/api/v1`. Authenticate with
+`Authorization: Bearer <api_key>` or `X-Api-Key: <api_key>`. Requests and
+responses are JSON. Errors look like `{"error": "...", "code": "..."}`.
+
+| Method and path | Action |
+|---|---|
+| `GET /checks`, `POST /checks` | List, create |
+| `GET`, `PATCH`, `DELETE /checks/{id}` | Read, update, delete |
+| `POST /checks/{id}/pause` | Pause until the next ping |
+| `GET /checks/{id}/pings`, `GET /checks/{id}/flips` | Ping history, status changes |
+| `GET /channels`, `POST /channels` | List, create |
+| `GET`, `PATCH`, `DELETE /channels/{id}` | Read, update, delete |
+| `POST /channels/{id}/test` | Send a test message |
+
+```sh
+curl -X POST http://localhost:8000/api/v1/checks \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"name": "nightly-backup", "schedule": {"kind": "cron", "cron": "0 3 * * *", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 1800}'
+```
+
+A period schedule is `{"kind": "period", "period_secs": 3600}`. Optional
+fields:
+
+- `id`: keep an existing UUID;
+- `description`, `tags`;
+- `channels`: a list of channel ids to notify.
+
+## Notifications
+
+Create a channel in the dashboard (**Channels → New**) or with
+`POST /api/v1/channels`, using a `kind` and a `config` from the table below.
+Then link it to checks and press **Test**.
+
+| `kind` | `config` |
+|---|---|
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Create the bot with @BotFather and add it to the chat |
+| `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
+| `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
+| `webhook` | `{"url": "https://example.com/hook"}`: receives a JSON POST |
+
+Each alert includes the check name, its new status, the last ping time, and a
+link to the dashboard. A failed delivery is retried with exponential backoff,
+up to 5 attempts. It then counts as failed in the logs and in `/metrics`.
+
+## Durability trade-offs
+
+ferroping writes to SQLite in batches; that is what makes it fast. As a result:
+
+- **Ping history**: a crash (power loss, `kill -9`) can lose up to one batch of
+  ping history, at most 150 ms by default. Statuses and alerts are not affected
+  by this.
+- **Status changes**: these are written right away. Each change is saved in the
+  same transaction as its alerts, and unsent alerts are resent after a restart.
+  Deadlines missed while ferroping was down are detected at startup.
+- **The one gap**: a `fail` ping during the few milliseconds before its status
+  change is written. On a hard crash in that window, that one alert can be lost.
+- **A failing disk**: if SQLite cannot write, ferroping keeps the batch and
+  retries it. Pings get `503` and `/healthz` reports the problem until it
+  recovers.
+
+## Performance
+
+Measured in a Docker container limited to **1 CPU**, with 100 000 checks pinged
+round-robin (the database's worst case). Details and method:
+[`bench/RESULTS.md`](bench/RESULTS.md).
+
+| Scenario | Accepted pings/s | Saved pings/s | p99 latency |
+|---|---|---|---|
+| Plain HTTP, 25 000/s offered | 25 000 | **23 500** | 3.0 ms |
+| Plain HTTP, 10 000 checks, overload | 35 800 | **32 600** | 3.9 ms |
+| TLS (cert files), overload | 18 300 | 15 200 | 3.9 ms |
+| Behind Caddy on the same CPU | 8 200 | 8 100 | 21.6 ms |
+
+Memory: ~15 MB idle with 10 000 checks; 70–100 MB with 100 000 checks.
+
+## Roadmap
+
+These are not in v0.1 and are candidates for later versions:
+
+- multiple users, teams and permissions;
+- email, Zalo, PagerDuty and SMS channels;
+- metric payloads in pings, threshold rules, duration anomalies;
+- check groups, and active probing when a ping is missed;
+- storage other than SQLite, high availability;
+- ping by email, slug-based ping URLs, status pages and badges.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). [docs/architecture.md](docs/architecture.md)
+explains how the pieces fit together. The code is commented for people
+learning Rust: each module starts with a note on the Rust concepts it shows.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
