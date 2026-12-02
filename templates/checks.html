@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Checks · ferroping{% endblock %}
+{% block content %}
+<div class="bar">
+  <h1>Checks</h1>
+  <div class="counts">
+    {% for (status, n) in counts %}<span class="badge {{ status }}">{{ status }} {{ n }}</span>{% endfor %}
+  </div>
+  <a class="button" href="/checks/new">New check</a>
+</div>
+<div hx-get="/partials/checks" hx-trigger="every 5s" hx-swap="innerHTML">
+  {% include "checks_table.html" %}
+</div>
+{% endblock %}

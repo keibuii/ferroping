@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod client_ip;
+pub mod dashboard;
 pub mod error;
 pub mod ping;
 
@@ -14,5 +15,6 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(ping::routes())
         .merge(api::routes(state.clone()))
+        .merge(dashboard::routes())
         .with_state(state)
 }

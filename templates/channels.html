@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Channels · ferroping{% endblock %}
+{% block content %}
+<div class="bar">
+  <h1>Notification channels</h1>
+  <a class="button" href="/channels/new">New channel</a>
+</div>
+{% if let Some(f) = flash %}<p class="notice">{{ f }}</p>{% endif %}
+{% if channels.is_empty() %}
+<p class="muted">No channels yet. Checks without channels change status silently.</p>
+{% else %}
+<table>
+  <thead><tr><th>Name</th><th>Kind</th><th>Target</th><th></th></tr></thead>
+  <tbody>
+  {% for c in channels %}
+    <tr>
+      <td>{{ c.name }}</td><td>{{ c.kind }}</td><td>{{ c.target }}</td>
+      <td class="actions">
+        <form method="post" action="/channels/{{ c.id }}/test" class="inline"><button>Test</button></form>
+        <form method="post" action="/channels/{{ c.id }}/delete" class="inline" onsubmit="return confirm('Delete this channel?')"><button class="danger">Delete</button></form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+{% endblock %}

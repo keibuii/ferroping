@@ -1,0 +1,279 @@
+mod common;
+
+use common::TestApp;
+use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
+use serde_json::json;
+
+async fn login(app: &TestApp) -> String {
+    let res = app
+        .client
+        .post(app.url("/login"))
+        .form(&[("password", "admin-pass")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let cookie = res.headers()[SET_COOKIE].to_str().unwrap();
+    cookie.split(';').next().unwrap().to_string()
+}
+
+async fn get(app: &TestApp, path: &str, cookie: &str) -> (u16, String) {
+    let res = app
+        .client
+        .get(app.url(path))
+        .header(COOKIE, cookie)
+        .send()
+        .await
+        .unwrap();
+    (res.status().as_u16(), res.text().await.unwrap())
+}
+
+async fn api_create(app: &TestApp, name: &str) -> String {
+    let res = app
+        .client
+        .post(app.url("/api/v1/checks"))
+        .bearer_auth("test-key")
+        .json(&json!({ "name": name }))
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = res.json().await.unwrap();
+    v["id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn dashboard_redirects_to_login() {
+    let app = TestApp::spawn(|_| {}).await;
+    for path in ["/", "/checks/new", "/channels"] {
+        let res = app.client.get(app.url(path)).send().await.unwrap();
+        assert_eq!(res.status(), 303, "{path}");
+        assert_eq!(res.headers()[LOCATION], "/login");
+    }
+    let res = app.client.get(app.url("/login")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+#[tokio::test]
+async fn wrong_password_rejected() {
+    let app = TestApp::spawn(|_| {}).await;
+    let res = app
+        .client
+        .post(app.url("/login"))
+        .form(&[("password", "nope")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    assert!(res.headers().get(SET_COOKIE).is_none());
+    assert!(res.text().await.unwrap().contains("Wrong password"));
+}
+
+#[tokio::test]
+async fn forged_cookie_is_rejected() {
+    let app = TestApp::spawn(|_| {}).await;
+    let (status, _) = get(&app, "/", "ferroping_session=9999999999").await;
+    assert_eq!(status, 303);
+}
+
+#[tokio::test]
+async fn login_disabled_without_admin_password() {
+    let app = TestApp::spawn(|c| c.admin_password = None).await;
+    let body = app
+        .client
+        .get(app.url("/login"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("FERROPING_ADMIN_PASSWORD"));
+    let res = app
+        .client
+        .post(app.url("/login"))
+        .form(&[("password", "")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn login_sets_secure_cookie_only_on_https() {
+    let https = TestApp::spawn(|c| c.base_url = "https://ping.example.com".into()).await;
+    let res = https
+        .client
+        .post(https.url("/login"))
+        .form(&[("password", "admin-pass")])
+        .send()
+        .await
+        .unwrap();
+    let c = res.headers()[SET_COOKIE].to_str().unwrap().to_string();
+    assert!(c.contains("Secure"), "{c}");
+    assert!(c.contains("HttpOnly"), "{c}");
+    assert!(c.contains("SameSite=Lax"), "{c}");
+
+    let http = TestApp::spawn(|_| {}).await;
+    let res = http
+        .client
+        .post(http.url("/login"))
+        .form(&[("password", "admin-pass")])
+        .send()
+        .await
+        .unwrap();
+    let c = res.headers()[SET_COOKIE].to_str().unwrap().to_string();
+    assert!(!c.contains("Secure"), "{c}");
+}
+
+#[tokio::test]
+async fn logged_in_user_sees_check_list_and_detail() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = api_create(&app, "nightly-backup").await;
+    let cookie = login(&app).await;
+    let (s, body) = get(&app, "/", &cookie).await;
+    assert_eq!(s, 200);
+    assert!(body.contains("nightly-backup"));
+    assert!(body.contains("hx-get=\"/partials/checks\""));
+    let (s, table) = get(&app, "/partials/checks", &cookie).await;
+    assert_eq!(s, 200);
+    assert!(table.contains("nightly-backup"));
+    let (s, detail) = get(&app, &format!("/checks/{id}"), &cookie).await;
+    assert_eq!(s, 200);
+    assert!(detail.contains(&format!("{}/ping/{id}", app.base)));
+}
+
+#[tokio::test]
+async fn create_check_via_form() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let res = app
+        .client
+        .post(app.url("/checks"))
+        .header(COOKIE, &cookie)
+        .form(&[
+            ("name", "from-form"),
+            ("description", ""),
+            ("tags", "a b"),
+            ("schedule_kind", "cron"),
+            ("period_secs", "86400"),
+            ("cron", "*/5 * * * *"),
+            ("tz", "UTC"),
+            ("grace_secs", "60"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let loc = res.headers()[LOCATION].to_str().unwrap().to_string();
+    let id: uuid::Uuid = loc.trim_start_matches("/checks/").parse().unwrap();
+    let c = app.state.registry.get(&id).unwrap();
+    assert_eq!(c.name, "from-form");
+    assert_eq!(c.tags, vec!["a", "b"]);
+
+    // Invalid input re-renders the form with the error.
+    let res = app
+        .client
+        .post(app.url("/checks"))
+        .header(COOKIE, &cookie)
+        .form(&[
+            ("name", "bad"),
+            ("schedule_kind", "cron"),
+            ("cron", "nope"),
+            ("tz", "UTC"),
+            ("grace_secs", "60"),
+            ("period_secs", "60"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    assert!(res.text().await.unwrap().contains("invalid cron"));
+}
+
+#[tokio::test]
+async fn templates_escape_html() {
+    let app = TestApp::spawn(|_| {}).await;
+    api_create(&app, "<script>alert(1)</script>").await;
+    let cookie = login(&app).await;
+    let (_, body) = get(&app, "/", &cookie).await;
+    assert!(!body.contains("<script>alert(1)</script>"));
+    assert!(body.contains("&#60;script&#62;") || body.contains("&lt;script&gt;"));
+}
+
+#[tokio::test]
+async fn pause_and_delete_via_forms() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = api_create(&app, "x").await;
+    let cookie = login(&app).await;
+    let res = app
+        .client
+        .post(app.url(&format!("/checks/{id}/pause")))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    assert_eq!(
+        app.state.registry.get(&id.parse().unwrap()).unwrap().status,
+        ferroping::model::Status::Paused
+    );
+    let res = app
+        .client
+        .post(app.url(&format!("/checks/{id}/delete")))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    assert!(!app.state.registry.contains(&id.parse().unwrap()));
+}
+
+#[tokio::test]
+async fn channel_form_creates_channel() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let res = app
+        .client
+        .post(app.url("/channels"))
+        .header(COOKIE, &cookie)
+        .form(&[
+            ("name", "tg"),
+            ("kind", "telegram"),
+            ("bot_token", "123:abc"),
+            ("chat_id", "42"),
+            ("url", ""),
+            ("webhook_url", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let (_, body) = get(&app, "/channels", &cookie).await;
+    assert!(body.contains("tg"));
+    assert!(body.contains("telegram"));
+}
+
+#[tokio::test]
+async fn static_htmx_served() {
+    let app = TestApp::spawn(|_| {}).await;
+    let res = app
+        .client
+        .get(app.url("/static/htmx.min.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert!(
+        res.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    let res = app
+        .client
+        .get(app.url("/static/nope.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+}

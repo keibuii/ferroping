@@ -1,0 +1,765 @@
+//! The web dashboard: server-rendered HTML (askama templates) plus a little
+//! HTMX for auto-refreshing the check list. No JavaScript build step.
+//!
+//! Rust concepts shown here:
+//! - `#[derive(Template)]`: askama compiles each template into Rust code at build
+//!   time, so a typo in a variable name is a compile error, and values are
+//!   HTML-escaped automatically.
+//! - Small "view model" structs that hold display-ready strings, keeping logic
+//!   out of templates.
+
+pub mod auth;
+
+use askama::Template;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Form, Router};
+use axum_extra::extract::PrivateCookieJar;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use self::auth::{Session, end_session, password_ok, start_session};
+use super::api::channels::{CreateChannel, create_channel, delete_channel, test_channel};
+use super::api::checks::{
+    CreateCheck, DEFAULT_GRACE_SECS, DEFAULT_PERIOD_SECS, ScheduleView, UpdateCheck, create_check,
+    delete_check, pause_check, update_check,
+};
+use super::error::ApiError;
+use crate::app::AppState;
+use crate::db;
+use crate::db::channels::{ChannelKind, ChannelRow};
+use crate::model::{Check, Schedule, Status};
+use crate::schedule;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
+        .route("/", get(index))
+        .route("/partials/checks", get(checks_partial))
+        .route("/checks/new", get(new_check_page))
+        .route("/checks", post(create_check_form))
+        .route("/checks/{id}", get(check_page).post(update_check_form))
+        .route("/checks/{id}/edit", get(edit_check_page))
+        .route("/checks/{id}/pause", post(pause_form))
+        .route("/checks/{id}/delete", post(delete_form))
+        .route("/channels", get(channels_page).post(create_channel_form))
+        .route("/channels/new", get(new_channel_page))
+        .route("/channels/{id}/delete", post(delete_channel_form))
+        .route("/channels/{id}/test", post(test_channel_form))
+        .route("/static/{file}", get(static_file))
+}
+
+// ---------- helpers ----------
+
+fn render<T: Template>(t: &T) -> Response {
+    match t.render() {
+        Ok(html) => Html(html).into_response(),
+        Err(e) => {
+            tracing::error!(error = %e, "template error");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+fn render_status<T: Template>(status: StatusCode, t: &T) -> Response {
+    let mut r = render(t);
+    *r.status_mut() = status;
+    r
+}
+
+/// "5m", "3h", "2d" — compact human durations.
+fn human(secs: i64) -> String {
+    let s = secs.abs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
+fn ago(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
+    match t {
+        None => "never".into(),
+        Some(t) => format!("{} ago", human((now - t).num_seconds())),
+    }
+}
+
+fn until(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
+    match t {
+        None => "—".into(),
+        Some(t) if t <= now => "overdue".into(),
+        Some(t) => format!("in {}", human((t - now).num_seconds())),
+    }
+}
+
+fn describe_schedule(s: &Schedule) -> String {
+    match s {
+        Schedule::Period { period } => format!("every {}", human(period.num_seconds())),
+        Schedule::Cron { expr, tz } => format!("cron \"{expr}\" ({})", tz.name()),
+    }
+}
+
+fn parse_id(s: &str) -> Option<Uuid> {
+    s.parse().ok()
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+// ---------- view models ----------
+
+pub struct CheckRow {
+    pub id: String,
+    pub name: String,
+    pub tags: String,
+    pub status: &'static str,
+    pub schedule: String,
+    pub last_ping: String,
+    pub next_due: String,
+}
+
+impl CheckRow {
+    fn new(c: &Check, now: DateTime<Utc>) -> CheckRow {
+        CheckRow {
+            id: c.id.to_string(),
+            name: c.name.clone(),
+            tags: c.tags.join(" "),
+            status: c.status.as_str(),
+            schedule: describe_schedule(&c.schedule),
+            last_ping: ago(now, c.last_ping_at),
+            next_due: until(now, schedule::deadline(c)),
+        }
+    }
+}
+
+fn sorted_rows(state: &AppState) -> Vec<CheckRow> {
+    let now = state.clock.now();
+    let mut checks = state.registry.list();
+    // Down first, then by name.
+    checks.sort_by_key(|c| (c.status != Status::Down, c.name.to_lowercase()));
+    checks.iter().map(|c| CheckRow::new(c, now)).collect()
+}
+
+// ---------- login ----------
+
+#[derive(Template)]
+#[template(path = "login.html")]
+struct LoginPage {
+    enabled: bool,
+    error: Option<String>,
+}
+
+async fn login_page(State(state): State<AppState>) -> Response {
+    render(&LoginPage {
+        enabled: state.cfg.admin_password.is_some(),
+        error: None,
+    })
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    password: String,
+}
+
+async fn login(
+    State(state): State<AppState>,
+    jar: PrivateCookieJar,
+    Form(f): Form<LoginForm>,
+) -> Response {
+    if password_ok(&state.cfg, &f.password) {
+        (start_session(&state, jar), Redirect::to("/")).into_response()
+    } else {
+        tracing::warn!("failed dashboard login");
+        render_status(
+            StatusCode::UNAUTHORIZED,
+            &LoginPage {
+                enabled: state.cfg.admin_password.is_some(),
+                error: Some("Wrong password.".into()),
+            },
+        )
+    }
+}
+
+async fn logout(jar: PrivateCookieJar) -> Response {
+    (end_session(jar), Redirect::to("/login")).into_response()
+}
+
+// ---------- checks ----------
+
+#[derive(Template)]
+#[template(path = "checks.html")]
+struct ChecksPage {
+    rows: Vec<CheckRow>,
+    counts: Vec<(&'static str, usize)>,
+}
+
+#[derive(Template)]
+#[template(path = "checks_table.html")]
+struct ChecksTable {
+    rows: Vec<CheckRow>,
+}
+
+async fn index(_s: Session, State(state): State<AppState>) -> Response {
+    let counts = state
+        .registry
+        .count_by_status()
+        .iter()
+        .map(|(s, n)| (s.as_str(), *n))
+        .collect();
+    render(&ChecksPage {
+        rows: sorted_rows(&state),
+        counts,
+    })
+}
+
+async fn checks_partial(_s: Session, State(state): State<AppState>) -> Response {
+    render(&ChecksTable {
+        rows: sorted_rows(&state),
+    })
+}
+
+pub struct PingRow {
+    pub kind: String,
+    pub at: String,
+    pub ago: String,
+    pub remote_addr: String,
+    pub duration: String,
+    pub body: String,
+}
+
+pub struct FlipRow {
+    pub from: &'static str,
+    pub to: &'static str,
+    pub at: String,
+    pub reason: String,
+}
+
+#[derive(Template)]
+#[template(path = "check_detail.html")]
+struct CheckPage {
+    row: CheckRow,
+    description: String,
+    ping_url: String,
+    grace: String,
+    last_duration: String,
+    n_pings: i64,
+    channels: Vec<String>,
+    pings: Vec<PingRow>,
+    flips: Vec<FlipRow>,
+}
+
+async fn check_page(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some(check) = parse_id(&id).and_then(|id| state.registry.get(&id)) else {
+        return Ok(not_found());
+    };
+    let now = state.clock.now();
+    let all_channels = db::channels::list(&state.pool).await?;
+    let pings = db::pings::list_for_check(&state.pool, check.id, 50)
+        .await?
+        .into_iter()
+        .map(|p| PingRow {
+            kind: match p.kind.exit_code() {
+                Some(c) => format!("exit {c}"),
+                None => p.kind.as_str().to_string(),
+            },
+            at: p.at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            ago: ago(now, Some(p.at)),
+            remote_addr: p.remote_addr.unwrap_or_default(),
+            duration: p.duration_ms.map(|d| format!("{d} ms")).unwrap_or_default(),
+            body: p.body,
+        })
+        .collect();
+    let flips = db::pings::list_flips(&state.pool, check.id, 20)
+        .await?
+        .into_iter()
+        .map(|f| FlipRow {
+            from: f.from.as_str(),
+            to: f.to.as_str(),
+            at: f.at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            reason: f.reason,
+        })
+        .collect();
+    Ok(render(&CheckPage {
+        row: CheckRow::new(&check, now),
+        description: check.description.clone(),
+        ping_url: format!("{}/ping/{}", state.cfg.base(), check.id),
+        grace: human(check.grace.num_seconds()),
+        last_duration: check
+            .last_duration_ms
+            .map(|d| format!("{d} ms"))
+            .unwrap_or_else(|| "—".into()),
+        n_pings: check.n_pings,
+        channels: all_channels
+            .iter()
+            .filter(|c| check.channel_ids.contains(&c.id))
+            .map(|c| format!("{} ({})", c.name, c.kind))
+            .collect(),
+        pings,
+        flips,
+    }))
+}
+
+pub struct ChannelOption {
+    pub id: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+#[derive(Template)]
+#[template(path = "check_form.html")]
+struct CheckFormPage {
+    action: String,
+    title: String,
+    form: CheckForm,
+    channels: Vec<ChannelOption>,
+    error: Option<String>,
+}
+
+/// The check form, as submitted by the browser.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckForm {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: String,
+    pub schedule_kind: String,
+    #[serde(default)]
+    pub period_secs: String,
+    #[serde(default)]
+    pub cron: String,
+    #[serde(default)]
+    pub tz: String,
+    #[serde(default)]
+    pub grace_secs: String,
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+impl CheckForm {
+    fn blank() -> CheckForm {
+        CheckForm {
+            name: String::new(),
+            description: String::new(),
+            tags: String::new(),
+            schedule_kind: "period".into(),
+            period_secs: DEFAULT_PERIOD_SECS.to_string(),
+            cron: "0 * * * *".into(),
+            tz: "UTC".into(),
+            grace_secs: DEFAULT_GRACE_SECS.to_string(),
+            channels: Vec::new(),
+        }
+    }
+
+    fn from_check(c: &Check) -> CheckForm {
+        let mut f = CheckForm::blank();
+        f.name = c.name.clone();
+        f.description = c.description.clone();
+        f.tags = c.tags.join(" ");
+        f.grace_secs = c.grace.num_seconds().to_string();
+        match &c.schedule {
+            Schedule::Period { period } => {
+                f.schedule_kind = "period".into();
+                f.period_secs = period.num_seconds().to_string();
+            }
+            Schedule::Cron { expr, tz } => {
+                f.schedule_kind = "cron".into();
+                f.cron = expr.clone();
+                f.tz = tz.name().to_string();
+            }
+        }
+        f.channels = c.channel_ids.iter().map(Uuid::to_string).collect();
+        f
+    }
+
+    fn number(field: &str, v: &str) -> Result<i64, ApiError> {
+        v.trim().parse().map_err(|_| {
+            ApiError::InvalidInput(format!("{field} must be a whole number of seconds"))
+        })
+    }
+
+    fn schedule(&self) -> Result<ScheduleView, ApiError> {
+        Ok(match self.schedule_kind.as_str() {
+            "cron" => ScheduleView::Cron {
+                cron: self.cron.trim().to_string(),
+                tz: self.tz.trim().to_string(),
+            },
+            _ => ScheduleView::Period {
+                period_secs: Self::number("period", &self.period_secs)?,
+            },
+        })
+    }
+
+    fn channel_ids(&self) -> Result<Vec<Uuid>, ApiError> {
+        self.channels
+            .iter()
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| ApiError::InvalidInput("bad channel id".into()))
+            })
+            .collect()
+    }
+
+    fn to_create(&self) -> Result<CreateCheck, ApiError> {
+        Ok(CreateCheck {
+            id: None,
+            name: self.name.clone(),
+            description: Some(self.description.clone()),
+            tags: Some(vec![self.tags.clone()]),
+            schedule: Some(self.schedule()?),
+            grace_secs: Some(Self::number("grace", &self.grace_secs)?),
+            channels: Some(self.channel_ids()?),
+        })
+    }
+
+    fn to_update(&self) -> Result<UpdateCheck, ApiError> {
+        let c = self.to_create()?;
+        Ok(UpdateCheck {
+            name: Some(c.name),
+            description: c.description,
+            tags: c.tags,
+            schedule: c.schedule,
+            grace_secs: c.grace_secs,
+            channels: c.channels,
+        })
+    }
+}
+
+async fn channel_options(
+    state: &AppState,
+    selected: &[String],
+) -> Result<Vec<ChannelOption>, ApiError> {
+    Ok(db::channels::list(&state.pool)
+        .await?
+        .into_iter()
+        .map(|c| ChannelOption {
+            selected: selected.contains(&c.id.to_string()),
+            id: c.id.to_string(),
+            label: format!("{} ({})", c.name, c.kind),
+        })
+        .collect())
+}
+
+async fn form_page(
+    state: &AppState,
+    action: String,
+    title: &str,
+    form: CheckForm,
+    error: Option<String>,
+) -> Result<Response, ApiError> {
+    let status = if error.is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::OK
+    };
+    let channels = channel_options(state, &form.channels).await?;
+    Ok(render_status(
+        status,
+        &CheckFormPage {
+            action,
+            title: title.to_string(),
+            form,
+            channels,
+            error,
+        },
+    ))
+}
+
+async fn new_check_page(_s: Session, State(state): State<AppState>) -> Result<Response, ApiError> {
+    form_page(
+        &state,
+        "/checks".into(),
+        "New check",
+        CheckForm::blank(),
+        None,
+    )
+    .await
+}
+
+async fn create_check_form(
+    _s: Session,
+    State(state): State<AppState>,
+    axum_extra::extract::Form(form): axum_extra::extract::Form<CheckForm>,
+) -> Result<Response, ApiError> {
+    let result = match form.to_create() {
+        Ok(input) => create_check(&state, input).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(c) => Ok(Redirect::to(&format!("/checks/{}", c.id)).into_response()),
+        Err(ApiError::InvalidInput(msg)) | Err(ApiError::Conflict(msg)) => {
+            form_page(&state, "/checks".into(), "New check", form, Some(msg)).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn edit_check_page(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let Some(check) = parse_id(&id).and_then(|id| state.registry.get(&id)) else {
+        return Ok(not_found());
+    };
+    form_page(
+        &state,
+        format!("/checks/{}", check.id),
+        "Edit check",
+        CheckForm::from_check(&check),
+        None,
+    )
+    .await
+}
+
+async fn update_check_form(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum_extra::extract::Form(form): axum_extra::extract::Form<CheckForm>,
+) -> Result<Response, ApiError> {
+    let Some(id) = parse_id(&id) else {
+        return Ok(not_found());
+    };
+    let result = match form.to_update() {
+        Ok(input) => update_check(&state, id, input).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(_) => Ok(Redirect::to(&format!("/checks/{id}")).into_response()),
+        Err(ApiError::InvalidInput(msg)) => {
+            form_page(
+                &state,
+                format!("/checks/{id}"),
+                "Edit check",
+                form,
+                Some(msg),
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn pause_form(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+    pause_check(&state, id).await?;
+    Ok(Redirect::to(&format!("/checks/{id}")).into_response())
+}
+
+async fn delete_form(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+    delete_check(&state, id).await?;
+    Ok(Redirect::to("/").into_response())
+}
+
+// ---------- channels ----------
+
+pub struct ChannelItem {
+    pub id: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub target: String,
+}
+
+impl From<&ChannelRow> for ChannelItem {
+    fn from(c: &ChannelRow) -> Self {
+        // Show where it goes without revealing secrets (tokens, webhook keys).
+        let target = match c.kind {
+            ChannelKind::Telegram => {
+                format!("chat {}", c.config["chat_id"].as_str().unwrap_or("?"))
+            }
+            _ => {
+                let url = c.config["url"]
+                    .as_str()
+                    .or_else(|| c.config["webhook_url"].as_str())
+                    .unwrap_or("");
+                url.split('/').take(3).collect::<Vec<_>>().join("/")
+            }
+        };
+        ChannelItem {
+            id: c.id.to_string(),
+            name: c.name.clone(),
+            kind: c.kind.as_str(),
+            target,
+        }
+    }
+}
+
+#[derive(Template)]
+#[template(path = "channels.html")]
+struct ChannelsPage {
+    channels: Vec<ChannelItem>,
+    flash: Option<String>,
+}
+
+async fn channels_page(_s: Session, State(state): State<AppState>) -> Result<Response, ApiError> {
+    let channels = db::channels::list(&state.pool).await?;
+    Ok(render(&ChannelsPage {
+        channels: channels.iter().map(ChannelItem::from).collect(),
+        flash: None,
+    }))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChannelForm {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub webhook_url: String,
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+}
+
+impl ChannelForm {
+    fn to_create(&self) -> Result<CreateChannel, ApiError> {
+        let kind: ChannelKind = self
+            .kind
+            .parse()
+            .map_err(|_| ApiError::InvalidInput("unknown channel kind".into()))?;
+        let config = match kind {
+            ChannelKind::Webhook => serde_json::json!({ "url": self.url.trim() }),
+            ChannelKind::Telegram => serde_json::json!({
+                "bot_token": self.bot_token.trim(),
+                "chat_id": self.chat_id.trim(),
+            }),
+            ChannelKind::Slack | ChannelKind::Discord => {
+                serde_json::json!({ "webhook_url": self.webhook_url.trim() })
+            }
+        };
+        Ok(CreateChannel {
+            name: self.name.clone(),
+            kind,
+            config,
+        })
+    }
+}
+
+#[derive(Template)]
+#[template(path = "channel_form.html")]
+struct ChannelFormPage {
+    form: ChannelForm,
+    error: Option<String>,
+}
+
+async fn new_channel_page(_s: Session) -> Response {
+    render(&ChannelFormPage {
+        form: ChannelForm {
+            kind: "webhook".into(),
+            ..Default::default()
+        },
+        error: None,
+    })
+}
+
+async fn create_channel_form(
+    _s: Session,
+    State(state): State<AppState>,
+    Form(form): Form<ChannelForm>,
+) -> Result<Response, ApiError> {
+    let result = match form.to_create() {
+        Ok(input) => create_channel(&state, input).await,
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(_) => Ok(Redirect::to("/channels").into_response()),
+        Err(ApiError::InvalidInput(msg)) => Ok(render_status(
+            StatusCode::BAD_REQUEST,
+            &ChannelFormPage {
+                form,
+                error: Some(msg),
+            },
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+async fn delete_channel_form(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+    delete_channel(&state, id).await?;
+    Ok(Redirect::to("/channels").into_response())
+}
+
+async fn test_channel_form(
+    _s: Session,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+    let flash = match test_channel(&state, id).await {
+        Ok(()) => "Test notification sent.".to_string(),
+        Err(ApiError::NotFound) => return Ok(not_found()),
+        Err(e) => format!("Test failed: {e}"),
+    };
+    let channels = db::channels::list(&state.pool).await?;
+    Ok(render(&ChannelsPage {
+        channels: channels.iter().map(ChannelItem::from).collect(),
+        flash: Some(flash),
+    }))
+}
+
+// ---------- static files ----------
+
+const HTMX: &[u8] = include_bytes!("../../../static/htmx.min.js");
+const CSS: &[u8] = include_bytes!("../../../static/app.css");
+
+async fn static_file(Path(file): Path<String>) -> Response {
+    let (body, mime) = match file.as_str() {
+        "htmx.min.js" => (HTMX, "text/javascript; charset=utf-8"),
+        "app.css" => (CSS, "text/css; charset=utf-8"),
+        _ => return not_found(),
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn human_durations() {
+        assert_eq!(human(5), "5s");
+        assert_eq!(human(300), "5m");
+        assert_eq!(human(7200), "2h");
+        assert_eq!(human(86_400 * 3), "3d");
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap();
+        assert_eq!(ago(now, None), "never");
+        assert_eq!(ago(now, Some(now - Duration::minutes(3))), "3m ago");
+        assert_eq!(until(now, Some(now + Duration::hours(2))), "in 2h");
+        assert_eq!(until(now, Some(now - Duration::seconds(1))), "overdue");
+    }
+}

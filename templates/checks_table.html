@@ -1,0 +1,18 @@
+{% if rows.is_empty() %}
+<p class="muted">No checks yet. <a href="/checks/new">Create the first one</a>.</p>
+{% else %}
+<table class="checks">
+  <thead><tr><th>Status</th><th>Name</th><th>Schedule</th><th>Last ping</th><th>Next due</th></tr></thead>
+  <tbody>
+  {% for r in rows %}
+    <tr>
+      <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
+      <td><a href="/checks/{{ r.id }}">{{ r.name }}</a>{% if !r.tags.is_empty() %} <span class="tags">{{ r.tags }}</span>{% endif %}</td>
+      <td>{{ r.schedule }}</td>
+      <td>{{ r.last_ping }}</td>
+      <td>{{ r.next_due }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}

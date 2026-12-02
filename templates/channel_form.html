@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}New channel · ferroping{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>New channel</h1>
+  {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
+  <form method="post" action="/channels">
+    <label>Name <input name="name" value="{{ form.name }}" required></label>
+    <label>Kind
+      <select name="kind">
+        {% for k in ["webhook", "telegram", "slack", "discord"] %}
+        <option value="{{ k }}" {% if form.kind == *k %}selected{% endif %}>{{ k }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <p class="muted">Fill in the fields for the selected kind.</p>
+    <label>Webhook URL (webhook) <input name="url" value="{{ form.url }}" placeholder="https://example.com/hook"></label>
+    <label>Bot token (telegram) <input name="bot_token" value="{{ form.bot_token }}"></label>
+    <label>Chat id (telegram) <input name="chat_id" value="{{ form.chat_id }}"></label>
+    <label>Incoming webhook URL (slack, discord) <input name="webhook_url" value="{{ form.webhook_url }}"></label>
+    <button>Save</button>
+  </form>
+</section>
+{% endblock %}

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{{ title }} · ferroping{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>{{ title }}</h1>
+  {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
+  <form method="post" action="{{ action }}">
+    <label>Name <input name="name" value="{{ form.name }}" required maxlength="100"></label>
+    <label>Description <input name="description" value="{{ form.description }}"></label>
+    <label>Tags <input name="tags" value="{{ form.tags }}" placeholder="prod db"></label>
+    <fieldset>
+      <legend>Schedule</legend>
+      <label class="radio"><input type="radio" name="schedule_kind" value="period" {% if form.schedule_kind != "cron" %}checked{% endif %}> Every N seconds</label>
+      <label>Period (seconds) <input name="period_secs" value="{{ form.period_secs }}" inputmode="numeric"></label>
+      <label class="radio"><input type="radio" name="schedule_kind" value="cron" {% if form.schedule_kind == "cron" %}checked{% endif %}> Cron expression</label>
+      <label>Cron (5 fields) <input name="cron" value="{{ form.cron }}"></label>
+      <label>Timezone <input name="tz" value="{{ form.tz }}" placeholder="Asia/Ho_Chi_Minh"></label>
+    </fieldset>
+    <label>Grace (seconds) <input name="grace_secs" value="{{ form.grace_secs }}" inputmode="numeric"></label>
+    {% if !channels.is_empty() %}
+    <fieldset>
+      <legend>Notify</legend>
+      {% for c in channels %}
+        <label class="radio"><input type="checkbox" name="channels" value="{{ c.id }}" {% if c.selected %}checked{% endif %}> {{ c.label }}</label>
+      {% endfor %}
+    </fieldset>
+    {% endif %}
+    <button>Save</button>
+  </form>
+</section>
+{% endblock %}

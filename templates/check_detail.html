@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}{{ row.name }} · ferroping{% endblock %}
+{% block content %}
+<div class="bar">
+  <h1>{{ row.name }} <span class="badge {{ row.status }}">{{ row.status }}</span></h1>
+  <div class="actions">
+    <a class="button" href="/checks/{{ row.id }}/edit">Edit</a>
+    <form method="post" action="/checks/{{ row.id }}/pause" class="inline"><button>Pause</button></form>
+    <form method="post" action="/checks/{{ row.id }}/delete" class="inline" onsubmit="return confirm('Delete this check and its history?')"><button class="danger">Delete</button></form>
+  </div>
+</div>
+{% if !description.is_empty() %}<p>{{ description }}</p>{% endif %}
+
+<section class="card">
+  <h2>Ping URL</h2>
+  <div class="copy">
+    <code id="ping-url">{{ ping_url }}</code>
+    <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('ping-url').textContent)">Copy</button>
+  </div>
+  <p class="muted">Example — add to the end of your job:</p>
+  <pre>curl -fsS -m 10 --retry 5 {{ ping_url }}</pre>
+  <p class="muted">Also: <code>/start</code>, <code>/fail</code>, <code>/log</code>, <code>/&lt;exit-code&gt;</code>, <code>?rid=&lt;run-id&gt;</code>.</p>
+</section>
+
+<section class="grid">
+  <div><span class="muted">Schedule</span><br>{{ row.schedule }}</div>
+  <div><span class="muted">Grace</span><br>{{ grace }}</div>
+  <div><span class="muted">Last ping</span><br>{{ row.last_ping }}</div>
+  <div><span class="muted">Next due</span><br>{{ row.next_due }}</div>
+  <div><span class="muted">Last duration</span><br>{{ last_duration }}</div>
+  <div><span class="muted">Total pings</span><br>{{ n_pings }}</div>
+  <div><span class="muted">Notify</span><br>{% if channels.is_empty() %}—{% else %}{% for c in channels %}{{ c }}<br>{% endfor %}{% endif %}</div>
+</section>
+
+<section class="card">
+  <h2>Recent pings</h2>
+  {% if pings.is_empty() %}<p class="muted">No pings yet.</p>{% else %}
+  <table>
+    <thead><tr><th>Kind</th><th>Time (UTC)</th><th>From</th><th>Duration</th><th>Body</th></tr></thead>
+    <tbody>
+    {% for p in pings %}
+      <tr><td>{{ p.kind }}</td><td title="{{ p.ago }}">{{ p.at }}</td><td>{{ p.remote_addr }}</td><td>{{ p.duration }}</td><td><pre class="body">{{ p.body }}</pre></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Status changes</h2>
+  {% if flips.is_empty() %}<p class="muted">None yet.</p>{% else %}
+  <table>
+    <thead><tr><th>Time (UTC)</th><th>Change</th><th>Reason</th></tr></thead>
+    <tbody>
+    {% for f in flips %}
+      <tr><td>{{ f.at }}</td><td><span class="badge {{ f.from }}">{{ f.from }}</span> → <span class="badge {{ f.to }}">{{ f.to }}</span></td><td>{{ f.reason }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</section>
+{% endblock %}

@@ -37,6 +37,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub clock: Arc<dyn Clock>,
     pub http: reqwest::Client,
+    /// Encrypts dashboard session cookies.
+    pub cookie_key: axum_extra::extract::cookie::Key,
 }
 
 /// Test hook: `Paused` keeps the writer queue but never drains it.
@@ -127,6 +129,7 @@ pub async fn build_with(
         .build()
         .context("building HTTP client")?;
 
+    let cookie_key = crate::http::dashboard::auth::load_or_create_key(&cfg)?;
     let state = AppState {
         cfg: Arc::new(cfg),
         registry,
@@ -137,6 +140,7 @@ pub async fn build_with(
         metrics,
         clock,
         http: http_client,
+        cookie_key,
     };
     let dispatcher = spawn_dispatcher(
         Dispatcher {
