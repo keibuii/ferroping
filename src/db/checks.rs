@@ -65,6 +65,7 @@ async fn replace_channel_links(
 /// Insert a new check (configuration and initial runtime state).
 pub async fn insert(pool: &SqlitePool, c: &Check) -> DbResult<()> {
     let id = c.id.to_string();
+    let ping_key = c.ping_key.to_string();
     let (kind, period, cron, tz) = schedule_columns(&c.schedule);
     let tags = tags_to_text(&c.tags);
     let grace = c.grace.num_seconds();
@@ -75,11 +76,12 @@ pub async fn insert(pool: &SqlitePool, c: &Check) -> DbResult<()> {
     let updated = ts(c.updated_at);
     let mut tx = pool.begin().await?;
     sqlx::query!(
-        r#"INSERT INTO checks (id, name, description, tags, schedule_kind, period_secs, cron_expr,
+        r#"INSERT INTO checks (id, ping_key, name, description, tags, schedule_kind, period_secs, cron_expr,
              timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid,
              last_duration_ms, n_pings, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
         id,
+        ping_key,
         c.name,
         c.description,
         tags,
@@ -149,6 +151,7 @@ pub async fn delete(pool: &SqlitePool, id: CheckId) -> DbResult<bool> {
 
 struct Row {
     id: String,
+    ping_key: String,
     name: String,
     description: String,
     tags: String,
@@ -171,6 +174,7 @@ impl Row {
     fn into_check(self, channel_ids: Vec<ChannelId>) -> DbResult<Check> {
         Ok(Check {
             id: parse_uuid(&self.id)?,
+            ping_key: parse_uuid(&self.ping_key)?,
             name: self.name,
             description: self.description,
             tags: tags_from_text(&self.tags),
@@ -206,7 +210,7 @@ pub async fn load_all(pool: &SqlitePool) -> DbResult<Vec<Check>> {
             .or_default()
             .push(parse_uuid(&l.channel_id)?);
     }
-    let rows = sqlx::query_as!(Row, "SELECT id, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks")
+    let rows = sqlx::query_as!(Row, "SELECT id, ping_key, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks")
         .fetch_all(pool)
         .await?;
     rows.into_iter()
@@ -219,7 +223,7 @@ pub async fn load_all(pool: &SqlitePool) -> DbResult<Vec<Check>> {
 
 pub async fn get(pool: &SqlitePool, id: CheckId) -> DbResult<Option<Check>> {
     let id = id.to_string();
-    let Some(row) = sqlx::query_as!(Row, "SELECT id, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks WHERE id = ?", id)
+    let Some(row) = sqlx::query_as!(Row, "SELECT id, ping_key, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks WHERE id = ?", id)
         .fetch_optional(pool)
         .await?
     else {

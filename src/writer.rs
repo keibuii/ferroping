@@ -468,6 +468,7 @@ mod tests {
     async fn make_check(pool: &SqlitePool, channels_n: usize) -> Check {
         let mut c = Check::new(
             Uuid::new_v4(),
+            Uuid::new_v4(),
             "c",
             period_secs(60),
             CDuration::seconds(10),

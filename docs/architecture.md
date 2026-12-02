@@ -7,7 +7,7 @@ an in-memory registry of checks and one SQLite file.
 
 ```text
                  ┌──────────────── HTTP (axum) ────────────────┐
-  job ──ping──▶  │ /ping/{uuid}      /api/v1/*      dashboard  │
+  job ──ping──▶  │ /ping/{key}       /api/v1/*      dashboard  │
                  └─────┬─────────────────┬──────────────┬──────┘
                        │ 1. look up      │ config       │ reads
                        ▼                 ▼ changes      ▼
@@ -46,8 +46,9 @@ an in-memory registry of checks and one SQLite file.
 
 ### The hot path, step by step
 
-1. **Lookup.** `http/ping.rs` looks up the UUID in the in-memory `Registry`.
-   An unknown UUID is answered `404` without touching the database.
+1. **Lookup.** `http/ping.rs` looks up the secret ping key in the in-memory
+   `Registry`'s `ping_key → id` index. An unknown key is answered `404` without
+   touching the database. From here on the check is addressed by its public id.
 2. **Reserve a slot.** The handler reserves a slot in the writer's bounded
    channel. If the channel is full, it answers `503 Retry-After: 1`. Load is
    shed instead of using unbounded memory.

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO checks (id, ping_key, name, description, tags, schedule_kind, period_secs, cron_expr,\n             timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid,\n             last_duration_ms, n_pings, created_at, updated_at)\n           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 18
+    },
+    "nullable": []
+  },
+  "hash": "9d229cf16ec8f7305d9bf70c9b1a50e967a5637e34c9c063e40b602f2f3af57a"
+}

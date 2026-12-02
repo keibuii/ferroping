@@ -160,6 +160,7 @@ async fn outbox_fixture(url: String) -> (db::SqlitePool, tempfile::TempDir, i64)
     channels::insert(&pool, &ch).await.unwrap();
     let mut c = Check::new(
         Uuid::new_v4(),
+        Uuid::new_v4(),
         "backup-db",
         period_secs(60),
         Duration::seconds(0),

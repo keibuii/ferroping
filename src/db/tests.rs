@@ -75,6 +75,7 @@ async fn checks_roundtrip_period_and_cron() {
 
     let mut a = Check::new(
         Uuid::new_v4(),
+        Uuid::new_v4(),
         "backup",
         period_secs(300),
         Duration::seconds(60),
@@ -85,6 +86,7 @@ async fn checks_roundtrip_period_and_cron() {
     a.channel_ids = vec![ch.id];
     let (expr, tz) = parse_cron("0 9 * * *", "Asia/Ho_Chi_Minh").unwrap();
     let b = Check::new(
+        Uuid::new_v4(),
         Uuid::new_v4(),
         "report",
         crate::model::Schedule::Cron { expr, tz },
@@ -104,6 +106,7 @@ async fn checks_roundtrip_period_and_cron() {
 async fn update_config_does_not_touch_runtime_columns() {
     let (pool, _d) = test_pool().await;
     let mut c = Check::new(
+        Uuid::new_v4(),
         Uuid::new_v4(),
         "x",
         period_secs(300),
@@ -132,6 +135,7 @@ async fn delete_cascades_pings_flips_links() {
     let ch = webhook("hook");
     channels::insert(&pool, &ch).await.unwrap();
     let mut c = Check::new(
+        Uuid::new_v4(),
         Uuid::new_v4(),
         "x",
         period_secs(300),
@@ -177,9 +181,33 @@ async fn channels_crud() {
 }
 
 #[tokio::test]
+async fn ping_key_is_stored_and_unique() {
+    let (pool, _d) = test_pool().await;
+    let a = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "a",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &a).await.unwrap();
+    assert_eq!(
+        checks::get(&pool, a.id).await.unwrap().unwrap().ping_key,
+        a.ping_key
+    );
+    // Another check (new id) with the same key is refused by the schema.
+    let mut b = a.clone();
+    b.id = Uuid::new_v4();
+    let err = checks::insert(&pool, &b).await.unwrap_err();
+    assert!(err.is_unique_violation(), "{err}");
+}
+
+#[tokio::test]
 async fn pings_and_flips_list_newest_first() {
     let (pool, _d) = test_pool().await;
     let c = Check::new(
+        Uuid::new_v4(),
         Uuid::new_v4(),
         "x",
         period_secs(300),
@@ -226,6 +254,7 @@ async fn outbox_due_respects_state_and_time() {
     channels::insert(&pool, &ch).await.unwrap();
     let c = Check::new(
         Uuid::new_v4(),
+        Uuid::new_v4(),
         "backup",
         period_secs(300),
         Duration::seconds(60),
@@ -256,6 +285,7 @@ async fn mark_retry_then_failed() {
     let ch = webhook("hook");
     channels::insert(&pool, &ch).await.unwrap();
     let c = Check::new(
+        Uuid::new_v4(),
         Uuid::new_v4(),
         "x",
         period_secs(300),
@@ -350,6 +380,7 @@ async fn check_seq_is_never_reused() {
     let (pool, _d) = test_pool().await;
     let mk = || {
         Check::new(
+            Uuid::new_v4(),
             Uuid::new_v4(),
             "x",
             period_secs(300),

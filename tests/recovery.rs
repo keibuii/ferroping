@@ -51,8 +51,9 @@ async fn restart_marks_overdue_check_down_once() {
     let a = TestApp::spawn(|_| {}).await;
     let ch = hook_channel(&a, &server.uri()).await;
     let id = create(&a, json!({"name": "job", "schedule": {"kind": "period", "period_secs": 1}, "grace_secs": 0, "channels": [ch]})).await;
+    let key = a.ping_key(id.parse().unwrap());
     a.client
-        .get(a.url(&format!("/ping/{id}")))
+        .get(a.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -140,9 +141,10 @@ async fn restart_resends_pending_outbox_once() {
 async fn metrics_exposes_counters() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     for _ in 0..3 {
         app.client
-            .get(app.url(&format!("/ping/{id}")))
+            .get(app.url(&format!("/ping/{key}")))
             .send()
             .await
             .unwrap();

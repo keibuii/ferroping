@@ -186,7 +186,7 @@ pub(crate) async fn expire_due(
         return false;
     };
     registry.expire_then(id, now, |flip, snapshot| {
-        tracing::info!(check = %crate::model::mask_id(id), reason = %flip.reason, "check is down");
+        tracing::info!(check = %id, reason = %flip.reason, "check is down");
         permit.send(WriteEvent::Flip { flip, snapshot });
     });
     true

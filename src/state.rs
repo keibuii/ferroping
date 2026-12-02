@@ -11,13 +11,15 @@
 //!   Thousands of ping requests can update different checks in parallel without
 //!   one global `Mutex` becoming the bottleneck.
 //! - Closures (`update_config(id, |c| ...)`) to run code while holding a lock.
+//! - A second index (`ping_index`) kept in step with the main map, so a ping
+//!   can find its check by the secret key while everything else uses the id.
 
 use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 
-use crate::model::{Check, CheckId, Flip, PingKind, Status};
+use crate::model::{Check, CheckId, Flip, PingKey, PingKind, Status};
 use crate::schedule::{deadline, is_running};
 
 /// A ping as received by the HTTP layer.
@@ -190,6 +192,10 @@ pub fn pause(check: &mut Check, now: DateTime<Utc>) -> Option<Flip> {
 #[derive(Debug, Default)]
 pub struct Registry {
     checks: DashMap<CheckId, Check>,
+    /// Ping key -> public id. Pings arrive with the key; every other code path
+    /// (writer, scheduler, API) works with the id. One extra map lookup per
+    /// ping keeps the rest of the code unaware of the secret.
+    ping_index: DashMap<PingKey, CheckId>,
 }
 
 impl Registry {
@@ -198,11 +204,25 @@ impl Registry {
     }
 
     pub fn insert(&self, check: Check) {
-        self.checks.insert(check.id, check);
+        let (id, key) = (check.id, check.ping_key);
+        // Replacing a check whose key changed must not leave the old key behind.
+        if let Some(old) = self.checks.insert(id, check)
+            && old.ping_key != key
+        {
+            self.ping_index.remove(&old.ping_key);
+        }
+        self.ping_index.insert(key, id);
     }
 
     pub fn remove(&self, id: &CheckId) -> Option<Check> {
-        self.checks.remove(id).map(|(_, c)| c)
+        let (_, check) = self.checks.remove(id)?;
+        self.ping_index.remove(&check.ping_key);
+        Some(check)
+    }
+
+    /// The check a ping key belongs to (the hot path's first lookup).
+    pub fn id_for_ping_key(&self, key: &PingKey) -> Option<CheckId> {
+        self.ping_index.get(key).map(|id| *id)
     }
 
     pub fn get(&self, id: &CheckId) -> Option<Check> {
@@ -532,5 +552,27 @@ mod tests {
         assert_eq!(snap.status, Status::Down);
         assert!(r.remove(&id).is_some());
         assert!(!r.contains(&id));
+    }
+
+    #[test]
+    fn registry_ping_index_follows_insert_and_remove() {
+        let r = Registry::new();
+        let c = check(Status::New);
+        let (id, key) = (c.id, c.ping_key);
+        assert_ne!(id, key);
+        r.insert(c.clone());
+        assert_eq!(r.id_for_ping_key(&key), Some(id));
+        // The public id is not a ping key.
+        assert_eq!(r.id_for_ping_key(&id), None);
+
+        // Re-inserting with a new key drops the old one.
+        let mut changed = c;
+        changed.ping_key = uuid::Uuid::new_v4();
+        r.insert(changed.clone());
+        assert_eq!(r.id_for_ping_key(&key), None);
+        assert_eq!(r.id_for_ping_key(&changed.ping_key), Some(id));
+
+        r.remove(&id);
+        assert_eq!(r.id_for_ping_key(&changed.ping_key), None);
     }
 }

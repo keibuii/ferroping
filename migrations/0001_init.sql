@@ -1,12 +1,14 @@
 -- ferroping initial schema.
 -- Timestamps: RFC 3339 UTC text with millisecond precision ("2026-12-02T12:00:00.000Z"),
 -- fixed width so text comparison equals time comparison.
--- Ids: hyphenated UUID text. Checks also have a small integer `seq` that the
+-- Ids: hyphenated UUID text. A check's public `id` and its secret `ping_key`
+-- are separate, so sharing a dashboard link or an alert never leaks the key. Checks also have a small integer `seq` that the
 -- high-volume pings table uses as its key (a much smaller, faster index).
 
 CREATE TABLE checks (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused after a delete
-  id TEXT NOT NULL UNIQUE,
+  id TEXT NOT NULL UNIQUE,                 -- public id: API, dashboard URLs, alerts
+  ping_key TEXT NOT NULL UNIQUE,           -- secret: the only way to ping a check
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '',                -- space-separated

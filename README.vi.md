@@ -15,7 +15,7 @@ trên một CPU.
 
 ## Tính năng
 
-- **API ping tương thích Healthchecks**: `/ping/<uuid>`, `/start`, `/fail`,
+- **API ping tương thích Healthchecks**: `/ping/<ping-key>`, `/start`, `/fail`,
   `/log`, `/<mã-thoát>`, kèm `rid` cho các lần chạy song song.
 - **Lịch theo chu kỳ hoặc theo cron**, cron theo múi giờ bất kỳ, có thời gian ân hạn.
 - **Đo thời gian chạy** tính từ ping `start` đến ping kết thúc.
@@ -59,11 +59,11 @@ FERROPING_ADMIN_PASSWORD=change-me ferroping
 
 ```sh
 # ở cuối một cron job
-curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<uuid>
+curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<ping-key>
 
 # hoặc bọc tác vụ: báo bắt đầu, rồi báo mã thoát
-curl -fsS -m 10 http://localhost:8000/ping/<uuid>/start
-./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<uuid>/$?
+curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/start
+./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/$?
 ```
 
 [`examples/cron-wrapper.sh`](examples/cron-wrapper.sh) làm sẵn việc này, và gửi
@@ -71,20 +71,23 @@ kèm những dòng output cuối của tác vụ.
 
 ## API ping
 
-Mọi endpoint đều nhận `GET`, `HEAD` và `POST`.
+Mọi endpoint đều nhận `GET`, `HEAD` và `POST`. `<ping-key>` là khóa ping bí mật
+của check (một UUID), hiện ở trường `ping_key` và `ping_url` trong API và trên
+trang chi tiết check của dashboard. Nó không phải `id` của check: `id` dùng để
+gọi tên check trong API, link dashboard và thông báo, và không ping được.
 
 | Endpoint | Ý nghĩa |
 |---|---|
-| `/ping/<uuid>` | Thành công |
-| `/ping/<uuid>/start` | Tác vụ bắt đầu (để đo thời gian chạy) |
-| `/ping/<uuid>/fail` | Tác vụ lỗi: check chuyển sang down ngay |
-| `/ping/<uuid>/log` | Chỉ lưu thông điệp, không đổi trạng thái |
-| `/ping/<uuid>/<0-255>` | Mã thoát: 0 là thành công, khác 0 là lỗi |
+| `/ping/<ping-key>` | Thành công |
+| `/ping/<ping-key>/start` | Tác vụ bắt đầu (để đo thời gian chạy) |
+| `/ping/<ping-key>/fail` | Tác vụ lỗi: check chuyển sang down ngay |
+| `/ping/<ping-key>/log` | Chỉ lưu thông điệp, không đổi trạng thái |
+| `/ping/<ping-key>/<0-255>` | Mã thoát: 0 là thành công, khác 0 là lỗi |
 
 - **`?rid=<id>`** ghép một `start` với lần kết thúc tương ứng khi các lần chạy chồng nhau.
 - **Body của request** (POST) được lưu cùng ping, cắt còn `ping_body_limit`
   (mặc định 10 KiB). Request lớn hơn 1 MiB bị từ chối.
-- **Phản hồi**: `200 OK`. UUID không tồn tại trả `404 not found`. Khi hàng đợi
+- **Phản hồi**: `200 OK`. Khóa ping không tồn tại trả `404 not found`. Khi hàng đợi
   ghi đã đầy, ferroping trả `503` kèm `Retry-After: 1` thay vì dùng bộ nhớ vô hạn
   (hàng đợi chứa tối đa `writer_queue_capacity` ping, mỗi ping có body tối đa
   `ping_body_limit` byte).
@@ -105,8 +108,10 @@ Giống Healthchecks:
 
 Chỉ URL ping là tương thích; REST API là thiết kế riêng của ferroping.
 
-1. **Tạo lại từng check** bằng `POST /api/v1/checks`, truyền UUID cũ vào
-   `"id"`, để các tác vụ giữ nguyên URL.
+1. **Tạo lại từng check** bằng `POST /api/v1/checks`, truyền UUID cũ của
+   Healthchecks vào `"ping_key"`, để các tác vụ giữ nguyên URL. (Form New check
+   trên dashboard cũng có trường tùy chọn này.) ferroping cấp cho check một
+   `id` công khai mới.
 2. **Cập nhật script**: thay `https://hc-ping.com` (hoặc host Healthchecks của
    bạn) bằng `base_url` của ferroping.
 
@@ -182,8 +187,8 @@ Thư mục [`examples/`](examples/) có:
   được đánh dấu `Secure` khi URL này là https.
 - **Đặt `FERROPING_TRUSTED_PROXIES`** là địa chỉ của proxy, để IP client được
   lưu là IP thật và không bị giả mạo.
-- **Tắt hoặc lọc access log của proxy cho `/ping/`.** UUID trong URL ping chính
-  là khóa bí mật: ai có nó đều gửi ping được. ferroping che UUID trong log của
+- **Tắt hoặc lọc access log của proxy cho `/ping/`.** Khóa ping trong URL ping
+  là bí mật: ai có nó đều gửi ping được. ferroping che khóa ping trong log của
   mình, nhưng proxy thì ghi lại đầy đủ mọi URL. `examples/nginx.conf` có sẵn
   `access_log off` cho đường dẫn này.
 
@@ -209,10 +214,12 @@ curl -X POST http://localhost:8000/api/v1/checks \
   -d '{"name": "nightly-backup", "schedule": {"kind": "cron", "cron": "0 3 * * *", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 1800}'
 ```
 
-Lịch theo chu kỳ có dạng `{"kind": "period", "period_secs": 3600}`. Các trường
-tùy chọn:
+Phản hồi có `id` công khai của check (do server chọn; gửi `id` lên sẽ bị `400`),
+`ping_key` bí mật và `ping_url`. Lịch theo chu kỳ có dạng
+`{"kind": "period", "period_secs": 3600}`. Các trường tùy chọn:
 
-- `id`: giữ UUID có sẵn;
+- `ping_key`: giữ UUID của một URL ping có sẵn (mặc định: một UUID ngẫu nhiên
+  mới). Nếu check khác đã dùng nó thì trả `409 conflict`;
 - `description`, `tags`;
 - `channels`: danh sách id kênh cần báo.
 

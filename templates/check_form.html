@@ -17,6 +17,9 @@
       <label>Timezone <input name="tz" value="{{ form.tz }}" placeholder="Asia/Ho_Chi_Minh"></label>
     </fieldset>
     <label>Grace (seconds) <input name="grace_secs" value="{{ form.grace_secs }}" inputmode="numeric"></label>
+    {% if is_new %}
+    <label>Ping key (optional) <input name="ping_key" value="{{ form.ping_key }}" placeholder="keep an existing ping URL: its UUID"></label>
+    {% endif %}
     {% if !channels.is_empty() %}
     <fieldset>
       <legend>Notify</legend>

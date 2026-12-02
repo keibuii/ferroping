@@ -168,6 +168,7 @@ mod tests {
         for _ in 0..2 {
             let c = Check::new(
                 Uuid::new_v4(),
+                Uuid::new_v4(),
                 "c",
                 period_secs(60),
                 CDuration::seconds(0),
@@ -223,6 +224,7 @@ mod tests {
         let (pool, _d) = db::tests::test_pool().await;
         let c = Check::new(
             Uuid::new_v4(),
+            Uuid::new_v4(),
             "c",
             period_secs(60),
             CDuration::seconds(0),
@@ -250,6 +252,7 @@ mod tests {
 
     async fn check_with_pings(pool: &SqlitePool, n: i64) -> Uuid {
         let c = Check::new(
+            Uuid::new_v4(),
             Uuid::new_v4(),
             "c",
             period_secs(60),

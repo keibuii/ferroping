@@ -3,7 +3,8 @@
 //! Rust concepts shown here:
 //! - `enum` with data (`Schedule::Period { .. }` / `Schedule::Cron { .. }`) — a
 //!   value is exactly one variant, and `match` forces you to handle every case.
-//! - Type aliases (`CheckId`) for readability.
+//! - Type aliases (`CheckId`, `PingKey`) for readability. Both are `Uuid`, so
+//!   the compiler does not stop you mixing them up: the names tell the reader.
 //! - `FromStr` / `as_str` for converting to and from the text stored in SQLite.
 
 use std::fmt;
@@ -13,8 +14,12 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// A check's id. It is also the secret part of its ping URL.
+/// A check's public id: used in the API, dashboard URLs and alerts. The server
+/// generates it and never reuses it. It is not a secret.
 pub type CheckId = Uuid;
+/// The secret part of a check's ping URL (`/ping/{key}`). Whoever knows it can
+/// ping the check, so it appears only where the owner needs it.
+pub type PingKey = Uuid;
 /// A notification channel's id.
 pub type ChannelId = Uuid;
 
@@ -142,6 +147,7 @@ impl PingKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     pub id: CheckId,
+    pub ping_key: PingKey,
     pub name: String,
     pub description: String,
     pub tags: Vec<String>,
@@ -162,6 +168,7 @@ impl Check {
     /// A fresh check with status `New` and no pings.
     pub fn new(
         id: CheckId,
+        ping_key: PingKey,
         name: impl Into<String>,
         schedule: Schedule,
         grace: Duration,
@@ -169,6 +176,7 @@ impl Check {
     ) -> Check {
         Check {
             id,
+            ping_key,
             name: name.into(),
             description: String::new(),
             tags: Vec::new(),
@@ -189,7 +197,14 @@ impl Check {
     /// Test helper: a check with the given schedule, grace and status.
     #[doc(hidden)]
     pub fn new_for_test(schedule: Schedule, grace: Duration, status: Status) -> Check {
-        let mut c = Check::new(Uuid::new_v4(), "test", schedule, grace, Utc::now());
+        let mut c = Check::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "test",
+            schedule,
+            grace,
+            Utc::now(),
+        );
         c.status = status;
         c
     }
@@ -212,7 +227,7 @@ impl Flip {
     }
 }
 
-/// Shorten an id for logs: the id is the ping secret, so never log it whole.
+/// Shorten a ping key for logs: the key is the ping secret, so never log it whole.
 pub fn mask_id(id: &Uuid) -> String {
     let s = id.simple().to_string();
     format!("{}…", &s[..8])

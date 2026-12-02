@@ -139,7 +139,10 @@ async fn logged_in_user_sees_check_list_and_detail() {
     assert!(table.contains("nightly-backup"));
     let (s, detail) = get(&app, &format!("/checks/{id}"), &cookie).await;
     assert_eq!(s, 200);
-    assert!(detail.contains(&format!("{}/ping/{id}", app.base)));
+    // The detail page shows the secret ping URL, built from the ping key.
+    let key = app.ping_key(id.parse().unwrap());
+    assert!(detail.contains(&format!("{}/ping/{key}", app.base)));
+    assert!(!detail.contains(&format!("/ping/{id}")));
 }
 
 #[tokio::test]
@@ -188,6 +191,49 @@ async fn create_check_via_form() {
         .unwrap();
     assert_eq!(res.status(), 400);
     assert!(res.text().await.unwrap().contains("invalid cron"));
+}
+
+/// The create form can keep an existing ping key (migration); the edit form
+/// has no such field, and a duplicate key re-renders the form with an error.
+#[tokio::test]
+async fn create_form_accepts_an_existing_ping_key() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let (_, page) = get(&app, "/checks/new", &cookie).await;
+    assert!(page.contains(r#"name="ping_key""#));
+    let key = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let form = [
+        ("name", "migrated"),
+        ("schedule_kind", "period"),
+        ("period_secs", "60"),
+        ("grace_secs", "60"),
+        ("ping_key", key),
+    ];
+    let res = app
+        .client
+        .post(app.url("/checks"))
+        .header(COOKIE, &cookie)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let loc = res.headers()[LOCATION].to_str().unwrap().to_string();
+    let id: uuid::Uuid = loc.trim_start_matches("/checks/").parse().unwrap();
+    assert_eq!(app.ping_key(id).to_string(), key);
+    let (_, edit) = get(&app, &format!("/checks/{id}/edit"), &cookie).await;
+    assert!(!edit.contains(r#"name="ping_key""#));
+
+    let res = app
+        .client
+        .post(app.url("/checks"))
+        .header(COOKIE, &cookie)
+        .form(&form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    assert!(res.text().await.unwrap().contains("already exists"));
 }
 
 #[tokio::test]

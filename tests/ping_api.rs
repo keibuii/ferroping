@@ -12,9 +12,10 @@ const T: Duration = Duration::from_secs(3);
 async fn success_ping_returns_ok_and_marks_up() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     let res = app
         .client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -36,10 +37,11 @@ async fn success_ping_returns_ok_and_marks_up() {
 async fn all_variants_route_correctly() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     for suffix in ["/start", "/fail", "/log", "/0", "/7?rid=x"] {
         let res = app
             .client
-            .get(app.url(&format!("/ping/{id}{suffix}")))
+            .get(app.url(&format!("/ping/{key}{suffix}")))
             .send()
             .await
             .unwrap();
@@ -65,7 +67,8 @@ async fn all_variants_route_correctly() {
 async fn head_and_post_are_accepted() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
-    let url = app.url(&format!("/ping/{id}"));
+    let key = app.ping_key(id);
+    let url = app.url(&format!("/ping/{key}"));
     assert_eq!(app.client.head(&url).send().await.unwrap().status(), 200);
     assert_eq!(
         app.client
@@ -84,9 +87,10 @@ async fn head_and_post_are_accepted() {
 async fn post_body_is_stored_truncated() {
     let app = TestApp::spawn(|c| c.ping_body_limit = 16).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     let body = "é".repeat(50); // 100 bytes, multi-byte chars
     app.client
-        .post(app.url(&format!("/ping/{id}/log")))
+        .post(app.url(&format!("/ping/{key}/log")))
         .body(body)
         .send()
         .await
@@ -120,10 +124,11 @@ async fn unknown_and_garbage_ids_are_404() {
 async fn bad_action_is_400() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     for suffix in ["/256", "/-1", "/explode"] {
         let res = app
             .client
-            .get(app.url(&format!("/ping/{id}{suffix}")))
+            .get(app.url(&format!("/ping/{key}{suffix}")))
             .send()
             .await
             .unwrap();
@@ -136,9 +141,10 @@ async fn bad_action_is_400() {
 async fn body_over_1mib_is_413() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     let res = app
         .client
-        .post(app.url(&format!("/ping/{id}")))
+        .post(app.url(&format!("/ping/{key}")))
         .body(vec![b'a'; (1 << 20) + 1])
         .send()
         .await
@@ -150,8 +156,9 @@ async fn body_over_1mib_is_413() {
 async fn xff_from_untrusted_peer_is_ignored() {
     let app = TestApp::spawn(|_| {}).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     app.client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .header("X-Forwarded-For", "1.2.3.4")
         .send()
         .await
@@ -171,8 +178,9 @@ async fn xff_from_untrusted_peer_is_ignored() {
 async fn xff_from_trusted_peer_is_used() {
     let app = TestApp::spawn(|c| c.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()]).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     app.client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .header("X-Forwarded-For", "1.2.3.4")
         .header("User-Agent", "cron/1.0")
         .send()
@@ -194,7 +202,8 @@ async fn full_queue_returns_503_and_does_not_mutate_state() {
     let dir = tempfile::tempdir().unwrap();
     let app = TestApp::spawn_in(dir, WriterMode::Paused, |c| c.writer_queue_capacity = 1).await;
     let id = app.create_check(60, 10).await;
-    let url = app.url(&format!("/ping/{id}"));
+    let key = app.ping_key(id);
+    let url = app.url(&format!("/ping/{key}"));
     assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
     let res = app.client.get(&url).send().await.unwrap();
     assert_eq!(res.status(), 503);
@@ -206,9 +215,10 @@ async fn full_queue_returns_503_and_does_not_mutate_state() {
 async fn graceful_shutdown_flushes_queued_pings() {
     let app = TestApp::spawn(|c| c.writer_flush_ms = 60_000).await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     for _ in 0..200 {
         app.client
-            .get(app.url(&format!("/ping/{id}")))
+            .get(app.url(&format!("/ping/{key}")))
             .send()
             .await
             .unwrap();

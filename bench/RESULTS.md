@@ -122,6 +122,14 @@ said "ok". Three fixes followed:
 - `/healthz` returns 503 while writes fail;
 - this script refuses to report numbers when `ferroping_writer_errors_total` is not 0.
 
+### Pending re-measurement (pre-release hardening)
+
+- **Ping key lookup.** A ping now arrives with the check's secret `ping_key`, not its
+  public `id`, so the hot path does one extra in-memory `DashMap` lookup (`ping_key → id`)
+  before the existing one. No database work was added. The numbers above predate this;
+  the final pre-release run re-measures. `loadgen setup` now writes ping keys to
+  `ids.txt`, so an `ids.txt` from an older run must be regenerated.
+
 ## Reproduce
 
 ```sh

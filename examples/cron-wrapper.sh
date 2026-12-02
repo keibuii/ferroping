@@ -2,7 +2,7 @@
 # Wrap any command so ferroping knows when it starts, how long it took, whether it
 # failed, and what it printed.
 #
-#   PING_URL=https://ping.example.com/ping/<uuid> cron-wrapper.sh /usr/local/bin/backup.sh
+#   PING_URL=https://ping.example.com/ping/<ping-key> cron-wrapper.sh /usr/local/bin/backup.sh
 #
 # crontab:  0 3 * * *  PING_URL=https://... /usr/local/bin/cron-wrapper.sh /usr/local/bin/backup.sh
 set -u

@@ -15,7 +15,7 @@ on one CPU.
 
 ## Features
 
-- **Healthchecks-compatible ping API**: `/ping/<uuid>`, `/start`, `/fail`,
+- **Healthchecks-compatible ping API**: `/ping/<ping-key>`, `/start`, `/fail`,
   `/log`, `/<exit-code>`, with `rid` for concurrent runs.
 - **Period and cron schedules**, cron in any time zone, with a grace period.
 - **Run durations** measured from a `start` ping to the completion ping.
@@ -60,11 +60,11 @@ and exits.
 
 ```sh
 # at the end of a cron job
-curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<uuid>
+curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<ping-key>
 
 # or wrap the job: start, then the exit code
-curl -fsS -m 10 http://localhost:8000/ping/<uuid>/start
-./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<uuid>/$?
+curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/start
+./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/$?
 ```
 
 [`examples/cron-wrapper.sh`](examples/cron-wrapper.sh) does this for you and also
@@ -72,20 +72,23 @@ sends the last lines of the job's output.
 
 ## Ping API
 
-Every endpoint accepts `GET`, `HEAD` and `POST`.
+Every endpoint accepts `GET`, `HEAD` and `POST`. `<ping-key>` is the check's
+secret ping key (a UUID), shown as `ping_key` and `ping_url` in the API and on
+the check's dashboard page. It is not the check's `id`: the `id` names the check
+in the API, dashboard links and alerts, and cannot be used to ping it.
 
 | Endpoint | Meaning |
 |---|---|
-| `/ping/<uuid>` | Success |
-| `/ping/<uuid>/start` | The job started (used to measure its duration) |
-| `/ping/<uuid>/fail` | The job failed: the check goes down immediately |
-| `/ping/<uuid>/log` | Store a message, no status change |
-| `/ping/<uuid>/<0-255>` | Exit code: 0 is success, anything else is a failure |
+| `/ping/<ping-key>` | Success |
+| `/ping/<ping-key>/start` | The job started (used to measure its duration) |
+| `/ping/<ping-key>/fail` | The job failed: the check goes down immediately |
+| `/ping/<ping-key>/log` | Store a message, no status change |
+| `/ping/<ping-key>/<0-255>` | Exit code: 0 is success, anything else is a failure |
 
 - **`?rid=<id>`** pairs a `start` with its completion when runs overlap.
 - **Request bodies** (POST) are stored with the ping, cut to `ping_body_limit`
   (10 KiB by default). Requests over 1 MiB are rejected.
-- **Responses**: `200 OK`. An unknown UUID returns `404 not found`. When the
+- **Responses**: `200 OK`. An unknown ping key returns `404 not found`. When the
   write queue is full, ferroping returns `503` with `Retry-After: 1` instead of
   using unbounded memory (the queue holds at most `writer_queue_capacity`
   pings, each with a body of at most `ping_body_limit` bytes).
@@ -106,8 +109,10 @@ These follow Healthchecks:
 
 Only the ping URLs are compatible; the REST API is ferroping's own.
 
-1. **Recreate each check** with `POST /api/v1/checks`, passing its existing UUID
-   as `"id"`, so your jobs keep their URLs.
+1. **Recreate each check** with `POST /api/v1/checks`, passing its old
+   Healthchecks UUID as `"ping_key"`, so your jobs keep their URLs. (The
+   dashboard's New check form has the same optional field.) ferroping gives the
+   check a new public `id`.
 2. **Update your scripts**: replace `https://hc-ping.com` (or your own Healthchecks
    host) with your ferroping `base_url`.
 
@@ -183,9 +188,9 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
   are marked `Secure` when it is https.
 - **Set `FERROPING_TRUSTED_PROXIES`** to the proxy's address, so stored client
   IPs are real and cannot be spoofed.
-- **Turn off or filter the proxy's access log for `/ping/`.** The UUID in a ping
-  URL is its secret: anyone who has it can send pings. ferroping masks UUIDs in
-  its own logs, but your proxy logs every full URL. `examples/nginx.conf` shows
+- **Turn off or filter the proxy's access log for `/ping/`.** The ping key in a
+  ping URL is its secret: anyone who has it can send pings. ferroping masks ping
+  keys in its own logs, but your proxy logs every full URL. `examples/nginx.conf` shows
   `access_log off` for that location.
 
 ## REST API
@@ -210,10 +215,12 @@ curl -X POST http://localhost:8000/api/v1/checks \
   -d '{"name": "nightly-backup", "schedule": {"kind": "cron", "cron": "0 3 * * *", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 1800}'
 ```
 
-A period schedule is `{"kind": "period", "period_secs": 3600}`. Optional
-fields:
+The response has the check's public `id` (chosen by the server; sending `id`
+is a `400`), its secret `ping_key` and its `ping_url`. A period schedule is
+`{"kind": "period", "period_secs": 3600}`. Optional fields:
 
-- `id`: keep an existing UUID;
+- `ping_key`: keep an existing ping URL's UUID (default: a new random one).
+  Another check already using it gives `409 conflict`;
 - `description`, `tags`;
 - `channels`: a list of channel ids to notify.
 

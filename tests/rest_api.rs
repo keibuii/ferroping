@@ -104,11 +104,12 @@ async fn create_with_defaults() {
     assert_eq!(v["status"], "new");
     assert_eq!(v["n_pings"], 0);
     let id = v["id"].as_str().unwrap();
-    assert_eq!(v["ping_url"], format!("{}/ping/{id}", app.base));
+    let key = v["ping_key"].as_str().unwrap().to_string();
+    assert_eq!(v["ping_url"], format!("{}/ping/{key}", app.base));
     // It is pingable right away.
     let res = app
         .client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -119,20 +120,81 @@ async fn create_with_defaults() {
 }
 
 #[tokio::test]
-async fn create_with_existing_uuid_keeps_it_and_duplicate_is_409() {
+async fn create_returns_distinct_public_id_and_ping_key() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
-    let v = create(&app, json!({"id": id, "name": "migrated"})).await;
-    assert_eq!(v["id"], id);
+    let v = create(&app, json!({"name": "backup"})).await;
+    let id = v["id"].as_str().unwrap();
+    let key = v["ping_key"].as_str().unwrap();
+    assert_ne!(id, key);
+    assert!(
+        v["ping_url"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("/ping/{key}")),
+        "{v}"
+    );
+    // The public id is not a ping secret: pinging it finds nothing.
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{key}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+/// Migrating from Healthchecks: the old UUID becomes the ping key, so
+/// existing ping URLs keep working. A key can belong to one check only.
+#[tokio::test]
+async fn create_with_existing_ping_key_keeps_it_and_duplicate_is_409() {
+    let app = TestApp::spawn(|_| {}).await;
+    let key = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let v = create(&app, json!({"ping_key": key, "name": "migrated"})).await;
+    assert_eq!(v["ping_key"], key);
+    assert_ne!(v["id"], key);
+    assert_eq!(v["ping_url"], format!("{}/ping/{key}", app.base));
     let (s, v) = api(
         &app,
         reqwest::Method::POST,
         "/checks",
-        Some(json!({"id": id, "name": "again"})),
+        Some(json!({"ping_key": key, "name": "again"})),
     )
     .await;
-    assert_eq!(s, 409);
+    assert_eq!(s, 409, "{v}");
     assert_eq!(v["code"], "conflict");
+
+    // Two concurrent creates with the same new key: exactly one wins, and
+    // the loser gets a clean 409, never a 500.
+    let key2 = "1f8fad5b-d9cb-469f-a165-70867728950e";
+    let body = json!({"ping_key": key2, "name": "race"});
+    let (a, b) = tokio::join!(
+        api(&app, reqwest::Method::POST, "/checks", Some(body.clone())),
+        api(&app, reqwest::Method::POST, "/checks", Some(body)),
+    );
+    let mut codes = [a.0, b.0];
+    codes.sort();
+    assert_eq!(codes, [201, 409], "{a:?} {b:?}");
+}
+
+#[tokio::test]
+async fn create_rejects_client_supplied_id() {
+    let app = TestApp::spawn(|_| {}).await;
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/checks",
+        Some(json!({"id": "0f8fad5b-d9cb-469f-a165-70867728950e", "name": "x"})),
+    )
+    .await;
+    assert_eq!(s, 400, "{v}");
+    assert_eq!(v["code"], "invalid_input");
 }
 
 #[tokio::test]
@@ -195,8 +257,9 @@ async fn patch_updates_config_and_preserves_runtime() {
     )
     .await;
     let id = v["id"].as_str().unwrap().to_string();
+    let key = v["ping_key"].as_str().unwrap().to_string();
     app.client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -226,8 +289,9 @@ async fn pause_then_ping_resumes() {
     let app = TestApp::spawn(|_| {}).await;
     let v = create(&app, json!({"name": "a"})).await;
     let id = v["id"].as_str().unwrap().to_string();
+    let key = v["ping_key"].as_str().unwrap().to_string();
     app.client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -242,7 +306,7 @@ async fn pause_then_ping_resumes() {
     assert_eq!(v["status"], "paused");
     assert!(v["next_deadline"].is_null());
     app.client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -255,6 +319,7 @@ async fn delete_then_ping_is_404() {
     let app = TestApp::spawn(|_| {}).await;
     let v = create(&app, json!({"name": "a"})).await;
     let id = v["id"].as_str().unwrap().to_string();
+    let key = v["ping_key"].as_str().unwrap().to_string();
     let (s, _) = api(
         &app,
         reqwest::Method::DELETE,
@@ -265,7 +330,7 @@ async fn delete_then_ping_is_404() {
     assert_eq!(s, 204);
     let res = app
         .client
-        .get(app.url(&format!("/ping/{id}")))
+        .get(app.url(&format!("/ping/{key}")))
         .send()
         .await
         .unwrap();
@@ -288,10 +353,11 @@ async fn list_and_pings_and_flips_newest_first() {
     let app = TestApp::spawn(|_| {}).await;
     let v = create(&app, json!({"name": "a"})).await;
     let id = v["id"].as_str().unwrap().to_string();
+    let key = v["ping_key"].as_str().unwrap().to_string();
     create(&app, json!({"name": "b"})).await;
     for suffix in ["/start", "", "/fail"] {
         app.client
-            .get(app.url(&format!("/ping/{id}{suffix}")))
+            .get(app.url(&format!("/ping/{key}{suffix}")))
             .send()
             .await
             .unwrap();
@@ -432,8 +498,9 @@ async fn pause_with_full_writer_queue_returns_503_and_changes_nothing() {
     })
     .await;
     let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
     // The first ping makes the check Up and fills the only queue slot.
-    let url = app.url(&format!("/ping/{id}"));
+    let url = app.url(&format!("/ping/{key}"));
     assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
 
     let res = tokio::time::timeout(

@@ -1,6 +1,8 @@
 //! The ping endpoint — the hot path.
 //!
-//! A request here must never wait for the database. The handler:
+//! A request here must never wait for the database. The URL carries the
+//! check's secret ping key, not its public id. The handler:
+//! 0. finds the check's id from the key (in memory; an unknown key is a 404),
 //! 1. reserves a slot in the writer queue (or answers `503` if it is full),
 //! 2. updates the check in the in-memory registry,
 //! 3. hands the write event to the reserved slot and answers `OK`.
@@ -22,12 +24,11 @@ use axum::routing::MethodFilter;
 use axum::routing::on;
 use serde::Deserialize;
 use tokio::sync::mpsc::error::TrySendError;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::http::client_ip::client_ip;
 use crate::metrics::{add, kind_index};
-use crate::model::{PingKind, mask_id};
+use crate::model::{PingKey, PingKind, mask_id};
 use crate::state::PingInput;
 use crate::writer::WriteEvent;
 
@@ -40,8 +41,8 @@ pub fn routes() -> Router<AppState> {
         .or(MethodFilter::HEAD)
         .or(MethodFilter::POST);
     Router::new()
-        .route("/ping/{id}", on(methods, ping_success))
-        .route("/ping/{id}/{action}", on(methods, ping_action))
+        .route("/ping/{key}", on(methods, ping_success))
+        .route("/ping/{key}/{action}", on(methods, ping_action))
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,16 +52,16 @@ pub struct PingQuery {
 
 async fn ping_success(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path(key): Path<String>,
     Query(q): Query<PingQuery>,
     req: Request,
 ) -> Response {
-    handle(state, &id, PingKind::Success, q.rid, req).await
+    handle(state, &key, PingKind::Success, q.rid, req).await
 }
 
 async fn ping_action(
     State(state): State<AppState>,
-    Path((id, action)): Path<(String, String)>,
+    Path((key, action)): Path<(String, String)>,
     Query(q): Query<PingQuery>,
     req: Request,
 ) -> Response {
@@ -73,7 +74,7 @@ async fn ping_action(
             Err(_) => return (StatusCode::BAD_REQUEST, "invalid url format").into_response(),
         },
     };
-    handle(state, &id, kind, q.rid, req).await
+    handle(state, &key, kind, q.rid, req).await
 }
 
 fn not_found() -> Response {
@@ -102,20 +103,21 @@ fn header_string(headers: &HeaderMap, name: header::HeaderName) -> Option<String
 
 async fn handle(
     state: AppState,
-    id: &str,
+    key: &str,
     kind: PingKind,
     rid: Option<String>,
     req: Request,
 ) -> Response {
-    let Ok(id) = id.parse::<Uuid>() else {
+    let Ok(key) = key.parse::<PingKey>() else {
         add(&state.metrics.pings_unknown_total, 1);
         return not_found();
     };
-    // Cheap existence check first, so unknown ids never cost a queue slot.
-    if !state.registry.contains(&id) {
+    // Cheap existence check first, so unknown keys never cost a queue slot.
+    // From here on the check is addressed by its public id, like everywhere else.
+    let Some(id) = state.registry.id_for_ping_key(&key) else {
         add(&state.metrics.pings_unknown_total, 1);
         return not_found();
-    }
+    };
 
     let (parts, body) = req.into_parts();
     let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
@@ -172,7 +174,7 @@ async fn handle(
     };
     add(&state.metrics.pings_by_kind[kind_index(kind)], 1);
     if let Some(flip) = &flip {
-        tracing::info!(check = %mask_id(&id), from = %flip.from, to = %flip.to, reason = %flip.reason, "status changed");
+        tracing::info!(check = %id, ping_key = %mask_id(&key), from = %flip.from, to = %flip.to, reason = %flip.reason, "status changed");
     }
     if let Some(at) = reschedule {
         state.scheduler.schedule(id, at);

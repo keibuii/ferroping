@@ -60,8 +60,9 @@ path, the writer or the schema.
 ## Architecture (the parts that span files)
 
 **Hot path.** `http/ping.rs` handles a ping:
-1. looks the UUID up in the in-memory `Registry` (`state.rs`, a `DashMap` holding every
-   check; an unknown UUID gets a 404 without touching the DB);
+1. looks the ping key up in the in-memory `Registry` (`state.rs`: a `DashMap` holding
+   every check, plus a `ping_key → id` index; an unknown key gets a 404 without
+   touching the DB). Everything after this step uses the check's public `id`;
 2. reserves a slot in the writer's bounded channel with `try_reserve`, or answers
    `503 Retry-After: 1`;
 3. applies the ping in memory (status, deadline, duration);
@@ -141,7 +142,9 @@ required: the `scratch` Docker image has no `/tmp`, and without it SQLite fails 
 - **Comments for Rust learners.** The code is written for a reader learning Rust.
   Every module starts with a `//!` doc that says what it does and lists the
   "Rust concepts shown here". Keep that style in new modules. Comments explain *why*.
-- **Ping UUIDs are secrets.** Log them only through `model::mask_id`.
+- **Ping keys are secrets.** A check has a public `id` (API, dashboard URLs,
+  alerts; fine to log) and a secret `ping_key` (only in `/ping/{key}`). Log ping
+  keys only through `model::mask_id`.
 - **Every public contract has a version.** REST routes live in `http/api/v1/`, are
   written without the prefix and mounted once with `Router::nest(v1::PREFIX, …)`.
   A breaking change goes into a new `v2` module beside v1, never into v1. Outbound

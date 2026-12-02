@@ -100,7 +100,8 @@ impl TestApp {
         format!("{}{}", self.base, path)
     }
 
-    /// Create a period check through the REST API.
+    /// Create a period check through the REST API; returns its public id.
+    /// Ping it with `ping_key(id)`.
     pub async fn create_check(&self, period_secs: i64, grace_secs: i64) -> Uuid {
         let res = self
             .client
@@ -117,6 +118,11 @@ impl TestApp {
         assert_eq!(res.status(), 201);
         let v: serde_json::Value = res.json().await.unwrap();
         v["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// The secret ping key of a check (what `/ping/...` URLs use).
+    pub fn ping_key(&self, id: Uuid) -> Uuid {
+        self.state.registry.get(&id).expect("check exists").ping_key
     }
 
     pub async fn count(&self, sql: &str) -> i64 {

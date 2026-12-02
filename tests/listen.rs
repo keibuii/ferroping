@@ -25,12 +25,14 @@ async fn start(
     let (router, state, _bg) = app::build(cfg, Arc::new(SystemClock)).await.unwrap();
     let check = ferroping::model::Check::new(
         uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
         "c",
         ferroping::schedule::period_secs(60),
         chrono::Duration::seconds(10),
         chrono::Utc::now(),
     );
-    let id = check.id;
+    // Pings address the check by its secret key.
+    let key = check.ping_key;
     ferroping::db::checks::insert(&state.pool, &check)
         .await
         .unwrap();
@@ -44,7 +46,7 @@ async fn start(
         .unwrap();
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    (dir, tx, id)
+    (dir, tx, key)
 }
 
 #[cfg(unix)]
@@ -56,10 +58,10 @@ async fn unix_socket_serves_ping() {
     // A socket file left behind by a previous run must be replaced.
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     assert!(path.exists());
-    let (_d, _stop, id) = start(ListenMode::Unix(path.clone()), None).await;
+    let (_d, _stop, key) = start(ListenMode::Unix(path.clone()), None).await;
     let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
     s.write_all(
-        format!("GET /ping/{id} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        format!("GET /ping/{key} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
     )
     .await
     .unwrap();
@@ -129,7 +131,7 @@ async fn tls_files_serve_ping() {
     std::fs::write(&cert_path, cert.cert.pem()).unwrap();
     std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
     let addr = free_addr();
-    let (_d, _stop, id) = start(
+    let (_d, _stop, key) = start(
         ListenMode::TlsFiles {
             addr,
             cert: cert_path,
@@ -151,7 +153,7 @@ async fn tls_files_serve_ping() {
         let res = builder
             .build()
             .unwrap()
-            .get(format!("https://localhost:{}/ping/{id}", addr.port()))
+            .get(format!("https://localhost:{}/ping/{key}", addr.port()))
             .send()
             .await
             .unwrap();

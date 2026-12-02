@@ -34,6 +34,14 @@ pub enum DbError {
     Corrupt(String),
 }
 
+impl DbError {
+    /// True when a `UNIQUE` constraint refused the write (e.g. a ping key that
+    /// is already taken). Callers turn this into a "conflict" for the client.
+    pub fn is_unique_violation(&self) -> bool {
+        matches!(self, DbError::Sqlx(sqlx::Error::Database(e)) if e.is_unique_violation())
+    }
+}
+
 pub type DbResult<T> = Result<T, DbError>;
 
 /// Open (creating if needed) the database, apply tuning pragmas and migrations.

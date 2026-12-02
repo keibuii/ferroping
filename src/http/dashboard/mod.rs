@@ -292,7 +292,9 @@ async fn check_page(
     Ok(render(&CheckPage {
         row: CheckRow::new(&check, now),
         description: check.description.clone(),
-        ping_url: format!("{}/ping/{}", state.cfg.base(), check.id),
+        // The owner needs the secret key to set up the job; this page is
+        // behind the login.
+        ping_url: format!("{}/ping/{}", state.cfg.base(), check.ping_key),
         grace: human(check.grace.num_seconds()),
         last_duration: check
             .last_duration_ms
@@ -323,6 +325,8 @@ struct CheckFormPage {
     form: CheckForm,
     channels: Vec<ChannelOption>,
     error: Option<String>,
+    /// Creating (not editing): only then can a ping key be chosen.
+    is_new: bool,
 }
 
 /// The check form, as submitted by the browser.
@@ -344,6 +348,9 @@ pub struct CheckForm {
     pub grace_secs: String,
     #[serde(default)]
     pub channels: Vec<String>,
+    /// Optional, creation only: keep an existing ping URL's key.
+    #[serde(default)]
+    pub ping_key: String,
 }
 
 impl CheckForm {
@@ -358,6 +365,7 @@ impl CheckForm {
             tz: "UTC".into(),
             grace_secs: DEFAULT_GRACE_SECS.to_string(),
             channels: Vec::new(),
+            ping_key: String::new(),
         }
     }
 
@@ -411,8 +419,15 @@ impl CheckForm {
     }
 
     fn to_create(&self) -> Result<CreateCheck, ApiError> {
+        let ping_key = match self.ping_key.trim() {
+            "" => None,
+            k => Some(
+                k.parse()
+                    .map_err(|_| ApiError::InvalidInput("ping key must be a UUID".into()))?,
+            ),
+        };
         Ok(CreateCheck {
-            id: None,
+            ping_key,
             name: self.name.clone(),
             description: Some(self.description.clone()),
             tags: Some(vec![self.tags.clone()]),
@@ -463,9 +478,12 @@ async fn form_page(
         StatusCode::OK
     };
     let channels = channel_options(state, &form.channels).await?;
+    // The create form posts to the collection; edit forms post to one check.
+    let is_new = action == "/checks";
     Ok(render_status(
         status,
         &CheckFormPage {
+            is_new,
             action,
             title: title.to_string(),
             form,

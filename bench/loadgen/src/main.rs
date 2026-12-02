@@ -29,7 +29,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create checks through the REST API and write their ids to a file.
+    /// Create checks through the REST API and write their ping keys to a file
+    /// (one per line; the file keeps its `ids` name in the CLI).
     Setup {
         #[arg(long)]
         base: Url,
@@ -232,13 +233,14 @@ async fn setup(
                     bail!("create failed: {status} {}", String::from_utf8_lossy(&bytes));
                 }
                 let text = String::from_utf8_lossy(&bytes);
-                let id = text
-                    .split(r#""id":""#)
+                // Pings use the secret ping key, not the public id.
+                let key = text
+                    .split(r#""ping_key":""#)
                     .nth(1)
                     .and_then(|s| s.split('"').next())
-                    .context("no id in response")?
+                    .context("no ping_key in response")?
                     .to_string();
-                ids.push(id);
+                ids.push(key);
             }
             anyhow::Ok(ids)
         }));

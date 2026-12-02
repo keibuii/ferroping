@@ -1,5 +1,13 @@
 //! Check management: JSON shapes, service functions (shared with the dashboard)
 //! and REST handlers.
+//!
+//! A check has two UUIDs. `id` is public: the server picks it, and it names the
+//! check in URLs and alerts. `ping_key` is the secret in the ping URL; a client
+//! may choose it (to keep a Healthchecks ping URL working) but never the id.
+//!
+//! Rust concepts shown here: serde derives with `deny_unknown_fields` (a typo,
+//! or a forbidden field such as `id`, is a 400 rather than silently ignored),
+//! and `Result`-returning service functions shared by two front ends.
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
@@ -14,7 +22,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::db;
 use crate::http::error::ApiError;
-use crate::model::{ChannelId, Check, CheckId, Flip, Schedule, Status};
+use crate::model::{ChannelId, Check, CheckId, Flip, PingKey, Schedule, Status};
 use crate::schedule::{self, parse_cron, validate_grace, validate_period};
 use crate::state::PingRecord;
 use crate::writer::WriteEvent;
@@ -64,6 +72,7 @@ impl TryFrom<ScheduleView> for Schedule {
 #[derive(Debug, Serialize)]
 pub struct CheckView {
     pub id: CheckId,
+    pub ping_key: PingKey,
     pub name: String,
     pub description: String,
     pub tags: Vec<String>,
@@ -85,6 +94,7 @@ impl CheckView {
     pub fn new(c: &Check, base_url: &str) -> CheckView {
         CheckView {
             id: c.id,
+            ping_key: c.ping_key,
             name: c.name.clone(),
             description: c.description.clone(),
             tags: c.tags.clone(),
@@ -95,7 +105,7 @@ impl CheckView {
             last_start_at: c.last_start_at,
             last_duration_ms: c.last_duration_ms,
             n_pings: c.n_pings,
-            ping_url: format!("{base_url}/ping/{}", c.id),
+            ping_url: format!("{base_url}/ping/{}", c.ping_key),
             channels: c.channel_ids.clone(),
             next_deadline: schedule::deadline(c),
             created_at: c.created_at,
@@ -107,7 +117,9 @@ impl CheckView {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateCheck {
-    pub id: Option<Uuid>,
+    /// Keep an existing ping URL (e.g. migrating from Healthchecks); a new
+    /// random key when absent. There is no `id` field: the server picks it.
+    pub ping_key: Option<PingKey>,
     pub name: String,
     pub description: Option<String>,
     pub tags: Option<Vec<String>>,
@@ -216,10 +228,15 @@ fn grace(secs: i64) -> Result<Duration, ApiError> {
 
 /// Create a check (used by the API and the dashboard).
 pub async fn create_check(state: &AppState, input: CreateCheck) -> Result<Check, ApiError> {
+    // Held until the registry insert, so two creates with the same key cannot
+    // both pass the check below.
     let _config = state.config_lock.lock().await;
-    let id = input.id.unwrap_or_else(Uuid::new_v4);
-    if state.registry.contains(&id) || db::checks::get(&state.pool, id).await?.is_some() {
-        return Err(ApiError::Conflict(format!("check {id} already exists")));
+    // A fresh v4 UUID per check: 122 random bits, so it never repeats an id
+    // that was used (and deleted) before.
+    let id = Uuid::new_v4();
+    let ping_key = input.ping_key.unwrap_or_else(Uuid::new_v4);
+    if state.registry.id_for_ping_key(&ping_key).is_some() {
+        return Err(ping_key_taken());
     }
     let schedule = match input.schedule {
         Some(v) => Schedule::try_from(v)?,
@@ -227,6 +244,7 @@ pub async fn create_check(state: &AppState, input: CreateCheck) -> Result<Check,
     };
     let mut check = Check::new(
         id,
+        ping_key,
         validate_name(&input.name)?,
         schedule,
         grace(input.grace_secs.unwrap_or(DEFAULT_GRACE_SECS))?,
@@ -235,9 +253,21 @@ pub async fn create_check(state: &AppState, input: CreateCheck) -> Result<Check,
     check.description = input.description.unwrap_or_default();
     check.tags = clean_tags(input.tags.unwrap_or_default());
     check.channel_ids = validate_channels(state, &input.channels.unwrap_or_default()).await?;
-    db::checks::insert(&state.pool, &check).await?;
+    // Backstop: the UNIQUE constraint catches a key the registry missed.
+    db::checks::insert(&state.pool, &check).await.map_err(|e| {
+        if e.is_unique_violation() {
+            ping_key_taken()
+        } else {
+            e.into()
+        }
+    })?;
     state.registry.insert(check.clone());
     Ok(check)
+}
+
+/// The key itself is a secret, so the message does not repeat it.
+fn ping_key_taken() -> ApiError {
+    ApiError::Conflict("a check with this ping_key already exists".into())
 }
 
 /// Update configuration fields; runtime state is untouched.
