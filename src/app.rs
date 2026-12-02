@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::metrics::Metrics;
+use crate::notify::dispatcher::{Dispatcher, spawn_dispatcher};
 use crate::scheduler::{SchedulerHandle, spawn_scheduler};
 use crate::state::Registry;
 use crate::writer::{WriteEvent, WriterConfig, spawn_writer};
@@ -137,10 +138,20 @@ pub async fn build_with(
         clock,
         http: http_client,
     };
+    let dispatcher = spawn_dispatcher(
+        Dispatcher {
+            pool: state.pool.clone(),
+            http: state.http.clone(),
+            base_url: state.cfg.base().to_string(),
+            metrics: state.metrics.clone(),
+        },
+        state.outbox_wake.clone(),
+        state.clock.clone(),
+    );
     let router = http::router(state.clone());
     let background = Background {
         writer,
-        others: vec![scheduler_task],
+        others: vec![scheduler_task, dispatcher],
         _paused_rx: paused_rx,
     };
     Ok((router, state, background))

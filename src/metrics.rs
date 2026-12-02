@@ -17,6 +17,9 @@ pub struct Metrics {
     pub writer_errors_total: AtomicU64,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
+    pub notifications_sent_total: AtomicU64,
+    /// Notifications that failed permanently (after all retries).
+    pub notifications_failed_total: AtomicU64,
 }
 
 /// Index of a ping kind in `Metrics::pings_by_kind`.

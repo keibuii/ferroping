@@ -1,0 +1,261 @@
+use chrono::{Duration, TimeZone, Utc};
+use serde_json::json;
+use uuid::Uuid;
+use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use super::*;
+use crate::db::channels::{ChannelKind, ChannelRow};
+use crate::db::{self, channels, checks};
+use crate::model::{Check, Flip, Status};
+use crate::schedule::period_secs;
+
+fn t0() -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
+}
+
+fn down() -> Notification {
+    Notification {
+        check_id: Uuid::nil(),
+        check_name: "backup-db".into(),
+        status: Status::Down,
+        previous: Status::Up,
+        at: t0(),
+        last_ping_at: Some(t0() - Duration::hours(1)),
+        reason: "deadline missed".into(),
+        url: Some("https://ping.example.com/checks/00000000-0000-0000-0000-000000000000".into()),
+        is_test: false,
+    }
+}
+
+fn client() -> reqwest::Client {
+    crate::install_crypto_provider();
+    reqwest::Client::new()
+}
+
+#[test]
+fn text_mentions_name_status_reason_and_link() {
+    let t = down().text();
+    assert!(t.contains("backup-db"));
+    assert!(t.contains("DOWN"));
+    assert!(t.contains("deadline missed"));
+    assert!(t.contains("https://ping.example.com/checks/"));
+    let mut up = down();
+    up.status = Status::Up;
+    up.previous = Status::Down;
+    assert!(up.text().contains("UP"));
+}
+
+#[tokio::test]
+async fn webhook_posts_expected_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .and(body_partial_json(json!({
+            "event": "flip", "check_name": "backup-db", "status": "down",
+            "previous_status": "up", "reason": "deadline missed"
+        })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let n = build_notifier(
+        ChannelKind::Webhook,
+        &json!({"url": format!("{}/hook", server.uri())}),
+    )
+    .unwrap();
+    n.send(&client(), &down()).await.unwrap();
+}
+
+#[tokio::test]
+async fn telegram_posts_send_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/botTOKEN/sendMessage"))
+        .and(body_partial_json(json!({"chat_id": "42"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = json!({"bot_token": "TOKEN", "chat_id": "42", "api_base": server.uri()});
+    build_notifier(ChannelKind::Telegram, &cfg)
+        .unwrap()
+        .send(&client(), &down())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn slack_and_discord_post_text() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/slack"))
+        .and(body_partial_json(json!({})))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/discord"))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let s = build_notifier(
+        ChannelKind::Slack,
+        &json!({"webhook_url": format!("{}/slack", server.uri())}),
+    )
+    .unwrap();
+    s.send(&client(), &down()).await.unwrap();
+    let d = build_notifier(
+        ChannelKind::Discord,
+        &json!({"webhook_url": format!("{}/discord", server.uri())}),
+    )
+    .unwrap();
+    d.send(&client(), &down()).await.unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let slack: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert!(slack["text"].as_str().unwrap().contains("backup-db"));
+    let discord: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert!(discord["content"].as_str().unwrap().contains("backup-db"));
+}
+
+#[tokio::test]
+async fn non_2xx_is_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let n = build_notifier(ChannelKind::Webhook, &json!({"url": server.uri()})).unwrap();
+    let err = n.send(&client(), &down()).await.unwrap_err();
+    assert!(matches!(err, NotifyError::Status(500, _)), "{err:?}");
+}
+
+#[test]
+fn invalid_configs_are_rejected() {
+    assert!(build_notifier(ChannelKind::Webhook, &json!({})).is_err());
+    assert!(build_notifier(ChannelKind::Webhook, &json!({"url": "ftp://x"})).is_err());
+    assert!(build_notifier(ChannelKind::Telegram, &json!({"bot_token": "t"})).is_err());
+    assert!(build_notifier(ChannelKind::Slack, &json!({"webhook_url": "nope"})).is_err());
+}
+
+#[test]
+fn backoff_grows_by_three() {
+    assert_eq!(dispatcher::backoff(1), std::time::Duration::from_secs(10));
+    assert_eq!(dispatcher::backoff(2), std::time::Duration::from_secs(30));
+    assert_eq!(dispatcher::backoff(4), std::time::Duration::from_secs(270));
+}
+
+async fn outbox_fixture(url: String) -> (db::SqlitePool, tempfile::TempDir, i64) {
+    let (pool, dir) = db::tests::test_pool().await;
+    let ch = ChannelRow {
+        id: Uuid::new_v4(),
+        name: "hook".into(),
+        kind: ChannelKind::Webhook,
+        config: json!({ "url": url }),
+        created_at: t0(),
+    };
+    channels::insert(&pool, &ch).await.unwrap();
+    let mut c = Check::new(
+        Uuid::new_v4(),
+        "backup-db",
+        period_secs(60),
+        Duration::seconds(0),
+        t0(),
+    );
+    c.channel_ids = vec![ch.id];
+    checks::insert(&pool, &c).await.unwrap();
+    let flip = Flip {
+        check_id: c.id,
+        from: Status::Up,
+        to: Status::Down,
+        at: t0(),
+        reason: "deadline missed".into(),
+    };
+    let snap = crate::state::RuntimeSnapshot::from(&c);
+    crate::writer::write_batch(
+        &pool,
+        vec![crate::writer::WriteEvent::Flip {
+            flip,
+            snapshot: snap,
+        }],
+    )
+    .await
+    .unwrap();
+    let id: i64 = sqlx::query_scalar("SELECT id FROM outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    (pool, dir, id)
+}
+
+fn ctx(pool: db::SqlitePool) -> dispatcher::Dispatcher {
+    dispatcher::Dispatcher {
+        pool,
+        http: client(),
+        base_url: "https://ping.example.com".into(),
+        metrics: std::sync::Arc::new(crate::metrics::Metrics::default()),
+    }
+}
+
+async fn row(pool: &db::SqlitePool, id: i64) -> (String, i64, String) {
+    sqlx::query_as("SELECT state, attempts, next_attempt_at FROM outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn dispatcher_sends_pending_and_marks_sent() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    let d = ctx(pool.clone());
+    assert_eq!(d.run_once(t0()).await.unwrap(), 1);
+    assert_eq!(row(&pool, id).await.0, "sent");
+    assert_eq!(d.run_once(t0()).await.unwrap(), 0);
+    let body: serde_json::Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(body["status"], "down");
+    assert_eq!(body["check_name"], "backup-db");
+    assert!(
+        body["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://ping.example.com/checks/")
+    );
+}
+
+#[tokio::test]
+async fn dispatcher_retries_with_backoff_then_fails() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(5)
+        .mount(&server)
+        .await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    let d = ctx(pool.clone());
+    let mut now = t0();
+    for (attempt, wait) in [(1, 10), (2, 30), (3, 90), (4, 270)] {
+        d.run_once(now).await.unwrap();
+        let (state, attempts, next) = row(&pool, id).await;
+        assert_eq!((state.as_str(), attempts), ("pending", attempt));
+        assert_eq!(next, db::ts(now + Duration::seconds(wait)));
+        assert_eq!(
+            d.run_once(now + Duration::seconds(wait - 1)).await.unwrap(),
+            0,
+            "not due yet"
+        );
+        now += Duration::seconds(wait);
+    }
+    d.run_once(now).await.unwrap();
+    let (state, attempts, _) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("failed", 5));
+}

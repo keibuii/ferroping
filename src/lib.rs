@@ -29,6 +29,7 @@ pub fn install_crypto_provider() {
 pub mod db;
 pub mod metrics;
 pub mod model;
+pub mod notify;
 pub mod schedule;
 pub mod scheduler;
 pub mod state;
