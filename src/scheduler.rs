@@ -1,0 +1,367 @@
+//! The deadline scheduler: turns "no ping arrived in time" into a `down` flip.
+//!
+//! It keeps a `DeadlineQueue` (a min-heap of `(deadline, check id)`) and sleeps
+//! until the earliest entry. Pings do **not** talk to the scheduler on every request — that
+//! would be a channel message per ping. Instead it reschedules *lazily*: when an
+//! entry pops, it asks the registry for the check's current deadline. If the
+//! check was pinged meanwhile, the deadline is later, so the entry is simply
+//! pushed back with the new time. Callers only send `schedule()` when a deadline
+//! is created or may have moved *earlier* (first ping, recovery, start ping,
+//! config change).
+//!
+//! Rust concepts shown here:
+//! - `BinaryHeap` is a max-heap; wrapping entries in `std::cmp::Reverse` turns it
+//!   into a min-heap.
+//! - `Arc<T>`: shared ownership of the registry between this task and the HTTP
+//!   handlers.
+//! - An unbounded channel used as a mailbox for a long-running task.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use chrono::{DateTime, Utc};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::clock::Clock;
+use crate::model::CheckId;
+use crate::state::Registry;
+use crate::writer::WriteEvent;
+
+/// Cheap, cloneable handle used to tell the scheduler about deadlines.
+#[derive(Debug, Clone)]
+pub struct SchedulerHandle {
+    tx: mpsc::UnboundedSender<(CheckId, DateTime<Utc>)>,
+    len: Arc<AtomicUsize>,
+}
+
+impl SchedulerHandle {
+    /// Make sure the scheduler wakes up no later than `at` for this check.
+    pub fn schedule(&self, id: CheckId, at: DateTime<Utc>) {
+        // Fails only if the scheduler has stopped (shutdown); nothing to do then.
+        let _ = self.tx.send((id, at));
+    }
+
+    /// Number of checks currently tracked by the scheduler.
+    pub fn queue_len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+}
+
+/// A min-heap of deadlines holding at most one *live* entry per check.
+///
+/// `scheduled` remembers the time each check is currently scheduled for. A
+/// heap entry whose time differs from it is stale and skipped when popped, so
+/// repeated rescheduling cannot make the heap grow without bound.
+#[derive(Debug, Default)]
+pub struct DeadlineQueue {
+    heap: BinaryHeap<Reverse<(DateTime<Utc>, CheckId)>>,
+    scheduled: HashMap<CheckId, DateTime<Utc>>,
+}
+
+impl DeadlineQueue {
+    /// Schedule `id` at `at` unless it is already scheduled at or before `at`.
+    pub fn push(&mut self, id: CheckId, at: DateTime<Utc>) {
+        match self.scheduled.get(&id) {
+            Some(existing) if *existing <= at => {}
+            _ => {
+                self.scheduled.insert(id, at);
+                self.heap.push(Reverse((at, id)));
+            }
+        }
+    }
+
+    /// Remove and return every check whose scheduled time is `<= now`.
+    pub fn pop_due(&mut self, now: DateTime<Utc>) -> Vec<CheckId> {
+        let mut due = Vec::new();
+        while let Some(Reverse((at, id))) = self.heap.peek().copied() {
+            if at > now {
+                break;
+            }
+            self.heap.pop();
+            if self.scheduled.get(&id) == Some(&at) {
+                self.scheduled.remove(&id);
+                due.push(id);
+            }
+        }
+        due
+    }
+
+    /// Earliest live time, skipping stale heap entries.
+    pub fn next_at(&mut self) -> Option<DateTime<Utc>> {
+        while let Some(Reverse((at, id))) = self.heap.peek().copied() {
+            if self.scheduled.get(&id) == Some(&at) {
+                return Some(at);
+            }
+            self.heap.pop();
+        }
+        None
+    }
+
+    /// Number of checks scheduled.
+    pub fn len(&self) -> usize {
+        self.scheduled.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.scheduled.is_empty()
+    }
+}
+
+/// Longest single sleep; keeps the loop robust against wall-clock jumps.
+const MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn spawn_scheduler(
+    registry: Arc<Registry>,
+    writer_tx: mpsc::Sender<WriteEvent>,
+    clock: Arc<dyn Clock>,
+) -> (SchedulerHandle, JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(CheckId, DateTime<Utc>)>();
+    let len = Arc::new(AtomicUsize::new(0));
+    let len_task = len.clone();
+    let join = tokio::spawn(async move {
+        let mut queue = DeadlineQueue::default();
+        loop {
+            // 1. Handle every check that is due now.
+            let now = clock.now();
+            for id in queue.pop_due(now) {
+                match registry.deadline_of(&id) {
+                    None => {}                               // deleted, paused, already down…
+                    Some(d) if d > now => queue.push(id, d), // pinged meanwhile
+                    Some(_) => {
+                        if let Some((flip, snapshot)) = registry.expire(&id, now) {
+                            tracing::info!(
+                                check = %crate::model::mask_id(&id),
+                                reason = %flip.reason,
+                                "check is down"
+                            );
+                            if writer_tx
+                                .send(WriteEvent::Flip { flip, snapshot })
+                                .await
+                                .is_err()
+                            {
+                                return; // writer gone: shutting down
+                            }
+                        }
+                    }
+                }
+            }
+            len_task.store(queue.len(), Ordering::Relaxed);
+            // 2. Sleep until the next deadline, or until someone schedules one.
+            let sleep_for = queue
+                .next_at()
+                .map(|at| (at - clock.now()).to_std().unwrap_or_default())
+                .unwrap_or(MAX_SLEEP)
+                .min(MAX_SLEEP);
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some((id, at)) => {
+                        queue.push(id, at);
+                        // Drain the mailbox so a burst costs one loop iteration.
+                        while let Ok((id, at)) = rx.try_recv() {
+                            queue.push(id, at);
+                        }
+                    }
+                    None => return, // all handles dropped
+                },
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+    });
+    (SchedulerHandle { tx, len }, join)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::TokioClock;
+    use crate::model::{Check, PingKind, Status};
+    use crate::schedule::period_secs;
+    use crate::state::PingInput;
+    use crate::writer::WriteEvent;
+    use chrono::{Duration as CDuration, TimeZone, Utc};
+    use std::time::Duration;
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
+    }
+
+    struct Harness {
+        registry: Arc<Registry>,
+        handle: SchedulerHandle,
+        rx: mpsc::Receiver<WriteEvent>,
+        clock: Arc<TokioClock>,
+    }
+
+    fn harness() -> Harness {
+        let registry = Arc::new(Registry::new());
+        let (tx, rx) = mpsc::channel(16);
+        let clock = Arc::new(TokioClock::new(t0()));
+        let (handle, _join) = spawn_scheduler(registry.clone(), tx, clock.clone());
+        Harness {
+            registry,
+            handle,
+            rx,
+            clock,
+        }
+    }
+
+    /// An Up check pinged at t0 with period 60s and grace 10s → deadline t0+70s.
+    fn up_check(h: &Harness) -> uuid::Uuid {
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
+        c.last_ping_at = Some(t0());
+        let id = c.id;
+        h.registry.insert(c);
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        id
+    }
+
+    fn ping(kind: PingKind, at: DateTime<Utc>) -> PingInput {
+        PingInput {
+            kind,
+            rid: None,
+            at,
+            method: "GET".into(),
+            remote_addr: None,
+            user_agent: None,
+            body: String::new(),
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn expect_down(ev: WriteEvent) -> crate::model::Flip {
+        match ev {
+            WriteEvent::Flip { flip, snapshot } => {
+                assert_eq!(flip.to, Status::Down);
+                assert_eq!(snapshot.status, Status::Down);
+                flip
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_deadline_emits_down_flip() {
+        let mut h = harness();
+        up_check(&h);
+        tokio::time::advance(Duration::from_secs(69)).await;
+        settle().await;
+        assert!(h.rx.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        let f = expect_down(h.rx.try_recv().expect("flip"));
+        assert_eq!(f.reason, "deadline missed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_before_deadline_postpones_lazily() {
+        let mut h = harness();
+        let id = up_check(&h);
+        tokio::time::advance(Duration::from_secs(50)).await;
+        // Registry updated, scheduler NOT told: it must notice lazily.
+        h.registry
+            .apply_ping(&id, ping(PingKind::Success, h.clock.now()))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(21)).await; // t=71s
+        settle().await;
+        assert!(h.rx.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(50)).await; // t=121s > 50+70
+        settle().await;
+        expect_down(h.rx.try_recv().expect("flip"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn earlier_deadline_from_start_ping_is_honoured() {
+        let mut h = harness();
+        let mut c = Check::new_for_test(period_secs(3600), CDuration::seconds(10), Status::Up);
+        c.last_ping_at = Some(t0());
+        let id = c.id;
+        h.registry.insert(c);
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let o = h
+            .registry
+            .apply_ping(&id, ping(PingKind::Start, h.clock.now()))
+            .unwrap();
+        h.handle.schedule(id, o.reschedule.unwrap());
+        tokio::time::advance(Duration::from_secs(11)).await; // t=21s > start+10
+        settle().await;
+        let f = expect_down(h.rx.try_recv().expect("flip"));
+        assert_eq!(f.reason, "run did not complete");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleted_check_is_dropped() {
+        let mut h = harness();
+        let id = up_check(&h);
+        h.registry.remove(&id);
+        tokio::time::advance(Duration::from_secs(200)).await;
+        settle().await;
+        assert!(h.rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn duplicate_entries_flip_once() {
+        let mut h = harness();
+        let id = up_check(&h);
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        tokio::time::advance(Duration::from_secs(200)).await;
+        settle().await;
+        expect_down(h.rx.try_recv().expect("flip"));
+        assert!(h.rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn past_deadline_at_schedule_time_fires_immediately() {
+        let mut h = harness();
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(0), Status::Up);
+        c.last_ping_at = Some(t0() - CDuration::hours(1));
+        let id = c.id;
+        h.registry.insert(c);
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        settle().await;
+        expect_down(h.rx.try_recv().expect("flip"));
+    }
+
+    #[test]
+    fn queue_keeps_at_most_one_live_entry_per_check() {
+        let mut q = DeadlineQueue::default();
+        let id = uuid::Uuid::new_v4();
+        q.push(id, t0() + CDuration::seconds(10));
+        q.push(id, t0() + CDuration::seconds(20)); // later: ignored
+        q.push(id, t0() + CDuration::seconds(30));
+        assert_eq!(q.len(), 1);
+        q.push(id, t0() + CDuration::seconds(5)); // earlier: replaces
+        let due = q.pop_due(t0() + CDuration::seconds(60));
+        assert_eq!(due, vec![id]);
+        assert!(q.pop_due(t0() + CDuration::seconds(60)).is_empty());
+        assert_eq!(q.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_postponement_does_not_grow_queue() {
+        let h = harness();
+        let id = up_check(&h);
+        for _ in 0..50 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            let o = h
+                .registry
+                .apply_ping(&id, ping(PingKind::Start, h.clock.now()))
+                .unwrap();
+            h.handle.schedule(id, o.reschedule.unwrap());
+            h.registry
+                .apply_ping(&id, ping(PingKind::Success, h.clock.now()))
+                .unwrap();
+            settle().await;
+        }
+        assert!(h.handle.queue_len() <= 2, "len {}", h.handle.queue_len());
+    }
+}
