@@ -143,7 +143,7 @@ variables.
 | Variable | Default | Meaning |
 |---|---|---|
 | `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, or `unix:/path/to.sock` |
-| `FERROPING_DATA_DIR` | `./data` (`/data` in Docker) | Database, secret key and ACME certificates |
+| `FERROPING_DATA_DIR` | `./data` (`/data` in Docker) | Database, secret key and ACME certificates. Set to mode 0700 at startup, so use a dedicated directory |
 | `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | Public URL, used in ping URLs and alert links. Must match the address you open in the browser: dashboard forms (login included) are refused with `403` when their origin differs |
 | `FERROPING_ADMIN_PASSWORD` | unset | Dashboard password. Unset means the dashboard login is disabled |
 | `FERROPING_API_KEY` | unset | REST API key. Unset means the API is disabled. An empty value is refused at startup (as for the password and secret key) |

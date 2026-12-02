@@ -50,6 +50,8 @@ pub fn load_or_create_key(cfg: &Config) -> anyhow::Result<Key> {
     }
     let path = cfg.data_dir.join("secret.key");
     if path.exists() {
+        #[cfg(unix)]
+        crate::db::tighten(&path, 0o600)?;
         let bytes = std::fs::read(&path)?;
         anyhow::ensure!(bytes.len() >= 64, "{} is too short", path.display());
         return Ok(Key::from(&bytes));

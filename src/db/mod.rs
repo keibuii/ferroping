@@ -99,14 +99,9 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::DirBuilderExt;
         if dir.is_dir() {
-            let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
-            if mode != 0o700 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                tracing::info!(dir = %dir.display(), old_mode = format!("{mode:o}"), "tightened directory permissions to 700");
-            }
-            Ok(())
+            tighten(dir, 0o700)
         } else {
             // `recursive(true)` applies the mode to every directory it creates.
             std::fs::DirBuilder::new()
@@ -121,6 +116,36 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Set an existing file or directory to `mode` if it differs (unix only).
+///
+/// A path that does not exist is skipped. If we are not allowed to change it
+/// (it belongs to another user, e.g. a shared bind mount), startup must not
+/// fail: setups that worked before keep working, with a warning. Any other
+/// error still propagates.
+#[cfg(unix)]
+pub fn tighten(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let current = match std::fs::metadata(path) {
+        Ok(m) => m.permissions().mode() & 0o777,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if current == mode {
+        return Ok(());
+    }
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), old_mode = format!("{current:o}"), new_mode = format!("{mode:o}"), "tightened permissions");
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::warn!(path = %path.display(), mode = format!("{current:o}"), error = %e, "could not restrict permissions");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Make the database file (and any leftover `-wal`/`-shm`) readable by the
 /// service user only. A missing main file is pre-created with mode 0o600, so
 /// there is no window with a wider mode; SQLite gives new `-wal`/`-shm` files
@@ -128,7 +153,7 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 fn make_db_files_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -142,11 +167,7 @@ fn make_db_files_private(path: &Path) -> std::io::Result<()> {
         for suffix in ["", "-wal", "-shm"] {
             let mut name = path.as_os_str().to_owned();
             name.push(suffix);
-            match std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+            tighten(Path::new(&name), 0o600)?;
         }
         Ok(())
     }

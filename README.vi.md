@@ -142,7 +142,7 @@ bằng dấu phẩy.
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
 | `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, hoặc `unix:/đường/dẫn.sock` |
-| `FERROPING_DATA_DIR` | `./data` (`/data` trong Docker) | Cơ sở dữ liệu, khóa bí mật và chứng chỉ ACME |
+| `FERROPING_DATA_DIR` | `./data` (`/data` trong Docker) | Cơ sở dữ liệu, khóa bí mật và chứng chỉ ACME. Được đặt về chế độ 0700 khi khởi động, nên hãy dùng một thư mục riêng |
 | `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | URL công khai, dùng trong URL ping và link cảnh báo. Phải khớp địa chỉ bạn mở trên trình duyệt: form của dashboard (kể cả đăng nhập) bị từ chối `403` nếu origin khác |
 | `FERROPING_ADMIN_PASSWORD` | chưa đặt | Mật khẩu dashboard. Không đặt thì không đăng nhập dashboard được |
 | `FERROPING_API_KEY` | chưa đặt | Khóa REST API. Không đặt thì API bị tắt. Giá trị rỗng bị từ chối khi khởi động (mật khẩu và secret key cũng vậy) |

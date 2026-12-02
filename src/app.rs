@@ -440,6 +440,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let root = tempfile::tempdir().unwrap();
+        // A pre-existing wide-open DB file and key are tightened too.
+        let pre = root.path().join("pre");
+        std::fs::create_dir(&pre).unwrap();
+        for name in ["ferroping.db", "secret.key"] {
+            let f = pre.join(name);
+            std::fs::write(&f, b"x").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            db::tighten(&f, 0o600).unwrap();
+            assert_eq!(mode(&f), 0o600, "{name}");
+        }
         // An operator-made directory that is too open must be tightened.
         let data = root.path().join("data");
         std::fs::create_dir(&data).unwrap();
@@ -461,6 +471,20 @@ mod tests {
         let fresh = root.path().join("a/b");
         db::ensure_private_dir(&fresh).unwrap();
         assert_eq!(mode(&fresh), 0o700);
+    }
+
+    /// Tightening something we do not own must warn and continue, not fail.
+    #[cfg(unix)]
+    #[test]
+    fn tightening_a_directory_we_do_not_own_is_not_an_error() {
+        use std::os::unix::fs::MetadataExt;
+        let mine = std::fs::metadata(std::env::temp_dir()).unwrap().uid();
+        let root_owner = std::fs::metadata("/").unwrap().uid();
+        let me = std::fs::metadata(env!("CARGO_MANIFEST_DIR")).unwrap().uid();
+        if me == root_owner || mine == root_owner {
+            return; // running as root (or "/" is ours): chmod would succeed
+        }
+        db::ensure_private_dir(std::path::Path::new("/")).unwrap();
     }
 
     #[tokio::test]
