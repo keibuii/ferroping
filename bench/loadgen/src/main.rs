@@ -55,6 +55,10 @@ enum Cmd {
         /// Seconds.
         #[arg(long, default_value_t = 30)]
         duration: u64,
+        /// Target total requests per second (0 = as fast as possible). A paced
+        /// run shows whether a rate is sustainable without any 503s.
+        #[arg(long, default_value_t = 0)]
+        rate: u64,
         #[arg(long)]
         insecure: bool,
     },
@@ -257,7 +261,11 @@ async fn run(
     ids: Vec<String>,
     concurrency: usize,
     duration: Duration,
+    rate: u64,
 ) -> anyhow::Result<()> {
+    // Each worker sends at rate/concurrency; the schedule is absolute, so a slow
+    // response is followed by a catch-up burst rather than lost requests.
+    let per_worker = (rate > 0).then(|| Duration::from_secs_f64(concurrency as f64 / rate as f64));
     let ids = Arc::new(ids);
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(AtomicU64::new(0));
@@ -271,7 +279,12 @@ async fn run(
             let host = target.host();
             let mut i = w;
             let mut send = None;
+            let mut next_at = tokio::time::Instant::now();
             while !stop.load(Ordering::Relaxed) {
+                if let Some(gap) = per_worker {
+                    tokio::time::sleep_until(next_at).await;
+                    next_at += gap;
+                }
                 if send.is_none() {
                     match target.connect().await {
                         Ok(s) => send = Some(s),
@@ -366,6 +379,7 @@ async fn main() -> anyhow::Result<()> {
             ids,
             concurrency,
             duration,
+            rate,
             insecure,
         } => {
             let ids: Vec<String> = std::fs::read_to_string(&ids)?
@@ -381,6 +395,7 @@ async fn main() -> anyhow::Result<()> {
                 ids,
                 concurrency,
                 Duration::from_secs(duration),
+                rate,
             )
             .await
         }

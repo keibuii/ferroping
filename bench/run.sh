@@ -13,6 +13,7 @@ cd "$(dirname "$0")/.."
 CHECKS=${CHECKS:-100000}
 CONCURRENCY=${CONCURRENCY:-64}
 DURATION=${DURATION:-30}
+RATE=${RATE:-0}   # 0 = as fast as possible (overload); e.g. RATE=20000 for a paced run
 MEMORY=${MEMORY:-1g}
 SERVER_CPU=${SERVER_CPU:-0}
 LOADGEN_CPU=${LOADGEN_CPU:-1}
@@ -20,10 +21,15 @@ NET=fpbench
 OUT=bench/out
 mkdir -p "$OUT"
 SCENARIOS=${*:-plain tls caddy}
+MURL=http://fpb-ferroping:8000  # where ferroping's own /metrics is, per scenario
 CADDY_IMAGE=${CADDY_IMAGE:-caddy:2}
 
 log() { printf '\n== %s\n' "$*" >&2; }
-cleanup() { docker rm -f fpb-ferroping fpb-caddy >/dev/null 2>&1 || true; }
+# Graceful stop: ferroping drains its write queue and checkpoints the WAL.
+cleanup() {
+  docker stop -t 30 fpb-ferroping fpb-caddy >/dev/null 2>&1 || true
+  docker rm -f fpb-ferroping fpb-caddy >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 log "building images"
@@ -68,7 +74,16 @@ start_ferroping() { # healthz-url extra-docker-args...
   docker logs fpb-ferroping; exit 1
 }
 
-rss() { docker stats --no-stream --format '{{.MemUsage}}' "$1" | cut -d/ -f1 | tr -d ' '; }
+# One counter from ferroping's /metrics.
+metric() {
+  docker run --rm --network "$NET" --entrypoint wget ferroping-loadgen:bench \
+    -qO- --no-check-certificate "$MURL/metrics" | awk -v m="$1" '$1 == m {print $2}'
+}
+
+# Process RSS (what the program itself holds) and cgroup memory (docker stats,
+# which also counts the kernel's cache of the SQLite file).
+rss() { docker top "$1" -eo pid,rss | awk 'NR>1 {s+=$2} END {printf "%.1fMiB", s/1024}'; }
+cgmem() { docker stats --no-stream --format '{{.MemUsage}}' "$1" | cut -d/ -f1 | tr -d ' '; }
 cpu() { docker stats --no-stream --format '{{.CPUPerc}}' "$1"; }
 
 # One-time: 100k checks in a volume shared by every scenario.
@@ -83,23 +98,39 @@ run_scenario() { # name base container-to-measure...
   local name=$1 base=$2; shift 2
   sleep 3
   local idle; idle=$(rss fpb-ferroping)
-  log "$name: load for ${DURATION}s at concurrency $CONCURRENCY (idle RSS $idle)"
+  local idle_cg; idle_cg=$(cgmem fpb-ferroping)
+  local w0; w0=$(metric ferroping_writer_events_total)
+  log "$name: load for ${DURATION}s at concurrency $CONCURRENCY rate ${RATE:-max} (idle RSS $idle)"
   loadgen run --base "$base" --ids /out/ids.txt --concurrency "$CONCURRENCY" \
-    --duration "$DURATION" --insecure > "$OUT/$name.txt" &
+    --duration "$DURATION" --rate "$RATE" --insecure > "$OUT/$name.txt" &
   local pid=$!
   sleep $((DURATION / 2))
   local load_rss; load_rss=$(rss fpb-ferroping)
+  local load_cg; load_cg=$(cgmem fpb-ferroping)
   local load_cpu; load_cpu=$(cpu fpb-ferroping)
   local extra=""
   for c in "$@"; do extra="$extra $c-rss=$(rss "$c") $c-cpu=$(cpu "$c")"; done
   wait $pid
+  local w1; w1=$(metric ferroping_writer_events_total)
+  local errors; errors=$(metric ferroping_writer_errors_total)
   {
+    # Rows actually committed to SQLite during the load window: the honest
+    # throughput number (2xx/s also counts pings still waiting in the queue).
+    echo "saved/s       $(( (w1 - w0) / DURATION ))"
+    echo "write_errors  $errors"
     echo "idle_rss      $idle"
+    echo "idle_cgroup   $idle_cg"
     echo "load_rss      $load_rss"
+    echo "load_cgroup   $load_cg"
     echo "load_cpu      $load_cpu"
     [ -n "$extra" ] && echo "extra        $extra"
   } >> "$OUT/$name.txt"
   cat "$OUT/$name.txt"
+  if [ "${errors:-0}" != "0" ]; then
+    echo "!! $name: $errors failed write batches — numbers above are not valid" >&2
+    docker logs fpb-ferroping 2>&1 | grep -m3 ERROR >&2
+    exit 1
+  fi
 }
 
 for s in $SCENARIOS; do
@@ -108,10 +139,12 @@ for s in $SCENARIOS; do
       start_ferroping http://fpb-ferroping:8000/healthz
       run_scenario plain http://fpb-ferroping:8000 ;;
     tls)
+      MURL=https://fpb-ferroping:8443
       start_ferroping https://fpb-ferroping:8443/healthz -e FERROPING_LISTEN=0.0.0.0:8443 \
         -e FERROPING_TLS_CERT=/certs/cert.pem -e FERROPING_TLS_KEY=/certs/key.pem
       run_scenario tls https://fpb-ferroping:8443 ;;
     caddy)
+      MURL=http://fpb-ferroping:8000
       start_ferroping http://fpb-ferroping:8000/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
       docker run -d --name fpb-caddy --network "$NET" --cpuset-cpus="$SERVER_CPU" \
         -v "$PWD/$OUT/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" >/dev/null
