@@ -37,15 +37,11 @@ async fn livez() -> &'static str {
     "ok"
 }
 
-/// Readiness: can this instance do its job right now?
+/// Readiness: can this instance do its job right now? Unreadable check rows are
+/// deliberately not part of it: that gauge is set once at startup and never clears,
+/// so one corrupt row would make the instance unready forever and a load balancer
+/// would route no pings. They show in `ferroping_checks_unreadable` and the log.
 async fn readyz(State(state): State<AppState>) -> Response {
-    if state.metrics.checks_unreadable.load(Ordering::Relaxed) > 0 {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "some checks could not be loaded",
-        )
-            .into_response();
-    }
     if state.writer_tx.is_closed() {
         return (StatusCode::SERVICE_UNAVAILABLE, "writer stopped").into_response();
     }

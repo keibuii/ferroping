@@ -200,7 +200,7 @@ Thư mục [`examples/`](examples/) có:
 | Endpoint | Ý nghĩa | Dùng cho |
 |---|---|---|
 | `/livez` | Tiến trình đang chạy và phục vụ HTTP. Không đụng đến database. | Khởi động lại (liveness) |
-| `/readyz` | Sẵn sàng nhận traffic: database trả lời, writer đang lưu ping và mọi check đã nạp được. Ngược lại trả `503`. `/healthz` là tên khác của endpoint này. | Load balancer (readiness) |
+| `/readyz` | Sẵn sàng nhận traffic: database trả lời và writer đang chạy, đang lưu ping. Ngược lại trả `503`. Các dòng check không đọc được lúc khởi động không làm instance mất trạng thái sẵn sàng (nếu không sẽ không còn ping nào được định tuyến tới); chúng được báo qua metric `ferroping_checks_unreadable` và log khởi động. `/healthz` là tên khác của endpoint này. | Load balancer (readiness) |
 
 Các endpoint này không cần xác thực và nội dung trả về không để lộ gì nhạy cảm.
 

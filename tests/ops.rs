@@ -156,14 +156,29 @@ async fn readyz_503_while_writer_failing() {
 }
 
 #[tokio::test]
-async fn readyz_503_when_checks_are_unreadable() {
+async fn readyz_stays_ok_with_unreadable_checks() {
     let app = TestApp::spawn(|_| {}).await;
     app.state
         .metrics
         .checks_unreadable
         .store(2, std::sync::atomic::Ordering::Relaxed);
-    let res = app.client.get(app.url("/readyz")).send().await.unwrap();
-    assert_eq!(res.status(), 503);
+    for path in ["/readyz", "/healthz"] {
+        let res = app.client.get(app.url(path)).send().await.unwrap();
+        assert_eq!(res.status(), 200, "{path}");
+    }
+    let metrics = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("ferroping_checks_unreadable 2"),
+        "{metrics}"
+    );
     app.shutdown().await;
 }
 
@@ -214,6 +229,59 @@ async fn probe_unix_socket_serves_livez() {
     let result = ferroping::ops_client::probe_unix(&sock, "/livez").await;
     // The router holds a clone of the state (and so of the writer's sender); stop it
     // first or `shutdown` waits for the writer until its timeout.
+    server.abort();
+    result.unwrap();
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_fails_on_404() {
+    let app = TestApp::spawn(|_| {}).await;
+    let err = ferroping::ops_client::probe(&app.url("/nope"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("404"), "{err}");
+    app.shutdown().await;
+}
+
+/// A server that accepts but never answers must fail within the 3 s budget.
+#[tokio::test]
+async fn probe_times_out_on_silent_server() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = listener.accept().await {
+            held.push(s); // keep the socket open, say nothing
+        }
+    });
+    let started = std::time::Instant::now();
+    let err = ferroping::ops_client::probe(&format!("http://127.0.0.1:{port}/livez"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// IPv6 literals (`listen = "[::]:8000"` probes `http://[::1]:8000`) must connect.
+#[tokio::test]
+async fn probe_works_over_ipv6_loopback() {
+    let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        eprintln!("skipped: this host has no IPv6 loopback");
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let app = TestApp::spawn(|_| {}).await;
+    let router = ferroping::http::router(app.state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let result = ferroping::ops_client::probe(&format!("http://[::1]:{port}/livez")).await;
     server.abort();
     result.unwrap();
     app.shutdown().await;

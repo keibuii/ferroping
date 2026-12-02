@@ -94,7 +94,13 @@ pub async fn probe(url: &str) -> Result<(), String> {
     if uri.scheme_str() != Some("http") {
         return Err(format!("URL {url:?} must start with http://"));
     }
+    // `Uri::host` keeps the brackets of an IPv6 literal ("[::1]"), which the resolver
+    // rejects; strip them for connecting but keep them in the Host header.
     let host = uri.host().ok_or("URL has no host")?.to_string();
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     let port = uri.port_u16().unwrap_or(80);
     let path = uri
         .path_and_query()
@@ -102,9 +108,9 @@ pub async fn probe(url: &str) -> Result<(), String> {
         .unwrap_or("/")
         .to_string();
     within_timeout(async {
-        let stream = TcpStream::connect((host.as_str(), port))
+        let stream = TcpStream::connect((bare.as_str(), port))
             .await
-            .map_err(|e| format!("cannot connect to {host}:{port}: {e}"))?;
+            .map_err(|e| format!("cannot connect to {bare}:{port}: {e}"))?;
         get(stream, &format!("{host}:{port}"), &path).await
     })
     .await

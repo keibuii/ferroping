@@ -201,7 +201,7 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 | Endpoint | Meaning | Use it for |
 |---|---|---|
 | `/livez` | The process is up and serving HTTP. No database access. | Restarts (liveness) |
-| `/readyz` | Ready for traffic: the database answers, the writer is saving pings and every check loaded. `503` otherwise. `/healthz` is an alias. | Load balancers (readiness) |
+| `/readyz` | Ready for traffic: the database answers and the writer is running and saving pings. `503` otherwise. Check rows that could not be loaded at startup do not make it unready (that would route no pings at all); they are reported by the `ferroping_checks_unreadable` metric and the startup log. `/healthz` is an alias. | Load balancers (readiness) |
 
 They need no authentication and their bodies reveal nothing sensitive.
 
