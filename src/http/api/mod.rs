@@ -1,7 +1,14 @@
-//! REST API under `/api/v1`, protected by an API key.
+//! REST API, protected by an API key.
+//!
+//! Each API version is a module (`v1`, later `v2`, …) mounted once under its
+//! own prefix, so versions can live side by side.
+//!
+//! Rust concepts shown here:
+//! - `axum::middleware::from_fn_with_state`: a function that runs before
+//!   every handler of a router (here, the API key check).
+//! - `subtle::ConstantTimeEq`: comparing secrets without timing leaks.
 
-pub mod channels;
-pub mod checks;
+pub mod v1;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -15,8 +22,7 @@ use crate::app::AppState;
 
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
-        .merge(checks::routes())
-        .merge(channels::routes())
+        .nest(v1::PREFIX, v1::routes())
         .layer(middleware::from_fn_with_state(state, require_api_key))
 }
 

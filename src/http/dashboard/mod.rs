@@ -22,8 +22,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use self::auth::{Session, end_session, password_ok, start_session};
-use super::api::channels::{CreateChannel, create_channel, delete_channel, test_channel};
-use super::api::checks::{
+use super::api::v1::channels::{CreateChannel, create_channel, delete_channel, test_channel};
+use super::api::v1::checks::{
     CreateCheck, DEFAULT_GRACE_SECS, DEFAULT_PERIOD_SECS, ScheduleView, UpdateCheck, create_check,
     delete_check, pause_check, update_check,
 };

@@ -126,12 +126,9 @@ pub async fn test_channel(state: &AppState, id: ChannelId) -> Result<(), ApiErro
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/channels", get(list).post(create))
-        .route(
-            "/api/v1/channels/{id}",
-            get(read).patch(update).delete(remove),
-        )
-        .route("/api/v1/channels/{id}/test", post(test))
+        .route("/channels", get(list).post(create))
+        .route("/channels/{id}", get(read).patch(update).delete(remove))
+        .route("/channels/{id}/test", post(test))
 }
 
 fn parse_id(s: &str) -> Result<Uuid, ApiError> {

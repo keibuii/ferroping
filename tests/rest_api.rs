@@ -479,3 +479,14 @@ async fn config_changes_are_serialized() {
     assert_eq!(res.status(), 200);
     assert_eq!(app.state.registry.get(&id).unwrap().name, "renamed");
 }
+
+/// The version is part of every REST URL; an unknown version is not served.
+#[tokio::test]
+async fn api_is_served_only_under_its_version_prefix() {
+    let app = TestApp::spawn(|_| {}).await;
+    let get = |path: &'static str| app.client.get(app.url(path)).bearer_auth(KEY).send();
+    assert_eq!(get("/api/v1/checks").await.unwrap().status(), 200);
+    assert_eq!(get("/api/v1/channels").await.unwrap().status(), 200);
+    assert_eq!(get("/api/v2/checks").await.unwrap().status(), 404);
+    assert_eq!(get("/api/checks").await.unwrap().status(), 404);
+}

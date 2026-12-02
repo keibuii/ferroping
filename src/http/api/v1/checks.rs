@@ -324,14 +324,11 @@ pub async fn pause_check(state: &AppState, id: CheckId) -> Result<Check, ApiErro
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/checks", get(list).post(create))
-        .route(
-            "/api/v1/checks/{id}",
-            get(read).patch(update).delete(remove),
-        )
-        .route("/api/v1/checks/{id}/pause", post(pause))
-        .route("/api/v1/checks/{id}/pings", get(pings))
-        .route("/api/v1/checks/{id}/flips", get(flips))
+        .route("/checks", get(list).post(create))
+        .route("/checks/{id}", get(read).patch(update).delete(remove))
+        .route("/checks/{id}/pause", post(pause))
+        .route("/checks/{id}/pings", get(pings))
+        .route("/checks/{id}/flips", get(flips))
 }
 
 fn parse_id(s: &str) -> Result<Uuid, ApiError> {
