@@ -12,7 +12,7 @@ an in-memory registry of checks and one SQLite file.
                        │ 1. look up      │ config       │ reads
                        ▼                 ▼ changes      ▼
                  ┌─────────────┐   ┌──────────────────────────┐
-                 │  Registry   │◀──│ api::v1::checks services │
+                 │  Registry   │◀──│ service::checks/channels │
                  │ (DashMap of │   └──────────────────────────┘
                  │  checks)    │
                  └──┬───────▲──┘

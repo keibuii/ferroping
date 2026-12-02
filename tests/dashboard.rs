@@ -662,3 +662,33 @@ async fn down_checks_are_shown_first_on_page_one() {
     let (_, up) = get(&app, "/partials/checks?status=new", &cookie).await;
     assert!(!up.contains("class=\"down-first\""));
 }
+
+/// A database failure on a dashboard page renders an HTML error page (not the
+/// API's JSON), and keeps the underlying error text out of the response.
+#[tokio::test]
+async fn internal_error_renders_html() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let id = api_create(&app, "db-goes-away").await;
+    // The check page reads its channels and ping history from the database;
+    // with the pool closed, those reads fail. `close()` marks the pool closed
+    // at once; its future (not awaited) would wait for the writer's
+    // connection, which is never given back while the app runs.
+    drop(app.state.pool.close());
+    assert!(app.state.pool.is_closed());
+    let res = app
+        .client
+        .get(app.url(&format!("/checks/{id}")))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 500);
+    let ct = res.headers()["content-type"].to_str().unwrap().to_string();
+    assert!(ct.starts_with("text/html"), "{ct}");
+    let body = res.text().await.unwrap();
+    assert!(body.contains("<html"), "{body}");
+    // sqlx says "attempted to acquire a connection on a closed pool".
+    assert!(!body.contains("closed pool"), "{body}");
+    assert!(!body.to_lowercase().contains("sqlx"), "{body}");
+}

@@ -1,5 +1,5 @@
-//! Version 1 of the REST API: the routes, JSON shapes and service functions
-//! served under `/api/v1`.
+//! Version 1 of the REST API: the routes and JSON shapes served under
+//! `/api/v1`. The operations behind them live in `crate::service`.
 //!
 //! Everything a v1 client can see lives in this module. A breaking change
 //! (a removed or renamed field, a changed meaning) goes into a new `v2`

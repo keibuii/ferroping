@@ -1,4 +1,9 @@
-//! Notification channel management (API + service functions).
+//! Notification channels over REST: the v1 JSON shapes, their conversions into
+//! the service inputs, and the handlers. The operations themselves live in
+//! `service::channels`, shared with the dashboard.
+//!
+//! Rust concepts shown here: `From` impls between a serde request shape and a
+//! plain service input, so the service never depends on JSON details.
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -15,7 +20,9 @@ use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::http::error::ApiError;
 use crate::model::ChannelId;
-use crate::notify::{build_notifier, send_test};
+use crate::service::channels::{
+    ChannelChanges, NewChannel, create_channel, delete_channel, test_channel, update_channel,
+};
 
 #[derive(Debug, Serialize)]
 pub struct ChannelView {
@@ -51,85 +58,23 @@ pub struct UpdateChannel {
     pub config: Option<serde_json::Value>,
 }
 
-fn validate_name(name: &str) -> Result<String, ApiError> {
-    let n = name.trim();
-    if n.is_empty() || n.chars().count() > 100 {
-        return Err(ApiError::InvalidInput(
-            "name must be 1..=100 characters".into(),
-        ));
-    }
-    Ok(n.to_string())
-}
-
-pub async fn create_channel(
-    state: &AppState,
-    input: CreateChannel,
-) -> Result<ChannelRow, ApiError> {
-    let _config = state.config_lock.lock().await;
-    build_notifier(input.kind, &input.config, state.cfg.target_policy())?;
-    let row = ChannelRow {
-        id: Uuid::new_v4(),
-        name: validate_name(&input.name)?,
-        kind: input.kind,
-        config: input.config,
-        created_at: state.clock.now(),
-    };
-    db::channels::insert(&state.pool, &row).await?;
-    Ok(row)
-}
-
-pub async fn update_channel(
-    state: &AppState,
-    id: ChannelId,
-    input: UpdateChannel,
-) -> Result<ChannelRow, ApiError> {
-    let _config = state.config_lock.lock().await;
-    let mut row = db::channels::get(&state.pool, id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if let Some(n) = input.name {
-        row.name = validate_name(&n)?;
-    }
-    if let Some(c) = input.config {
-        build_notifier(row.kind, &c, state.cfg.target_policy())?;
-        row.config = c;
-    }
-    db::channels::update(&state.pool, &row).await?;
-    Ok(row)
-}
-
-pub async fn delete_channel(state: &AppState, id: ChannelId) -> Result<(), ApiError> {
-    // Also keeps a check update from linking this channel between the
-    // database delete and the in-memory cleanup below.
-    let _config = state.config_lock.lock().await;
-    if !db::channels::delete(&state.pool, id).await? {
-        return Err(ApiError::NotFound);
-    }
-    // The database cascade removed the links; mirror that in memory.
-    for check in state.registry.list() {
-        if check.channel_ids.contains(&id) {
-            state
-                .registry
-                .update_config(&check.id, |c| c.channel_ids.retain(|x| *x != id));
+impl From<CreateChannel> for NewChannel {
+    fn from(c: CreateChannel) -> Self {
+        NewChannel {
+            name: c.name,
+            kind: c.kind,
+            config: c.config,
         }
     }
-    Ok(())
 }
 
-pub async fn test_channel(state: &AppState, id: ChannelId) -> Result<(), ApiError> {
-    let row = db::channels::get(&state.pool, id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    send_test(
-        &state.http,
-        row.kind,
-        &row.config,
-        &row.name,
-        state.cfg.target_policy(),
-        state.clock.now(),
-    )
-    .await?;
-    Ok(())
+impl From<UpdateChannel> for ChannelChanges {
+    fn from(u: UpdateChannel) -> Self {
+        ChannelChanges {
+            name: u.name,
+            config: u.config,
+        }
+    }
 }
 
 pub fn routes() -> Router<AppState> {
@@ -153,7 +98,7 @@ async fn create(
     body: Result<Json<CreateChannel>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Json(input) = body?;
-    let row = create_channel(&state, input).await?;
+    let row = create_channel(&state, input.into()).await?;
     Ok((StatusCode::CREATED, Json(ChannelView::from(&row))))
 }
 
@@ -173,7 +118,7 @@ async fn update(
     body: Result<Json<UpdateChannel>, JsonRejection>,
 ) -> Result<Json<ChannelView>, ApiError> {
     let Json(input) = body?;
-    let row = update_channel(&state, parse_id(&id)?, input).await?;
+    let row = update_channel(&state, parse_id(&id)?, input.into()).await?;
     Ok(Json(ChannelView::from(&row)))
 }
 

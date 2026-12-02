@@ -108,10 +108,14 @@ state.
   whose `(n_pings, status)` changed since the last pass. It works per check through
   the `(check_seq, id)` index, 200 checks per transaction.
 
-**Shared logic.** `http/api/v1/checks.rs` and `http/api/v1/channels.rs` hold service
-functions used by both the REST API and the dashboard (`http/dashboard/`, askama
-templates in `templates/`, HTMX, static files embedded from `static/`). Changes made
-there update both the DB and the `Registry`/scheduler.
+**Shared logic.** `service/checks.rs` and `service/channels.rs` hold the operations
+used by both the REST API (`http/api/v1/`, which keeps only JSON shapes, handlers and
+`From` conversions into the service inputs) and the dashboard (`http/dashboard/`,
+askama templates in `templates/`, HTMX, static files embedded from `static/`). They
+take `&AppState`, hold `config_lock`, update both the DB and the `Registry`/scheduler,
+and return `service::ServiceError`. `http/error.rs` maps it to `ApiError` (JSON) or
+`DashboardError` (HTML page, `templates/error.html`; 500s show a generic message).
+The service layer knows nothing about HTTP.
 
 **Listeners.** `server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. TLS uses a
 hand-written accept loop (tokio-rustls + hyper-util), gated by the default `tls` Cargo

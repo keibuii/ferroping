@@ -9,6 +9,8 @@
 //!   out of templates.
 //! - `Option<String>` query fields normalised once (`""` means "not set"), so
 //!   the rest of the code never has to tell an empty filter from a missing one.
+//! - `TryFrom<&CheckForm> for NewCheck`: turning a browser form (all strings)
+//!   into a typed service input can fail, and `try_from` says so in its type.
 
 pub mod auth;
 
@@ -28,18 +30,19 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use self::auth::{Session, end_session, password_ok, start_session};
-use super::api::v1::channels::{CreateChannel, create_channel, delete_channel, test_channel};
-use super::api::v1::checks::{
-    CreateCheck, DEFAULT_GRACE_SECS, DEFAULT_PERIOD_SECS, ScheduleView, UpdateCheck, create_check,
-    delete_check, list_page, pause_check, update_check,
-};
-use super::error::ApiError;
+use super::error::DashboardError;
 use super::rate_limit::limiter_key;
 use crate::app::AppState;
 use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::model::{Check, Schedule, Status};
 use crate::schedule;
+use crate::service::ServiceError;
+use crate::service::channels::{NewChannel, create_channel, delete_channel, test_channel};
+use crate::service::checks::{
+    CheckChanges, DEFAULT_GRACE_SECS, DEFAULT_PERIOD_SECS, NewCheck, ScheduleInput, create_check,
+    delete_check, list_page, pause_check, update_check,
+};
 use crate::state::ListFilter;
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -232,14 +235,14 @@ pub struct ListView {
     pub status: String,
 }
 
-fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ApiError> {
+fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ServiceError> {
     let p = params.normalised();
     let status = p
         .status
         .as_deref()
         .map(str::parse::<Status>)
         .transpose()
-        .map_err(|e| ApiError::InvalidInput(format!("status: {e}")))?;
+        .map_err(|e| ServiceError::Invalid(format!("status: {e}")))?;
     let filter = ListFilter {
         status,
         tag: None,
@@ -288,13 +291,6 @@ fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ApiError>
         q: p.q.unwrap_or_default(),
         status: p.status.unwrap_or_default(),
     })
-}
-
-fn list_error(e: ApiError) -> Response {
-    match e {
-        ApiError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
-        other => other.into_response(),
-    }
 }
 
 // ---------- login ----------
@@ -391,11 +387,8 @@ async fn index(
     _s: Session,
     State(state): State<AppState>,
     Query(params): Query<ListParams>,
-) -> Response {
-    let list = match list_view(&state, params) {
-        Ok(l) => l,
-        Err(e) => return list_error(e),
-    };
+) -> Result<Response, DashboardError> {
+    let list = list_view(&state, params)?;
     let counts = state
         .registry
         .count_by_status()
@@ -406,22 +399,20 @@ async fn index(
         .iter()
         .map(|s| (s.as_str(), s.as_str() == list.status))
         .collect();
-    render(&ChecksPage {
+    Ok(render(&ChecksPage {
         list,
         counts,
         statuses,
-    })
+    }))
 }
 
 async fn checks_partial(
     _s: Session,
     State(state): State<AppState>,
     Query(params): Query<ListParams>,
-) -> Response {
-    match list_view(&state, params) {
-        Ok(list) => render(&ChecksTable { list }),
-        Err(e) => list_error(e),
-    }
+) -> Result<Response, DashboardError> {
+    let list = list_view(&state, params)?;
+    Ok(render(&ChecksTable { list }))
 }
 
 pub struct PingRow {
@@ -458,7 +449,7 @@ async fn check_page(
     _s: Session,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, DashboardError> {
     let Some(check) = parse_id(&id).and_then(|id| state.registry.get(&id)) else {
         return Ok(not_found());
     };
@@ -590,56 +581,67 @@ impl CheckForm {
         f
     }
 
-    fn number(field: &str, v: &str) -> Result<i64, ApiError> {
+    fn number(field: &str, v: &str) -> Result<i64, ServiceError> {
         v.trim().parse().map_err(|_| {
-            ApiError::InvalidInput(format!("{field} must be a whole number of seconds"))
+            ServiceError::Invalid(format!("{field} must be a whole number of seconds"))
         })
     }
 
-    fn schedule(&self) -> Result<ScheduleView, ApiError> {
+    fn schedule(&self) -> Result<ScheduleInput, ServiceError> {
         Ok(match self.schedule_kind.as_str() {
-            "cron" => ScheduleView::Cron {
+            "cron" => ScheduleInput::Cron {
                 cron: self.cron.trim().to_string(),
                 tz: self.tz.trim().to_string(),
             },
-            _ => ScheduleView::Period {
+            _ => ScheduleInput::Period {
                 period_secs: Self::number("period", &self.period_secs)?,
             },
         })
     }
 
-    fn channel_ids(&self) -> Result<Vec<Uuid>, ApiError> {
+    fn channel_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
         self.channels
             .iter()
             .map(|s| {
                 s.parse()
-                    .map_err(|_| ApiError::InvalidInput("bad channel id".into()))
+                    .map_err(|_| ServiceError::Invalid("bad channel id".into()))
             })
             .collect()
     }
+}
 
-    fn to_create(&self) -> Result<CreateCheck, ApiError> {
-        let ping_key = match self.ping_key.trim() {
+/// Parse the form's strings into a service input. Only the shape is checked
+/// here (numbers, UUIDs); the service validates the values.
+impl TryFrom<&CheckForm> for NewCheck {
+    type Error = ServiceError;
+
+    fn try_from(f: &CheckForm) -> Result<Self, Self::Error> {
+        let ping_key = match f.ping_key.trim() {
             "" => None,
             k => Some(
                 k.parse()
-                    .map_err(|_| ApiError::InvalidInput("ping key must be a UUID".into()))?,
+                    .map_err(|_| ServiceError::Invalid("ping key must be a UUID".into()))?,
             ),
         };
-        Ok(CreateCheck {
+        Ok(NewCheck {
             ping_key,
-            name: self.name.clone(),
-            description: Some(self.description.clone()),
-            tags: Some(vec![self.tags.clone()]),
-            schedule: Some(self.schedule()?),
-            grace_secs: Some(Self::number("grace", &self.grace_secs)?),
-            channels: Some(self.channel_ids()?),
+            name: f.name.clone(),
+            description: Some(f.description.clone()),
+            tags: Some(vec![f.tags.clone()]),
+            schedule: Some(f.schedule()?),
+            grace_secs: Some(CheckForm::number("grace", &f.grace_secs)?),
+            channels: Some(f.channel_ids()?),
         })
     }
+}
 
-    fn to_update(&self) -> Result<UpdateCheck, ApiError> {
-        let c = self.to_create()?;
-        Ok(UpdateCheck {
+/// The edit form sends every field, so every field is changed.
+impl TryFrom<&CheckForm> for CheckChanges {
+    type Error = ServiceError;
+
+    fn try_from(f: &CheckForm) -> Result<Self, Self::Error> {
+        let c = NewCheck::try_from(f)?;
+        Ok(CheckChanges {
             name: Some(c.name),
             description: c.description,
             tags: c.tags,
@@ -653,7 +655,7 @@ impl CheckForm {
 async fn channel_options(
     state: &AppState,
     selected: &[String],
-) -> Result<Vec<ChannelOption>, ApiError> {
+) -> Result<Vec<ChannelOption>, DashboardError> {
     Ok(db::channels::list(&state.pool)
         .await?
         .into_iter()
@@ -671,7 +673,7 @@ async fn form_page(
     title: &str,
     form: CheckForm,
     error: Option<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, DashboardError> {
     let status = if error.is_some() {
         StatusCode::BAD_REQUEST
     } else {
@@ -693,7 +695,10 @@ async fn form_page(
     ))
 }
 
-async fn new_check_page(_s: Session, State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn new_check_page(
+    _s: Session,
+    State(state): State<AppState>,
+) -> Result<Response, DashboardError> {
     form_page(
         &state,
         "/checks".into(),
@@ -708,17 +713,17 @@ async fn create_check_form(
     _s: Session,
     State(state): State<AppState>,
     axum_extra::extract::Form(form): axum_extra::extract::Form<CheckForm>,
-) -> Result<Response, ApiError> {
-    let result = match form.to_create() {
+) -> Result<Response, DashboardError> {
+    let result = match NewCheck::try_from(&form) {
         Ok(input) => create_check(&state, input).await,
         Err(e) => Err(e),
     };
     match result {
         Ok(c) => Ok(Redirect::to(&format!("/checks/{}", c.id)).into_response()),
-        Err(ApiError::InvalidInput(msg)) | Err(ApiError::Conflict(msg)) => {
+        Err(ServiceError::Invalid(msg)) | Err(ServiceError::Conflict(msg)) => {
             form_page(&state, "/checks".into(), "New check", form, Some(msg)).await
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -726,7 +731,7 @@ async fn edit_check_page(
     _s: Session,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, DashboardError> {
     let Some(check) = parse_id(&id).and_then(|id| state.registry.get(&id)) else {
         return Ok(not_found());
     };
@@ -745,17 +750,17 @@ async fn update_check_form(
     State(state): State<AppState>,
     Path(id): Path<String>,
     axum_extra::extract::Form(form): axum_extra::extract::Form<CheckForm>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, DashboardError> {
     let Some(id) = parse_id(&id) else {
         return Ok(not_found());
     };
-    let result = match form.to_update() {
+    let result = match CheckChanges::try_from(&form) {
         Ok(input) => update_check(&state, id, input).await,
         Err(e) => Err(e),
     };
     match result {
         Ok(_) => Ok(Redirect::to(&format!("/checks/{id}")).into_response()),
-        Err(ApiError::InvalidInput(msg)) => {
+        Err(ServiceError::Invalid(msg)) => {
             form_page(
                 &state,
                 format!("/checks/{id}"),
@@ -765,7 +770,7 @@ async fn update_check_form(
             )
             .await
         }
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -773,8 +778,8 @@ async fn pause_form(
     _s: Session,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+) -> Result<Response, DashboardError> {
+    let id = parse_id(&id).ok_or(ServiceError::NotFound)?;
     pause_check(&state, id).await?;
     Ok(Redirect::to(&format!("/checks/{id}")).into_response())
 }
@@ -783,8 +788,8 @@ async fn delete_form(
     _s: Session,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+) -> Result<Response, DashboardError> {
+    let id = parse_id(&id).ok_or(ServiceError::NotFound)?;
     delete_check(&state, id).await?;
     Ok(Redirect::to("/").into_response())
 }
@@ -829,7 +834,10 @@ struct ChannelsPage {
     flash: Option<String>,
 }
 
-async fn channels_page(_s: Session, State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn channels_page(
+    _s: Session,
+    State(state): State<AppState>,
+) -> Result<Response, DashboardError> {
     let channels = db::channels::list(&state.pool).await?;
     Ok(render(&ChannelsPage {
         channels: channels.iter().map(ChannelItem::from).collect(),
@@ -851,24 +859,27 @@ pub struct ChannelForm {
     pub chat_id: String,
 }
 
-impl ChannelForm {
-    fn to_create(&self) -> Result<CreateChannel, ApiError> {
-        let kind: ChannelKind = self
+/// One form for every kind; only the fields of the chosen kind are used.
+impl TryFrom<&ChannelForm> for NewChannel {
+    type Error = ServiceError;
+
+    fn try_from(f: &ChannelForm) -> Result<Self, Self::Error> {
+        let kind: ChannelKind = f
             .kind
             .parse()
-            .map_err(|_| ApiError::InvalidInput("unknown channel kind".into()))?;
+            .map_err(|_| ServiceError::Invalid("unknown channel kind".into()))?;
         let config = match kind {
-            ChannelKind::Webhook => serde_json::json!({ "url": self.url.trim() }),
+            ChannelKind::Webhook => serde_json::json!({ "url": f.url.trim() }),
             ChannelKind::Telegram => serde_json::json!({
-                "bot_token": self.bot_token.trim(),
-                "chat_id": self.chat_id.trim(),
+                "bot_token": f.bot_token.trim(),
+                "chat_id": f.chat_id.trim(),
             }),
             ChannelKind::Slack | ChannelKind::Discord => {
-                serde_json::json!({ "webhook_url": self.webhook_url.trim() })
+                serde_json::json!({ "webhook_url": f.webhook_url.trim() })
             }
         };
-        Ok(CreateChannel {
-            name: self.name.clone(),
+        Ok(NewChannel {
+            name: f.name.clone(),
             kind,
             config,
         })
@@ -896,21 +907,21 @@ async fn create_channel_form(
     _s: Session,
     State(state): State<AppState>,
     Form(form): Form<ChannelForm>,
-) -> Result<Response, ApiError> {
-    let result = match form.to_create() {
+) -> Result<Response, DashboardError> {
+    let result = match NewChannel::try_from(&form) {
         Ok(input) => create_channel(&state, input).await,
         Err(e) => Err(e),
     };
     match result {
         Ok(_) => Ok(Redirect::to("/channels").into_response()),
-        Err(ApiError::InvalidInput(msg)) => Ok(render_status(
+        Err(ServiceError::Invalid(msg)) => Ok(render_status(
             StatusCode::BAD_REQUEST,
             &ChannelFormPage {
                 form,
                 error: Some(msg),
             },
         )),
-        Err(e) => Err(e),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -918,8 +929,8 @@ async fn delete_channel_form(
     _s: Session,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+) -> Result<Response, DashboardError> {
+    let id = parse_id(&id).ok_or(ServiceError::NotFound)?;
     delete_channel(&state, id).await?;
     Ok(Redirect::to("/channels").into_response())
 }
@@ -928,11 +939,11 @@ async fn test_channel_form(
     _s: Session,
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Response, ApiError> {
-    let id = parse_id(&id).ok_or(ApiError::NotFound)?;
+) -> Result<Response, DashboardError> {
+    let id = parse_id(&id).ok_or(ServiceError::NotFound)?;
     let flash = match test_channel(&state, id).await {
         Ok(()) => "Test notification sent.".to_string(),
-        Err(ApiError::NotFound) => return Ok(not_found()),
+        Err(ServiceError::NotFound) => return Ok(not_found()),
         Err(e) => format!("Test failed: {e}"),
     };
     let channels = db::channels::list(&state.pool).await?;
