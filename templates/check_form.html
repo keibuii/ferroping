@@ -1,10 +1,10 @@
 {% extends "base.html" %}
-{% block title %}{{ title }} · ferroping{% endblock %}
+{% block title %}{{ mode.title() }} · ferroping{% endblock %}
 {% block content %}
 <section class="card narrow">
-  <h1>{{ title }}</h1>
+  <h1>{{ mode.title() }}</h1>
   {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
-  <form method="post" action="{{ action }}">
+  <form method="post" action="{{ mode.action() }}">
     <label>Name <input name="name" value="{{ form.name }}" required maxlength="100"></label>
     <label>Description <input name="description" value="{{ form.description }}"></label>
     <label>Tags <input name="tags" value="{{ form.tags }}" placeholder="prod db"></label>
@@ -17,7 +17,7 @@
       <label>Timezone <input name="tz" value="{{ form.tz }}" placeholder="Asia/Ho_Chi_Minh"></label>
     </fieldset>
     <label>Grace (seconds) <input name="grace_secs" value="{{ form.grace_secs }}" inputmode="numeric" placeholder="at least 60"></label>
-    {% if is_new %}
+    {% if mode.is_new() %}
     <label>Ping key (optional) <input name="ping_key" value="{{ form.ping_key }}" placeholder="keep an existing ping URL: its UUID"></label>
     {% endif %}
     {% if !channels.is_empty() %}

@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 
 use super::auth::Session;
 use super::views::{CheckRow, FlipRow, PingRow, ago, human};
-use super::{not_found, parse_id, render};
+use super::{parse_id, render};
 use crate::app::AppState;
 use crate::db;
 use crate::http::error::DashboardError;
@@ -41,7 +41,7 @@ pub(super) async fn check_page(
     Path(id): Path<String>,
 ) -> Result<Response, DashboardError> {
     let Some(check) = parse_id(&id).and_then(|id| state.registry.get(&id)) else {
-        return Ok(not_found());
+        return Err(ServiceError::NotFound.into());
     };
     let now = state.clock.now();
     let all_channels = db::channels::list(&state.pool).await?;

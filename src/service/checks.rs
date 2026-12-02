@@ -7,7 +7,9 @@
 //!
 //! Every change holds `state.config_lock` from its first read to its last
 //! write, so the database and the in-memory registry never disagree about a
-//! check's configuration.
+//! check's configuration. The one exception is `pause_check`: it changes no
+//! configuration, only status, and gets its ordering from `Registry::pause_then`
+//! (the flip is queued while the check is locked) and the single writer.
 //!
 //! Listings are paged: `list_page` returns one page in (lowercase name, id)
 //! order plus an opaque cursor for the next one, so neither the API nor the

@@ -79,6 +79,8 @@ pub(super) fn render_status<T: Template>(status: StatusCode, t: &T) -> Response 
     r
 }
 
+/// Plain-text 404, for the static-file route only: every dashboard page
+/// answers an unknown id with the HTML error page (`ServiceError::NotFound`).
 pub(super) fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "not found").into_response()
 }

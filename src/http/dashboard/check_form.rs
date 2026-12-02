@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::auth::Session;
 use super::views::ChannelOption;
-use super::{not_found, parse_id, render_status};
+use super::{parse_id, render_status};
 use crate::app::AppState;
 use crate::db;
 use crate::http::error::DashboardError;
@@ -31,13 +31,38 @@ use crate::service::checks::{
 #[derive(Template)]
 #[template(path = "check_form.html")]
 struct CheckFormPage {
-    action: String,
-    title: String,
+    mode: FormMode,
     form: CheckForm,
     channels: Vec<ChannelOption>,
     error: Option<String>,
-    /// Creating (not editing): only then can a ping key be chosen.
-    is_new: bool,
+}
+
+/// Which form this is, set by the handler (not guessed from the action URL).
+#[derive(Clone, Copy)]
+enum FormMode {
+    New,
+    Edit(Uuid),
+}
+
+impl FormMode {
+    fn title(self) -> &'static str {
+        match self {
+            FormMode::New => "New check",
+            FormMode::Edit(_) => "Edit check",
+        }
+    }
+
+    /// New posts to the collection; edit posts to one check.
+    fn action(self) -> String {
+        match self {
+            FormMode::New => "/checks".into(),
+            FormMode::Edit(id) => format!("/checks/{id}"),
+        }
+    }
+
+    fn is_new(self) -> bool {
+        matches!(self, FormMode::New)
+    }
 }
 
 /// The check form, as submitted by the browser.
@@ -189,8 +214,7 @@ async fn channel_options(
 
 async fn form_page(
     state: &AppState,
-    action: String,
-    title: &str,
+    mode: FormMode,
     form: CheckForm,
     error: Option<String>,
 ) -> Result<Response, DashboardError> {
@@ -200,14 +224,10 @@ async fn form_page(
         StatusCode::OK
     };
     let channels = channel_options(state, &form.channels).await?;
-    // The create form posts to the collection; edit forms post to one check.
-    let is_new = action == "/checks";
     Ok(render_status(
         status,
         &CheckFormPage {
-            is_new,
-            action,
-            title: title.to_string(),
+            mode,
             form,
             channels,
             error,
@@ -219,14 +239,7 @@ pub(super) async fn new_check_page(
     _s: Session,
     State(state): State<AppState>,
 ) -> Result<Response, DashboardError> {
-    form_page(
-        &state,
-        "/checks".into(),
-        "New check",
-        CheckForm::blank(),
-        None,
-    )
-    .await
+    form_page(&state, FormMode::New, CheckForm::blank(), None).await
 }
 
 pub(super) async fn create_check_form(
@@ -241,7 +254,7 @@ pub(super) async fn create_check_form(
     match result {
         Ok(c) => Ok(Redirect::to(&format!("/checks/{}", c.id)).into_response()),
         Err(ServiceError::Invalid(msg)) | Err(ServiceError::Conflict(msg)) => {
-            form_page(&state, "/checks".into(), "New check", form, Some(msg)).await
+            form_page(&state, FormMode::New, form, Some(msg)).await
         }
         Err(e) => Err(e.into()),
     }
@@ -253,12 +266,11 @@ pub(super) async fn edit_check_page(
     Path(id): Path<String>,
 ) -> Result<Response, DashboardError> {
     let Some(check) = parse_id(&id).and_then(|id| state.registry.get(&id)) else {
-        return Ok(not_found());
+        return Err(ServiceError::NotFound.into());
     };
     form_page(
         &state,
-        format!("/checks/{}", check.id),
-        "Edit check",
+        FormMode::Edit(check.id),
         CheckForm::from_check(&check),
         None,
     )
@@ -272,7 +284,7 @@ pub(super) async fn update_check_form(
     axum_extra::extract::Form(form): axum_extra::extract::Form<CheckForm>,
 ) -> Result<Response, DashboardError> {
     let Some(id) = parse_id(&id) else {
-        return Ok(not_found());
+        return Err(ServiceError::NotFound.into());
     };
     let result = match CheckChanges::try_from(&form) {
         Ok(input) => update_check(&state, id, input).await,
@@ -281,14 +293,7 @@ pub(super) async fn update_check_form(
     match result {
         Ok(_) => Ok(Redirect::to(&format!("/checks/{id}")).into_response()),
         Err(ServiceError::Invalid(msg)) => {
-            form_page(
-                &state,
-                format!("/checks/{id}"),
-                "Edit check",
-                form,
-                Some(msg),
-            )
-            .await
+            form_page(&state, FormMode::Edit(id), form, Some(msg)).await
         }
         Err(e) => Err(e.into()),
     }

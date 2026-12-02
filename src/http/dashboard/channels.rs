@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use super::auth::Session;
 use super::views::ChannelItem;
-use super::{not_found, parse_id, render, render_status};
+use super::{parse_id, render, render_status};
 use crate::app::AppState;
 use crate::db;
 use crate::db::channels::ChannelKind;
@@ -140,7 +140,7 @@ pub(super) async fn test_channel_form(
     let id = parse_id(&id).ok_or(ServiceError::NotFound)?;
     let flash = match test_channel(&state, id).await {
         Ok(()) => "Test notification sent.".to_string(),
-        Err(ServiceError::NotFound) => return Ok(not_found()),
+        Err(ServiceError::NotFound) => return Err(ServiceError::NotFound.into()),
         Err(e) => format!("Test failed: {e}"),
     };
     let channels = db::channels::list(&state.pool).await?;

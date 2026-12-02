@@ -692,3 +692,94 @@ async fn internal_error_renders_html() {
     assert!(!body.contains("closed pool"), "{body}");
     assert!(!body.to_lowercase().contains("sqlx"), "{body}");
 }
+
+/// A validation error re-renders the form in the mode it came from: the edit
+/// form keeps posting to its check (and has no ping-key field), the new form
+/// keeps posting to the collection (and has one).
+#[tokio::test]
+async fn form_keeps_its_mode_after_a_validation_error() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = api_create(&app, "keep-mode").await;
+    let cookie = login(&app).await;
+    let bad = [
+        ("name", "x"),
+        ("schedule_kind", "cron"),
+        ("cron", "nope"),
+        ("tz", "UTC"),
+        ("grace_secs", "60"),
+        ("period_secs", "60"),
+    ];
+    let post = |path: String| {
+        app.client
+            .post(app.url(&path))
+            .header(COOKIE, &cookie)
+            .form(&bad)
+            .send()
+    };
+
+    let res = post(format!("/checks/{id}")).await.unwrap();
+    assert_eq!(res.status(), 400);
+    let edit = res.text().await.unwrap();
+    assert!(edit.contains(&format!(r#"action="/checks/{id}""#)));
+    assert!(edit.contains("Edit check"));
+    assert!(!edit.contains(r#"name="ping_key""#));
+
+    let res = post("/checks".into()).await.unwrap();
+    assert_eq!(res.status(), 400);
+    let new = res.text().await.unwrap();
+    assert!(new.contains(r#"action="/checks""#));
+    assert!(new.contains("New check"));
+    assert!(new.contains(r#"name="ping_key""#));
+}
+
+/// Every dashboard 404 is the HTML error page, not a bare text body.
+#[tokio::test]
+async fn unknown_check_is_an_html_404() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let missing = uuid::Uuid::new_v4();
+    let form = [
+        ("name", "x"),
+        ("schedule_kind", "period"),
+        ("period_secs", "60"),
+        ("grace_secs", "60"),
+    ];
+    let mut responses = Vec::new();
+    for path in [
+        format!("/checks/{missing}"),
+        format!("/checks/{missing}/edit"),
+    ] {
+        responses.push(
+            app.client
+                .get(app.url(&path))
+                .header(COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap(),
+        );
+    }
+    responses.push(
+        app.client
+            .post(app.url(&format!("/checks/{missing}")))
+            .header(COOKIE, &cookie)
+            .form(&form)
+            .send()
+            .await
+            .unwrap(),
+    );
+    responses.push(
+        app.client
+            .post(app.url(&format!("/channels/{missing}/test")))
+            .header(COOKIE, &cookie)
+            .send()
+            .await
+            .unwrap(),
+    );
+    for res in responses {
+        assert_eq!(res.status(), 404);
+        let ct = res.headers()[reqwest::header::CONTENT_TYPE]
+            .to_str()
+            .unwrap();
+        assert!(ct.starts_with("text/html"), "content type was {ct}");
+    }
+}
