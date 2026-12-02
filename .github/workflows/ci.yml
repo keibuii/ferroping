@@ -40,6 +40,18 @@ jobs:
       - name: Test
         run: cargo test --all-features
 
+  msrv:
+    name: Minimum Rust version (rust-version in Cargo.toml)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94
+      - uses: Swatinem/rust-cache@v2
+      # `+1.94` overrides rust-toolchain.toml (which pins `stable`).
+      # Keep this in step with `rust-version` in Cargo.toml.
+      - name: Check
+        run: cargo +1.94 check --locked --all-features --all-targets
+
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest
