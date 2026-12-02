@@ -56,6 +56,29 @@ Use [Conventional Commits](https://www.conventionalcommits.org/):
 `chore: …`. The first line is short and in the imperative mood ("add", not
 "added"). The body explains why.
 
+## Releasing
+
+Maintainers only. A release is a `vX.Y.Z` tag; the `Release` workflow does the rest.
+
+1. Bump `version` in `Cargo.toml` (and let `Cargo.lock` follow), and update the
+   `CHANGELOG.md` heading (for example "[0.1.0] - unreleased") to the new version and date.
+2. Commit that on `main`, then tag and push the tag:
+
+   ```sh
+   git tag vX.Y.Z && git push origin vX.Y.Z
+   ```
+
+   A pre-release uses a dash, for example `v0.2.0-rc.1`. It is marked as a
+   pre-release and does not move the `X.Y` and `latest` image tags.
+3. Watch the run on the Actions tab. It runs CI, checks that the tag matches
+   `Cargo.toml`, builds the binaries, writes `SHA256SUMS` with a provenance
+   attestation, pushes the image, and only then publishes the GitHub Release.
+
+If a job fails, use **Re-run failed jobs**. It is safe: the GitHub Release is
+created last, so nothing is public yet, and each earlier step can be repeated
+(artifacts are rebuilt, image tags are overwritten with the same content, and the
+release step updates an existing release instead of failing).
+
 ## License
 
 By contributing, you agree that your contributions are dual-licensed under
