@@ -6,7 +6,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use ferroping::app::{self, AppState, Background, WriterMode};
 use ferroping::clock::SystemClock;
 use ferroping::config::Config;
@@ -101,21 +100,23 @@ impl TestApp {
         format!("{}{}", self.base, path)
     }
 
-    /// Create a period check directly (until the REST API exists).
+    /// Create a period check through the REST API.
     pub async fn create_check(&self, period_secs: i64, grace_secs: i64) -> Uuid {
-        let c = ferroping::model::Check::new(
-            Uuid::new_v4(),
-            "test-check",
-            ferroping::schedule::period_secs(period_secs),
-            chrono::Duration::seconds(grace_secs),
-            Utc::now(),
-        );
-        let id = c.id;
-        ferroping::db::checks::insert(&self.state.pool, &c)
+        let res = self
+            .client
+            .post(self.url("/api/v1/checks"))
+            .bearer_auth("test-key")
+            .json(&serde_json::json!({
+                "name": "test-check",
+                "schedule": {"kind": "period", "period_secs": period_secs},
+                "grace_secs": grace_secs,
+            }))
+            .send()
             .await
             .unwrap();
-        self.state.registry.insert(c);
-        id
+        assert_eq!(res.status(), 201);
+        let v: serde_json::Value = res.json().await.unwrap();
+        v["id"].as_str().unwrap().parse().unwrap()
     }
 
     pub async fn count(&self, sql: &str) -> i64 {

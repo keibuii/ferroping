@@ -1,0 +1,417 @@
+//! Check management: JSON shapes, service functions (shared with the dashboard)
+//! and REST handlers.
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::db;
+use crate::http::error::ApiError;
+use crate::model::{ChannelId, Check, CheckId, Flip, Schedule, Status};
+use crate::schedule::{self, parse_cron, validate_grace, validate_period};
+use crate::state::PingRecord;
+use crate::writer::WriteEvent;
+
+pub const DEFAULT_PERIOD_SECS: i64 = 86_400;
+pub const DEFAULT_GRACE_SECS: i64 = 3_600;
+const MAX_NAME: usize = 100;
+const MAX_LIST: u32 = 100;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ScheduleView {
+    Period { period_secs: i64 },
+    Cron { cron: String, tz: String },
+}
+
+impl From<&Schedule> for ScheduleView {
+    fn from(s: &Schedule) -> Self {
+        match s {
+            Schedule::Period { period } => ScheduleView::Period {
+                period_secs: period.num_seconds(),
+            },
+            Schedule::Cron { expr, tz } => ScheduleView::Cron {
+                cron: expr.clone(),
+                tz: tz.name().to_string(),
+            },
+        }
+    }
+}
+
+impl TryFrom<ScheduleView> for Schedule {
+    type Error = ApiError;
+    fn try_from(v: ScheduleView) -> Result<Self, ApiError> {
+        Ok(match v {
+            ScheduleView::Period { period_secs } => {
+                validate_period(period_secs)?;
+                schedule::period_secs(period_secs)
+            }
+            ScheduleView::Cron { cron, tz } => {
+                let (expr, tz) = parse_cron(&cron, &tz)?;
+                Schedule::Cron { expr, tz }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckView {
+    pub id: CheckId,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub schedule: ScheduleView,
+    pub grace_secs: i64,
+    pub status: Status,
+    pub last_ping_at: Option<DateTime<Utc>>,
+    pub last_start_at: Option<DateTime<Utc>>,
+    pub last_duration_ms: Option<i64>,
+    pub n_pings: i64,
+    pub ping_url: String,
+    pub channels: Vec<ChannelId>,
+    pub next_deadline: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl CheckView {
+    pub fn new(c: &Check, base_url: &str) -> CheckView {
+        CheckView {
+            id: c.id,
+            name: c.name.clone(),
+            description: c.description.clone(),
+            tags: c.tags.clone(),
+            schedule: ScheduleView::from(&c.schedule),
+            grace_secs: c.grace.num_seconds(),
+            status: c.status,
+            last_ping_at: c.last_ping_at,
+            last_start_at: c.last_start_at,
+            last_duration_ms: c.last_duration_ms,
+            n_pings: c.n_pings,
+            ping_url: format!("{base_url}/ping/{}", c.id),
+            channels: c.channel_ids.clone(),
+            next_deadline: schedule::deadline(c),
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCheck {
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub schedule: Option<ScheduleView>,
+    pub grace_secs: Option<i64>,
+    pub channels: Option<Vec<ChannelId>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCheck {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub schedule: Option<ScheduleView>,
+    pub grace_secs: Option<i64>,
+    pub channels: Option<Vec<ChannelId>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PingView {
+    pub kind: &'static str,
+    pub exit_code: Option<u8>,
+    pub rid: Option<String>,
+    pub at: DateTime<Utc>,
+    pub method: String,
+    pub remote_addr: Option<String>,
+    pub user_agent: Option<String>,
+    pub body: String,
+    pub duration_ms: Option<i64>,
+}
+
+impl From<PingRecord> for PingView {
+    fn from(p: PingRecord) -> Self {
+        PingView {
+            kind: p.kind.as_str(),
+            exit_code: p.kind.exit_code(),
+            rid: p.rid,
+            at: p.at,
+            method: p.method,
+            remote_addr: p.remote_addr,
+            user_agent: p.user_agent,
+            body: p.body,
+            duration_ms: p.duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct FlipView {
+    pub from: Status,
+    pub to: Status,
+    pub at: DateTime<Utc>,
+    pub reason: String,
+}
+
+impl From<Flip> for FlipView {
+    fn from(f: Flip) -> Self {
+        FlipView {
+            from: f.from,
+            to: f.to,
+            at: f.at,
+            reason: f.reason,
+        }
+    }
+}
+
+fn validate_name(name: &str) -> Result<String, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME {
+        return Err(ApiError::InvalidInput(format!(
+            "name must be 1..={MAX_NAME} characters"
+        )));
+    }
+    Ok(name.to_string())
+}
+
+fn clean_tags(tags: Vec<String>) -> Vec<String> {
+    tags.iter()
+        .flat_map(|t| t.split_whitespace())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn validate_channels(
+    state: &AppState,
+    ids: &[ChannelId],
+) -> Result<Vec<ChannelId>, ApiError> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if db::channels::get(&state.pool, *id).await?.is_none() {
+            return Err(ApiError::InvalidInput(format!("unknown channel {id}")));
+        }
+        if !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn grace(secs: i64) -> Result<Duration, ApiError> {
+    validate_grace(secs)?;
+    Ok(Duration::seconds(secs))
+}
+
+/// Create a check (used by the API and the dashboard).
+pub async fn create_check(state: &AppState, input: CreateCheck) -> Result<Check, ApiError> {
+    let id = input.id.unwrap_or_else(Uuid::new_v4);
+    if state.registry.contains(&id) || db::checks::get(&state.pool, id).await?.is_some() {
+        return Err(ApiError::Conflict(format!("check {id} already exists")));
+    }
+    let schedule = match input.schedule {
+        Some(v) => Schedule::try_from(v)?,
+        None => schedule::period_secs(DEFAULT_PERIOD_SECS),
+    };
+    let mut check = Check::new(
+        id,
+        validate_name(&input.name)?,
+        schedule,
+        grace(input.grace_secs.unwrap_or(DEFAULT_GRACE_SECS))?,
+        state.clock.now(),
+    );
+    check.description = input.description.unwrap_or_default();
+    check.tags = clean_tags(input.tags.unwrap_or_default());
+    check.channel_ids = validate_channels(state, &input.channels.unwrap_or_default()).await?;
+    db::checks::insert(&state.pool, &check).await?;
+    state.registry.insert(check.clone());
+    Ok(check)
+}
+
+/// Update configuration fields; runtime state is untouched.
+pub async fn update_check(
+    state: &AppState,
+    id: CheckId,
+    input: UpdateCheck,
+) -> Result<Check, ApiError> {
+    let mut check = state.registry.get(&id).ok_or(ApiError::NotFound)?;
+    if let Some(n) = input.name {
+        check.name = validate_name(&n)?;
+    }
+    if let Some(d) = input.description {
+        check.description = d;
+    }
+    if let Some(t) = input.tags {
+        check.tags = clean_tags(t);
+    }
+    if let Some(s) = input.schedule {
+        check.schedule = Schedule::try_from(s)?;
+    }
+    if let Some(g) = input.grace_secs {
+        check.grace = grace(g)?;
+    }
+    if let Some(ch) = input.channels {
+        check.channel_ids = validate_channels(state, &ch).await?;
+    }
+    check.updated_at = state.clock.now();
+    if !db::checks::update_config(&state.pool, &check).await? {
+        return Err(ApiError::NotFound);
+    }
+    let updated = state
+        .registry
+        .update_config(&id, |c| {
+            c.name = check.name.clone();
+            c.description = check.description.clone();
+            c.tags = check.tags.clone();
+            c.schedule = check.schedule.clone();
+            c.grace = check.grace;
+            c.channel_ids = check.channel_ids.clone();
+            c.updated_at = check.updated_at;
+        })
+        .ok_or(ApiError::NotFound)?;
+    if let Some(d) = schedule::deadline(&updated) {
+        state.scheduler.schedule(id, d);
+    }
+    Ok(updated)
+}
+
+pub async fn delete_check(state: &AppState, id: CheckId) -> Result<(), ApiError> {
+    let existed = db::checks::delete(&state.pool, id).await?;
+    let in_memory = state.registry.remove(&id).is_some();
+    if existed || in_memory {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+pub async fn pause_check(state: &AppState, id: CheckId) -> Result<Check, ApiError> {
+    if let Some((flip, snapshot)) = state.registry.pause(&id, state.clock.now()) {
+        state
+            .writer_tx
+            .send(WriteEvent::Flip { flip, snapshot })
+            .await
+            .map_err(|_| anyhow::anyhow!("writer stopped"))?;
+    }
+    state.registry.get(&id).ok_or(ApiError::NotFound)
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/checks", get(list).post(create))
+        .route(
+            "/api/v1/checks/{id}",
+            get(read).patch(update).delete(remove),
+        )
+        .route("/api/v1/checks/{id}/pause", post(pause))
+        .route("/api/v1/checks/{id}/pings", get(pings))
+        .route("/api/v1/checks/{id}/flips", get(flips))
+}
+
+fn parse_id(s: &str) -> Result<Uuid, ApiError> {
+    s.parse().map_err(|_| ApiError::NotFound)
+}
+
+async fn list(State(state): State<AppState>) -> Json<Vec<CheckView>> {
+    let mut checks = state.registry.list();
+    checks.sort_by(|a, b| a.name.cmp(&b.name).then(a.created_at.cmp(&b.created_at)));
+    Json(
+        checks
+            .iter()
+            .map(|c| CheckView::new(c, state.cfg.base()))
+            .collect(),
+    )
+}
+
+async fn create(
+    State(state): State<AppState>,
+    body: Result<Json<CreateCheck>, JsonRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Json(input) = body?;
+    let check = create_check(&state, input).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CheckView::new(&check, state.cfg.base())),
+    ))
+}
+
+async fn read(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CheckView>, ApiError> {
+    let check = state
+        .registry
+        .get(&parse_id(&id)?)
+        .ok_or(ApiError::NotFound)?;
+    Ok(Json(CheckView::new(&check, state.cfg.base())))
+}
+
+async fn update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Json<UpdateCheck>, JsonRejection>,
+) -> Result<Json<CheckView>, ApiError> {
+    let Json(input) = body?;
+    let check = update_check(&state, parse_id(&id)?, input).await?;
+    Ok(Json(CheckView::new(&check, state.cfg.base())))
+}
+
+async fn remove(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    delete_check(&state, parse_id(&id)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pause(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CheckView>, ApiError> {
+    let check = pause_check(&state, parse_id(&id)?).await?;
+    Ok(Json(CheckView::new(&check, state.cfg.base())))
+}
+
+#[derive(Debug, Deserialize)]
+struct Limit {
+    limit: Option<u32>,
+}
+
+async fn pings(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Limit>,
+) -> Result<Json<Vec<PingView>>, ApiError> {
+    let id = parse_id(&id)?;
+    if !state.registry.contains(&id) {
+        return Err(ApiError::NotFound);
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, MAX_LIST);
+    let rows = db::pings::list_for_check(&state.pool, id, limit).await?;
+    Ok(Json(rows.into_iter().map(PingView::from).collect()))
+}
+
+async fn flips(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<Limit>,
+) -> Result<Json<Vec<FlipView>>, ApiError> {
+    let id = parse_id(&id)?;
+    if !state.registry.contains(&id) {
+        return Err(ApiError::NotFound);
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, MAX_LIST);
+    let rows = db::pings::list_flips(&state.pool, id, limit).await?;
+    Ok(Json(rows.into_iter().map(FlipView::from).collect()))
+}

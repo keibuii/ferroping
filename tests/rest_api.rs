@@ -1,0 +1,407 @@
+mod common;
+
+use std::time::Duration;
+
+use common::{TestApp, eventually};
+use serde_json::{Value, json};
+use wiremock::matchers::method;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const KEY: &str = "test-key";
+
+async fn api(app: &TestApp, m: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+    let mut req = app
+        .client
+        .request(m, app.url(&format!("/api/v1{path}")))
+        .bearer_auth(KEY);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let res = req.send().await.unwrap();
+    let status = res.status().as_u16();
+    let text = res.text().await.unwrap();
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+async fn create(app: &TestApp, body: Value) -> Value {
+    let (s, v) = api(app, reqwest::Method::POST, "/checks", Some(body)).await;
+    assert_eq!(s, 201, "{v}");
+    v
+}
+
+#[tokio::test]
+async fn api_requires_key() {
+    let app = TestApp::spawn(|_| {}).await;
+    let res = app
+        .client
+        .get(app.url("/api/v1/checks"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["code"], "unauthorized");
+
+    let res = app
+        .client
+        .get(app.url("/api/v1/checks"))
+        .header("X-Api-Key", KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    let wrong = app
+        .client
+        .get(app.url("/api/v1/checks"))
+        .bearer_auth("nope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    let disabled = TestApp::spawn(|c| c.api_key = None).await;
+    let res = disabled
+        .client
+        .get(disabled.url("/api/v1/checks"))
+        .bearer_auth(KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+    let v: Value = res.json().await.unwrap();
+    assert_eq!(v["code"], "api_disabled");
+}
+
+#[tokio::test]
+async fn create_with_defaults() {
+    let app = TestApp::spawn(|_| {}).await;
+    let v = create(&app, json!({"name": "backup"})).await;
+    assert_eq!(v["name"], "backup");
+    assert_eq!(
+        v["schedule"],
+        json!({"kind": "period", "period_secs": 86400})
+    );
+    assert_eq!(v["grace_secs"], 3600);
+    assert_eq!(v["status"], "new");
+    assert_eq!(v["n_pings"], 0);
+    let id = v["id"].as_str().unwrap();
+    assert_eq!(v["ping_url"], format!("{}/ping/{id}", app.base));
+    // It is pingable right away.
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let (_, got) = api(&app, reqwest::Method::GET, &format!("/checks/{id}"), None).await;
+    assert_eq!(got["status"], "up");
+    assert!(got["next_deadline"].is_string());
+}
+
+#[tokio::test]
+async fn create_with_existing_uuid_keeps_it_and_duplicate_is_409() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    let v = create(&app, json!({"id": id, "name": "migrated"})).await;
+    assert_eq!(v["id"], id);
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/checks",
+        Some(json!({"id": id, "name": "again"})),
+    )
+    .await;
+    assert_eq!(s, 409);
+    assert_eq!(v["code"], "conflict");
+}
+
+#[tokio::test]
+async fn create_cron_check_validates_tz_and_expr() {
+    let app = TestApp::spawn(|_| {}).await;
+    let v = create(
+        &app,
+        json!({"name": "report", "schedule": {"kind": "cron", "cron": "0 9 * * 1-5", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 600}),
+    )
+    .await;
+    assert_eq!(v["schedule"]["tz"], "Asia/Ho_Chi_Minh");
+    for bad in [
+        json!({"kind": "cron", "cron": "0 9 * * *", "tz": "Mars/Base"}),
+        json!({"kind": "cron", "cron": "nope", "tz": "UTC"}),
+    ] {
+        let (s, v) = api(
+            &app,
+            reqwest::Method::POST,
+            "/checks",
+            Some(json!({"name": "x", "schedule": bad})),
+        )
+        .await;
+        assert_eq!(s, 400, "{v}");
+        assert_eq!(v["code"], "invalid_input");
+    }
+}
+
+#[tokio::test]
+async fn invalid_input_is_400() {
+    let app = TestApp::spawn(|_| {}).await;
+    for body in [
+        json!({"name": "x", "schedule": {"kind": "period", "period_secs": 0}}),
+        json!({"name": "x", "grace_secs": -5}),
+        json!({"name": ""}),
+        json!({"name": "x", "channels": ["0f8fad5b-d9cb-469f-a165-70867728950e"]}),
+        json!({"nam": "typo"}),
+    ] {
+        let (s, v) = api(&app, reqwest::Method::POST, "/checks", Some(body.clone())).await;
+        assert_eq!(s, 400, "{body} -> {v}");
+        assert_eq!(v["code"], "invalid_input", "{body}");
+    }
+    let res = app
+        .client
+        .post(app.url("/api/v1/checks"))
+        .bearer_auth(KEY)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+}
+
+#[tokio::test]
+async fn patch_updates_config_and_preserves_runtime() {
+    let app = TestApp::spawn(|_| {}).await;
+    let v = create(
+        &app,
+        json!({"name": "a", "schedule": {"kind": "period", "period_secs": 60}}),
+    )
+    .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    app.client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::PATCH,
+        &format!("/checks/{id}"),
+        Some(json!({"name": "b", "tags": ["prod", "db"], "grace_secs": 5})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["name"], "b");
+    assert_eq!(v["tags"], json!(["prod", "db"]));
+    assert_eq!(v["grace_secs"], 5);
+    assert_eq!(v["status"], "up");
+    assert_eq!(v["n_pings"], 1);
+    assert_eq!(v["schedule"]["period_secs"], 60);
+    let stored = ferroping::db::checks::get(&app.state.pool, id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.name, "b");
+}
+
+#[tokio::test]
+async fn pause_then_ping_resumes() {
+    let app = TestApp::spawn(|_| {}).await;
+    let v = create(&app, json!({"name": "a"})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    app.client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        &format!("/checks/{id}/pause"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["status"], "paused");
+    assert!(v["next_deadline"].is_null());
+    app.client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    let (_, v) = api(&app, reqwest::Method::GET, &format!("/checks/{id}"), None).await;
+    assert_eq!(v["status"], "up");
+}
+
+#[tokio::test]
+async fn delete_then_ping_is_404() {
+    let app = TestApp::spawn(|_| {}).await;
+    let v = create(&app, json!({"name": "a"})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, _) = api(
+        &app,
+        reqwest::Method::DELETE,
+        &format!("/checks/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 204);
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+    let (s, v) = api(&app, reqwest::Method::GET, &format!("/checks/{id}"), None).await;
+    assert_eq!(s, 404);
+    assert_eq!(v["code"], "not_found");
+    let (s, _) = api(
+        &app,
+        reqwest::Method::DELETE,
+        &format!("/checks/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 404);
+}
+
+#[tokio::test]
+async fn list_and_pings_and_flips_newest_first() {
+    let app = TestApp::spawn(|_| {}).await;
+    let v = create(&app, json!({"name": "a"})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    create(&app, json!({"name": "b"})).await;
+    for suffix in ["/start", "", "/fail"] {
+        app.client
+            .get(app.url(&format!("/ping/{id}{suffix}")))
+            .send()
+            .await
+            .unwrap();
+    }
+    let (_, list) = api(&app, reqwest::Method::GET, "/checks", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    eventually(Duration::from_secs(2), || async {
+        api(
+            &app,
+            reqwest::Method::GET,
+            &format!("/checks/{id}/pings"),
+            None,
+        )
+        .await
+        .1
+        .as_array()
+        .unwrap()
+        .len()
+            == 3
+    })
+    .await;
+    let (_, pings) = api(
+        &app,
+        reqwest::Method::GET,
+        &format!("/checks/{id}/pings?limit=2"),
+        None,
+    )
+    .await;
+    let kinds: Vec<&str> = pings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["fail", "success"]);
+    let (_, flips) = api(
+        &app,
+        reqwest::Method::GET,
+        &format!("/checks/{id}/flips"),
+        None,
+    )
+    .await;
+    let tos: Vec<&str> = flips
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["to"].as_str().unwrap())
+        .collect();
+    assert_eq!(tos, ["down", "up"]);
+}
+
+#[tokio::test]
+async fn channel_crud_and_invalid_config_400() {
+    let app = TestApp::spawn(|_| {}).await;
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "ops", "kind": "slack", "config": {"webhook_url": "https://hooks.example.com/x"}})),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    let ch = v["id"].as_str().unwrap().to_string();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::PATCH,
+        &format!("/channels/{ch}"),
+        Some(json!({"name": "ops2"})),
+    )
+    .await;
+    assert_eq!((s, v["name"].as_str()), (200, Some("ops2")));
+    let (_, list) = api(&app, reqwest::Method::GET, "/channels", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    let check = create(&app, json!({"name": "c", "channels": [ch]})).await;
+    assert_eq!(check["channels"], json!([ch]));
+
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "bad", "kind": "webhook", "config": {"url": "not a url"}})),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("invalid_input")));
+
+    let (s, _) = api(
+        &app,
+        reqwest::Method::DELETE,
+        &format!("/channels/{ch}"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 204);
+    let id = check["id"].as_str().unwrap();
+    let (_, c) = api(&app, reqwest::Method::GET, &format!("/checks/{id}"), None).await;
+    assert_eq!(c["channels"], json!([]));
+}
+
+#[tokio::test]
+async fn channel_test_hits_webhook() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let app = TestApp::spawn(|_| {}).await;
+    let (_, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "hook", "kind": "webhook", "config": {"url": server.uri()}})),
+    )
+    .await;
+    let ch = v["id"].as_str().unwrap();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        &format!("/channels/{ch}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let body: Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    assert_eq!(body["event"], "test");
+}
