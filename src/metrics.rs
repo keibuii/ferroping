@@ -2,8 +2,15 @@
 //!
 //! Counters are plain `AtomicU64`s: incrementing one is a single CPU instruction,
 //! cheap enough for the ping hot path, and needs no lock.
+//!
+//! Rust concepts shown here:
+//! - Atomics (`AtomicU64`, `AtomicI64`) shared through `Arc` without a lock.
+//! - `fetch_max`: an atomic "keep the larger value", so concurrent writers can
+//!   never move a timestamp backwards.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+
+use chrono::{DateTime, Utc};
 
 /// Cron evaluations that failed at runtime. A process-wide static because
 /// `schedule::deadline` is a pure function with no `Metrics` handle.
@@ -32,6 +39,26 @@ pub struct Metrics {
     pub merge_errors_total: AtomicU64,
     /// True while the most recent merge failed; cleared by the next success.
     pub merge_failing: std::sync::atomic::AtomicBool,
+    /// The latest moment (Unix milliseconds) at which ferroping itself could
+    /// not observe pings: startup, a failing writer, a full ping queue, or a
+    /// wall-clock jump. New DOWN flips are held until one grace period after
+    /// it (see `state::on_deadline`). 0 (the epoch) means "never".
+    pub impaired_at_ms: AtomicI64,
+}
+
+impl Metrics {
+    /// Record that ferroping was impaired at `at`. Keeps the latest time, so a
+    /// late caller with an older timestamp cannot shorten a hold.
+    pub fn note_impaired(&self, at: DateTime<Utc>) {
+        self.impaired_at_ms
+            .fetch_max(at.timestamp_millis(), Ordering::Relaxed);
+    }
+
+    /// The last impairment time (the epoch if there was none).
+    pub fn impaired_at(&self) -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(self.impaired_at_ms.load(Ordering::Relaxed))
+            .unwrap_or_default()
+    }
 }
 
 /// Index of a ping kind in `Metrics::pings_by_kind`.
@@ -63,5 +90,15 @@ mod tests {
         let m = Metrics::default();
         add(&m.writer_events_total, 3);
         assert_eq!(m.writer_events_total.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn note_impaired_keeps_the_latest_time() {
+        let m = Metrics::default();
+        assert_eq!(m.impaired_at(), DateTime::<Utc>::default());
+        let t = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        m.note_impaired(t);
+        m.note_impaired(t - chrono::Duration::seconds(5));
+        assert_eq!(m.impaired_at(), t);
     }
 }

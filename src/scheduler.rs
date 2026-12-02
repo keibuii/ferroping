@@ -10,6 +10,11 @@
 //! config change). After expiring a check, the scheduler re-reads its deadline
 //! itself, because a ping may have arrived while it waited for a writer slot.
 //!
+//! After ferroping itself was impaired (see `Metrics::impaired_at`), a due
+//! check is not flipped until one grace period later; the scheduler pushes it
+//! back at that time instead. It also notices wall-clock jumps by comparing
+//! wall time with tokio's monotonic `Instant`, and counts them as impairments.
+//!
 //! Rust concepts shown here:
 //! - `BinaryHeap` is a max-heap; wrapping entries in `std::cmp::Reverse` turns it
 //!   into a min-heap.
@@ -27,6 +32,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
+use crate::metrics::Metrics;
 use crate::model::CheckId;
 use crate::state::Registry;
 use crate::writer::WriteEvent;
@@ -118,29 +124,49 @@ pub fn spawn_scheduler(
     registry: Arc<Registry>,
     writer_tx: mpsc::Sender<WriteEvent>,
     clock: Arc<dyn Clock>,
+    metrics: Arc<Metrics>,
 ) -> (SchedulerHandle, JoinHandle<()>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<(CheckId, DateTime<Utc>)>();
     let len = Arc::new(AtomicUsize::new(0));
     let len_task = len.clone();
     let join = tokio::spawn(async move {
         let mut queue = DeadlineQueue::default();
+        let mut last = (clock.now(), tokio::time::Instant::now());
         loop {
-            // 1. Handle every check that is due now.
+            // 0. Did the wall clock jump ahead? Then deadlines look missed
+            //    although no ping could have arrived in the skipped time.
             let now = clock.now();
+            let mono = tokio::time::Instant::now();
+            if wall_clock_jumped(last, (now, mono)) {
+                tracing::warn!(%now, "wall clock jumped ahead; holding DOWN flips for one grace period");
+                metrics.note_impaired(now);
+            }
+            last = (now, mono);
+            // 1. Handle every check that is due now.
             for id in queue.pop_due(now) {
                 match registry.deadline_of(&id) {
                     None => {}                               // deleted, paused, already down…
                     Some(d) if d > now => queue.push(id, d), // pinged meanwhile
                     Some(_) => {
-                        if !expire_due(&registry, &writer_tx, &id, now).await {
+                        if !expire_due(&registry, &writer_tx, &metrics, &id, now).await {
                             return; // writer gone: shutting down
                         }
                         // `expire_due` may have waited for a writer slot, and a
                         // ping can land meanwhile: the check then stays Up with
                         // a later deadline, and nobody else would reschedule
                         // it. Ask again; a check that went down has no deadline.
-                        if let Some(d) = registry.deadline_of(&id) {
-                            queue.push(id, d);
+                        match registry.deadline_of(&id) {
+                            None => {}
+                            Some(d) if d > now => queue.push(id, d),
+                            // Still overdue but not down: the flip was held
+                            // because ferroping was impaired. Look again when
+                            // the hold ends; a ping before then wins, because
+                            // the pop above sees the later deadline.
+                            Some(_) => {
+                                if let Some(at) = registry.resume_at(&id, metrics.impaired_at()) {
+                                    queue.push(id, at);
+                                }
+                            }
                         }
                     }
                 }
@@ -170,6 +196,25 @@ pub fn spawn_scheduler(
     (SchedulerHandle { tx, len }, join)
 }
 
+/// Wall time may run ahead of monotonic time by this much between two loop
+/// iterations before it counts as a jump. Generous, so NTP slewing and
+/// scheduling delays never trigger it.
+const CLOCK_JUMP_THRESHOLD: chrono::TimeDelta = chrono::TimeDelta::seconds(30);
+
+/// True if the wall clock moved ahead of tokio's monotonic clock by more than
+/// `CLOCK_JUMP_THRESHOLD` between `before` and `after`. Monotonic time does
+/// not move with NTP steps (and on Linux does not count a suspended VM), so
+/// the difference is time in which no ping could reach us.
+fn wall_clock_jumped(
+    before: (DateTime<Utc>, tokio::time::Instant),
+    after: (DateTime<Utc>, tokio::time::Instant),
+) -> bool {
+    let wall = after.0 - before.0;
+    let mono = chrono::TimeDelta::from_std(after.1 - before.1).unwrap_or(chrono::TimeDelta::MAX);
+    wall.checked_sub(&mono)
+        .is_some_and(|ahead| ahead > CLOCK_JUMP_THRESHOLD)
+}
+
 /// Mark a due check down and queue its flip. Returns `false` once the writer
 /// has stopped.
 ///
@@ -179,13 +224,14 @@ pub fn spawn_scheduler(
 pub(crate) async fn expire_due(
     registry: &Registry,
     writer_tx: &mpsc::Sender<WriteEvent>,
+    metrics: &Metrics,
     id: &CheckId,
     now: DateTime<Utc>,
 ) -> bool {
     let Ok(permit) = writer_tx.reserve().await else {
         return false;
     };
-    registry.expire_then(id, now, |flip, snapshot| {
+    registry.expire_then(id, now, metrics.impaired_at(), |flip, snapshot| {
         tracing::info!(check = %id, reason = %flip.reason, "check is down");
         permit.send(WriteEvent::Flip { flip, snapshot });
     });
@@ -212,19 +258,45 @@ mod tests {
         handle: SchedulerHandle,
         rx: mpsc::Receiver<WriteEvent>,
         clock: Arc<TokioClock>,
+        metrics: Arc<Metrics>,
     }
 
     fn harness() -> Harness {
+        harness_with(Metrics::default())
+    }
+
+    fn harness_with(metrics: Metrics) -> Harness {
         let registry = Arc::new(Registry::new());
         let (tx, rx) = mpsc::channel(16);
         let clock = Arc::new(TokioClock::new(t0()));
-        let (handle, _join) = spawn_scheduler(registry.clone(), tx, clock.clone());
+        let metrics = Arc::new(metrics);
+        let (handle, _join) = spawn_scheduler(registry.clone(), tx, clock.clone(), metrics.clone());
         Harness {
             registry,
             handle,
             rx,
             clock,
+            metrics,
         }
+    }
+
+    /// Metrics that say ferroping was impaired (e.g. started) at `at`.
+    fn impaired_at(at: DateTime<Utc>) -> Metrics {
+        let m = Metrics::default();
+        m.note_impaired(at);
+        m
+    }
+
+    /// An Up check (period 60s, grace 10s) whose deadline passed long before
+    /// t0, i.e. while ferroping was not running. Scheduled the way
+    /// `app::build_with` does at startup.
+    fn overdue_check(h: &Harness) -> uuid::Uuid {
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
+        c.last_ping_at = Some(t0() - CDuration::hours(1));
+        let id = c.id;
+        h.registry.insert(c);
+        h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
+        id
     }
 
     /// An Up check pinged at t0 with period 60s and grace 10s → deadline t0+70s.
@@ -297,7 +369,7 @@ mod tests {
         let now = t0() + CDuration::seconds(120);
         let task = tokio::spawn({
             let (registry, tx) = (registry.clone(), tx.clone());
-            async move { expire_due(&registry, &tx, &id, now).await }
+            async move { expire_due(&registry, &tx, &Metrics::default(), &id, now).await }
         });
         settle().await;
         assert_eq!(
@@ -322,7 +394,12 @@ mod tests {
         let registry = Arc::new(Registry::new());
         let (tx, mut rx) = mpsc::channel(1);
         let clock = Arc::new(TokioClock::new(t0()));
-        let (handle, _join) = spawn_scheduler(registry.clone(), tx.clone(), clock.clone());
+        let (handle, _join) = spawn_scheduler(
+            registry.clone(),
+            tx.clone(),
+            clock.clone(),
+            Arc::new(Metrics::default()),
+        );
 
         let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
         c.last_ping_at = Some(t0());
@@ -442,6 +519,113 @@ mod tests {
         h.handle.schedule(id, h.registry.deadline_of(&id).unwrap());
         settle().await;
         expect_down(h.rx.try_recv().expect("flip"));
+    }
+
+    /// After a restart nobody could ping us while we were down, so an overdue
+    /// check gets one grace period to report in before it is marked down.
+    #[tokio::test(start_paused = true)]
+    async fn restart_holds_overdue_checks_for_one_grace() {
+        let mut h = harness_with(impaired_at(t0()));
+        overdue_check(&h);
+        settle().await;
+        assert!(h.rx.try_recv().is_err(), "no flip at startup");
+        tokio::time::advance(Duration::from_secs(9)).await;
+        settle().await;
+        assert!(h.rx.try_recv().is_err(), "no flip before t0 + grace");
+        tokio::time::advance(Duration::from_secs(2)).await; // t0 + 11s
+        settle().await;
+        let f = expect_down(h.rx.try_recv().expect("flip after the hold"));
+        assert_eq!(f.reason, "deadline missed");
+        assert!(h.rx.try_recv().is_err(), "exactly one flip");
+    }
+
+    /// A ping that arrives during the hold wins: the check stays up and is
+    /// watched again from its new deadline.
+    #[tokio::test(start_paused = true)]
+    async fn ping_during_hold_cancels_the_flip() {
+        let mut h = harness_with(impaired_at(t0()));
+        let id = overdue_check(&h);
+        settle().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        // The scheduler is not told: an Up → Up ping never reschedules.
+        h.registry
+            .apply_ping(&id, ping(PingKind::Success, h.clock.now()))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await; // past t0 + grace
+        settle().await;
+        assert!(h.rx.try_recv().is_err(), "the ping cancelled the flip");
+        assert_eq!(h.registry.get(&id).unwrap().status, Status::Up);
+        // Still watched: the new deadline (5s + 70s) is honoured.
+        tokio::time::advance(Duration::from_secs(61)).await; // t0 + 76s
+        settle().await;
+        expect_down(h.rx.try_recv().expect("check must still be scheduled"));
+    }
+
+    /// RF-2: a check that was already down before the restart already sent its
+    /// alert. Restarting must not send another one, now or after the hold.
+    #[tokio::test(start_paused = true)]
+    async fn already_down_check_stays_down_without_new_alert() {
+        let mut h = harness_with(impaired_at(t0()));
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Down);
+        c.last_ping_at = Some(t0() - CDuration::hours(1));
+        let id = c.id;
+        h.registry.insert(c);
+        // Even if something schedules it, a down check has no deadline.
+        h.handle.schedule(id, t0() - CDuration::minutes(30));
+        for _ in 0..5 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            settle().await;
+        }
+        assert!(
+            h.rx.try_recv().is_err(),
+            "no flip for an already-down check"
+        );
+        assert_eq!(h.registry.get(&id).unwrap().status, Status::Down);
+    }
+
+    /// The wall clock jumping ahead (NTP step, VM resumed) makes every
+    /// deadline look missed at once although no ping could arrive meanwhile.
+    /// The scheduler notices that wall time outran tokio's monotonic time and
+    /// treats it like an impairment.
+    #[tokio::test(start_paused = true)]
+    async fn wall_clock_jump_marks_impaired() {
+        let registry = Arc::new(Registry::new());
+        let (tx, mut rx) = mpsc::channel(16);
+        let clock = Arc::new(crate::clock::JumpClock::new(t0()));
+        let metrics = Arc::new(Metrics::default());
+        let (handle, _join) = spawn_scheduler(registry.clone(), tx, clock.clone(), metrics.clone());
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
+        c.last_ping_at = Some(t0()); // due at t0 + 70s
+        let id = c.id;
+        registry.insert(c);
+        handle.schedule(id, registry.deadline_of(&id).unwrap());
+        settle().await;
+
+        clock.jump(CDuration::minutes(5));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        // Wake the loop (any schedule() does); the deadline now looks 4 min late.
+        handle.schedule(id, registry.deadline_of(&id).unwrap());
+        settle().await;
+        let jumped = t0() + CDuration::seconds(301);
+        assert_eq!(metrics.impaired_at(), jumped);
+        assert!(rx.try_recv().is_err(), "no flip right after the jump");
+        tokio::time::advance(Duration::from_secs(9)).await;
+        settle().await;
+        assert!(rx.try_recv().is_err(), "no flip before jump + grace");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        expect_down(rx.try_recv().expect("flip after the hold"));
+    }
+
+    /// Normal sleeping (wall and tokio time moving together) is not a jump.
+    #[tokio::test(start_paused = true)]
+    async fn steady_time_is_not_a_jump() {
+        let mut h = harness();
+        up_check(&h);
+        tokio::time::advance(Duration::from_secs(300)).await;
+        settle().await;
+        expect_down(h.rx.try_recv().expect("flip"));
+        assert_eq!(h.metrics.impaired_at(), DateTime::<Utc>::default());
     }
 
     #[test]

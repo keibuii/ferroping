@@ -104,6 +104,14 @@ Giống Healthchecks:
 - **Khi nào được báo**: chỉ khi chuyển giữa `up` và `down`. Nhiều ping liên
   tiếp cùng trạng thái thì không báo.
 
+**Khác Healthchecks: không có cơn bão báo DOWN giả sau khi chính ferroping gặp sự cố.**
+Sau khi khởi động lại, khi ghi database thất bại, khi hàng đợi ping đầy (ping bị trả 503)
+hoặc khi đồng hồ hệ thống nhảy, ferroping có thể đã bỏ lỡ những ping được gửi tới. Khi đó
+nó hoãn các lần chuyển `up` → `down` mới cho đến một khoảng *ân hạn* sau khi sự cố kết
+thúc; một ping đến trong khoảng đó sẽ hủy lần chuyển. Đánh đổi: sau mỗi sự cố, việc phát
+hiện một sự cố thật bị trễ tối đa một khoảng ân hạn. Check đã `down` từ trước vẫn giữ
+`down` sau khi khởi động lại và không bị báo lại.
+
 ### Chuyển từ Healthchecks sang
 
 Chỉ URL ping là tương thích; REST API là thiết kế riêng của ferroping.

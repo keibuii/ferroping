@@ -105,6 +105,14 @@ These follow Healthchecks:
 - **When you're notified**: only on a change between `up` and `down`. Repeated
   pings in the same state are quiet.
 
+**Difference from Healthchecks: no false DOWN storm after ferroping was impaired.**
+After a restart, a failing database write, a full ping queue (pings answered 503) or a
+wall-clock jump, ferroping may have missed pings that were sent. It then holds new
+`up` → `down` changes until one *grace* period after the impairment ended; a ping in
+that window cancels the change. The trade-off: after any impairment, detection of a real
+outage is delayed by up to one grace period. A check that was already `down` stays
+`down` across a restart and is not alerted again.
+
 ### Migrating from Healthchecks
 
 Only the ping URLs are compatible; the REST API is ferroping's own.

@@ -211,6 +211,32 @@ async fn full_queue_returns_503_and_does_not_mutate_state() {
     assert_eq!(app.state.registry.get(&id).unwrap().n_pings, 1);
 }
 
+/// A 503 means a client's ping was not recorded, so ferroping was impaired:
+/// the moment is stored to hold back DOWN flips for one grace period.
+#[tokio::test]
+async fn queue_full_rejection_marks_impaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::spawn_in(dir, WriterMode::Paused, |c| c.writer_queue_capacity = 1).await;
+    let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
+    let url = app.url(&format!("/ping/{key}"));
+    assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
+    // The time is stored in whole milliseconds: keep startup's mark in an
+    // earlier millisecond and compare at that resolution.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let before = chrono::Utc::now().timestamp_millis();
+    let startup = app.state.metrics.impaired_at().timestamp_millis();
+    assert!(startup < before, "only startup so far");
+    let res = app.client.get(&url).send().await.unwrap();
+    assert_eq!(res.status(), 503);
+    let after = chrono::Utc::now().timestamp_millis();
+    let at = app.state.metrics.impaired_at().timestamp_millis();
+    assert!(
+        before <= at && at <= after,
+        "impaired_at {at} not in [{before}, {after}]"
+    );
+}
+
 #[tokio::test]
 async fn graceful_shutdown_flushes_queued_pings() {
     let app = TestApp::spawn(|c| c.writer_flush_ms = 60_000).await;

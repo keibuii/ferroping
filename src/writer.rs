@@ -25,6 +25,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::clock::Clock;
 use crate::db::ts;
 use crate::metrics::{Metrics, add};
 use crate::model::{CheckId, Flip};
@@ -289,8 +290,9 @@ pub fn spawn_writer(
     cfg: WriterConfig,
     outbox_wake: Arc<Notify>,
     metrics: Arc<Metrics>,
+    clock: Arc<dyn Clock>,
 ) -> JoinHandle<()> {
-    let run = run_writer(pool, rx, cfg, outbox_wake, metrics);
+    let run = run_writer(pool, rx, cfg, outbox_wake, metrics, clock);
     match tokio::runtime::Handle::current().runtime_flavor() {
         tokio::runtime::RuntimeFlavor::CurrentThread => tokio::spawn(run),
         _ => tokio::task::spawn_blocking(move || {
@@ -330,6 +332,7 @@ async fn run_writer(
     cfg: WriterConfig,
     outbox_wake: Arc<Notify>,
     metrics: Arc<Metrics>,
+    clock: Arc<dyn Clock>,
 ) {
     let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
     let mut closed = false;
@@ -371,7 +374,7 @@ async fn run_writer(
                 _ = tokio::time::sleep_until(flush_at) => break,
             }
         }
-        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
+        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics, &*clock).await;
         since_merge += 1;
         if since_merge >= MERGE_EVERY_BATCHES {
             since_merge = 0;
@@ -379,7 +382,7 @@ async fn run_writer(
         }
     }
     if !buf.is_empty() {
-        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
+        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics, &*clock).await;
     }
     merge_or_warn(&pool, &metrics).await;
     tracing::debug!("writer stopped");
@@ -393,14 +396,21 @@ async fn flush(
     buf: &mut Vec<WriteEvent>,
     wake: &Notify,
     metrics: &Metrics,
+    clock: &dyn Clock,
 ) -> bool {
     let n = buf.len() as u64;
     match write_batch(pool, buf).await {
         Ok(stats) => {
             buf.clear();
-            metrics
+            // The first success after a failure ends the impairment. Pings
+            // were refused (503) until now, so DOWN flips are held for one
+            // grace period from *this* moment, not from the first failure.
+            if metrics
                 .writer_failing
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                metrics.note_impaired(clock.now());
+            }
             add(&metrics.writer_batches_total, 1);
             add(&metrics.writer_events_total, n);
             add(
@@ -417,6 +427,7 @@ async fn flush(
             metrics
                 .writer_failing
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            metrics.note_impaired(clock.now());
             tracing::error!(error = %e, events = n, "writer batch failed; will retry");
             false
         }
@@ -438,10 +449,11 @@ async fn flush_until_written(
     buf: &mut Vec<WriteEvent>,
     wake: &Notify,
     metrics: &Metrics,
+    clock: &dyn Clock,
 ) {
     let mut pause = RETRY_MIN;
     let mut shutdown_started: Option<tokio::time::Instant> = None;
-    while !flush(pool, buf, wake, metrics).await {
+    while !flush(pool, buf, wake, metrics, clock).await {
         if rx.is_closed() {
             let since = *shutdown_started.get_or_insert_with(tokio::time::Instant::now);
             if since.elapsed() >= SHUTDOWN_RETRY_BUDGET {
@@ -588,6 +600,7 @@ mod tests {
             cfg(Duration::from_secs(60)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
+            Arc::new(crate::clock::SystemClock),
         );
         for i in 0..10 {
             tx.send(ping_event(&c, i)).await.unwrap();
@@ -606,6 +619,7 @@ mod tests {
         let c = make_check(&pool, 0).await;
         let metrics = Metrics::default();
         let wake = Notify::new();
+        let clock = crate::clock::JumpClock::new(Utc::now());
         let failing = || {
             metrics
                 .writer_failing
@@ -616,17 +630,33 @@ mod tests {
             .await
             .unwrap();
         let mut buf = vec![ping_event(&c, 1)];
-        assert!(!flush(&pool, &mut buf, &wake, &metrics).await);
+        let failed_at = clock.now().timestamp_millis();
+        assert!(!flush(&pool, &mut buf, &wake, &metrics, &clock).await);
         assert!(failing());
         assert_eq!(buf.len(), 1, "a failed batch is kept for the retry");
+        assert!(
+            metrics.impaired_at().timestamp_millis() >= failed_at,
+            "a failure is an impairment"
+        );
+        clock.jump(CDuration::hours(1));
+        let recovered_at = clock.now().timestamp_millis();
         sqlx::query("ALTER TABLE pings_gone RENAME TO pings_new")
             .execute(&pool)
             .await
             .unwrap();
-        assert!(flush(&pool, &mut buf, &wake, &metrics).await);
+        assert!(flush(&pool, &mut buf, &wake, &metrics, &clock).await);
         assert!(!failing());
         assert!(buf.is_empty());
+        assert!(
+            metrics.impaired_at().timestamp_millis() >= recovered_at,
+            "recovery restarts the hold"
+        );
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings").await, 1);
+        // Later successes are not impairments.
+        clock.jump(CDuration::hours(1));
+        let mut buf = vec![ping_event(&c, 2)];
+        assert!(flush(&pool, &mut buf, &wake, &metrics, &clock).await);
+        assert!(metrics.impaired_at() < clock.now() - CDuration::minutes(30));
     }
 
     /// A flip whose batch fails is retried until the database recovers, and
@@ -647,6 +677,7 @@ mod tests {
             cfg(Duration::from_millis(10)),
             Arc::new(Notify::new()),
             metrics.clone(),
+            Arc::new(crate::clock::SystemClock),
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))
             .await
@@ -815,6 +846,7 @@ mod tests {
             cfg(Duration::from_millis(5)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
+            Arc::new(crate::clock::SystemClock),
         );
         for n in 1..=30 {
             tx.send(ping_event(&a, n)).await.unwrap();
@@ -913,6 +945,7 @@ mod tests {
             cfg(Duration::from_secs(60)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
+            Arc::new(crate::clock::SystemClock),
         );
         for i in 0..10 {
             tx.send(ping_event(&c, i)).await.unwrap();
@@ -935,6 +968,7 @@ mod tests {
             cfg(Duration::from_secs(10)),
             wake.clone(),
             metrics.clone(),
+            Arc::new(crate::clock::SystemClock),
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))
             .await

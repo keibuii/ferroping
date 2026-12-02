@@ -184,6 +184,10 @@ pub async fn build_with(
         loaded.unreadable.len() as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
+    // While ferroping was stopped nobody could ping it, so a check that looks
+    // overdue now may be perfectly healthy. Startup counts as an impairment:
+    // new DOWN flips wait one grace period for the job to report in.
+    metrics.note_impaired(clock.now());
     let outbox_wake = Arc::new(Notify::new());
     let (writer_tx, writer_rx) = mpsc::channel(cfg.writer_queue_capacity);
     let (writer, paused_rx) = match mode {
@@ -197,14 +201,19 @@ pub async fn build_with(
                 },
                 outbox_wake.clone(),
                 metrics.clone(),
+                clock.clone(),
             ),
             None,
         ),
         WriterMode::Paused => (tokio::spawn(async {}), Some(writer_rx)),
     };
 
-    let (scheduler, scheduler_task) =
-        spawn_scheduler(registry.clone(), writer_tx.clone(), clock.clone());
+    let (scheduler, scheduler_task) = spawn_scheduler(
+        registry.clone(),
+        writer_tx.clone(),
+        clock.clone(),
+        metrics.clone(),
+    );
     for c in registry.list() {
         if let Some(d) = crate::schedule::deadline(&c) {
             scheduler.schedule(c.id, d);

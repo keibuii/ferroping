@@ -129,6 +129,10 @@ said "ok". Three fixes followed:
   before the existing one. No database work was added. The numbers above predate this;
   the final pre-release run re-measures. `loadgen setup` now writes ping keys to
   `ids.txt`, so an `ids.txt` from an older run must be regenerated.
+- **503 path stores one atomic (2026-12-03).** When the writer queue is full, the ping
+  handler now also records the time in `Metrics::impaired_at_ms` (one relaxed
+  `fetch_max`, plus a clock read) so DOWN flips are held for one grace period. Accepted
+  pings are unchanged. Not benchmarked yet; the final pre-release run covers it.
 
 ## Reproduce
 

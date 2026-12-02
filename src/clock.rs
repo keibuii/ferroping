@@ -47,6 +47,39 @@ impl Clock for TokioClock {
     }
 }
 
+/// A `TokioClock` whose wall time can also jump without tokio time moving,
+/// like an NTP step or a VM resumed after a pause. Test-only.
+#[cfg(test)]
+#[derive(Debug)]
+pub struct JumpClock {
+    inner: TokioClock,
+    offset_ms: std::sync::atomic::AtomicI64,
+}
+
+#[cfg(test)]
+impl JumpClock {
+    pub fn new(start: DateTime<Utc>) -> Self {
+        JumpClock {
+            inner: TokioClock::new(start),
+            offset_ms: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    /// Move the wall clock forward by `by`, leaving tokio time alone.
+    pub fn jump(&self, by: chrono::Duration) {
+        self.offset_ms
+            .fetch_add(by.num_milliseconds(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+impl Clock for JumpClock {
+    fn now(&self) -> DateTime<Utc> {
+        let offset = self.offset_ms.load(std::sync::atomic::Ordering::Relaxed);
+        self.inner.now() + chrono::Duration::milliseconds(offset)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

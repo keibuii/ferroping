@@ -170,9 +170,19 @@ pub fn on_ping(check: &mut Check, input: PingInput) -> PingOutcome {
 }
 
 /// Mark the check down if its deadline has passed. Returns the flip, if any.
-pub fn on_deadline(check: &mut Check, now: DateTime<Utc>) -> Option<Flip> {
+///
+/// `impaired_at` is the last time ferroping itself could not see pings
+/// (startup, failing writer, full queue, wall-clock jump). Until one grace
+/// period after it, the flip is held back: the job may have pinged into the
+/// void, and a false DOWN storm is worse than a late real alert. A check
+/// already Down has no deadline, so a restart never alerts for it again.
+pub fn on_deadline(
+    check: &mut Check,
+    now: DateTime<Utc>,
+    impaired_at: DateTime<Utc>,
+) -> Option<Flip> {
     let due = deadline(check)?;
-    if now < due {
+    if now < due || now < impaired_at + check.grace {
         return None;
     }
     let reason = if is_running(check) {
@@ -265,8 +275,13 @@ impl Registry {
         Some(then(on_ping(entry.value_mut(), input)))
     }
 
-    pub fn expire(&self, id: &CheckId, now: DateTime<Utc>) -> Option<(Flip, RuntimeSnapshot)> {
-        self.expire_then(id, now, |f, s| (f, s))
+    pub fn expire(
+        &self,
+        id: &CheckId,
+        now: DateTime<Utc>,
+        impaired_at: DateTime<Utc>,
+    ) -> Option<(Flip, RuntimeSnapshot)> {
+        self.expire_then(id, now, impaired_at, |f, s| (f, s))
     }
 
     /// Mark the check down if due; `then` runs under the lock with the flip.
@@ -274,11 +289,12 @@ impl Registry {
         &self,
         id: &CheckId,
         now: DateTime<Utc>,
+        impaired_at: DateTime<Utc>,
         then: impl FnOnce(Flip, RuntimeSnapshot) -> R,
     ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
         let check = entry.value_mut();
-        let flip = on_deadline(check, now)?;
+        let flip = on_deadline(check, now, impaired_at)?;
         Some(then(flip, RuntimeSnapshot::from(&*check)))
     }
 
@@ -306,6 +322,12 @@ impl Registry {
         Some(entry.value().clone())
     }
 
+    /// When a DOWN flip held back by an impairment at `impaired_at` may happen:
+    /// one grace period later (see `on_deadline`).
+    pub fn resume_at(&self, id: &CheckId, impaired_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.checks.get(id).map(|c| impaired_at + c.grace)
+    }
+
     pub fn deadline_of(&self, id: &CheckId) -> Option<DateTime<Utc>> {
         self.checks.get(id).and_then(|c| deadline(c.value()))
     }
@@ -330,6 +352,11 @@ mod tests {
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
+    }
+
+    /// "Never impaired": the epoch, so no hold applies.
+    fn never() -> DateTime<Utc> {
+        DateTime::<Utc>::default()
     }
 
     fn check(status: Status) -> Check {
@@ -487,7 +514,7 @@ mod tests {
     fn on_deadline_before_deadline_is_noop() {
         let mut c = check(Status::Up);
         c.last_ping_at = Some(t0());
-        assert!(on_deadline(&mut c, t0() + Duration::seconds(3659)).is_none());
+        assert!(on_deadline(&mut c, t0() + Duration::seconds(3659), never()).is_none());
         assert_eq!(c.status, Status::Up);
     }
 
@@ -495,14 +522,14 @@ mod tests {
     fn on_deadline_after_deadline_marks_down() {
         let mut c = check(Status::Up);
         c.last_ping_at = Some(t0());
-        let f = on_deadline(&mut c, t0() + Duration::seconds(3660)).unwrap();
+        let f = on_deadline(&mut c, t0() + Duration::seconds(3660), never()).unwrap();
         assert_eq!((f.from, f.to), (Status::Up, Status::Down));
         assert_eq!(f.reason, "deadline missed");
 
         let mut c = check(Status::Up);
         c.last_ping_at = Some(t0());
         c.last_start_at = Some(t0() + Duration::seconds(10));
-        let f = on_deadline(&mut c, t0() + Duration::seconds(70)).unwrap();
+        let f = on_deadline(&mut c, t0() + Duration::seconds(70), never()).unwrap();
         assert_eq!(f.reason, "run did not complete");
     }
 
@@ -511,8 +538,32 @@ mod tests {
         let mut c = check(Status::Up);
         c.last_ping_at = Some(t0());
         let late = t0() + Duration::hours(2);
-        assert!(on_deadline(&mut c, late).is_some());
-        assert!(on_deadline(&mut c, late).is_none());
+        assert!(on_deadline(&mut c, late, never()).is_some());
+        assert!(on_deadline(&mut c, late, never()).is_none());
+    }
+
+    /// After ferroping was impaired at `t`, an overdue check is not marked
+    /// down before `t + grace`: its pings may simply not have reached us.
+    #[test]
+    fn on_deadline_holds_for_one_grace_after_impairment() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0()); // due at t0 + 1h + 60s
+        let impaired = t0() + Duration::hours(2);
+        let held = impaired + Duration::seconds(59);
+        assert!(on_deadline(&mut c, held, impaired).is_none());
+        assert_eq!(c.status, Status::Up);
+        let f = on_deadline(&mut c, impaired + Duration::seconds(60), impaired).unwrap();
+        assert_eq!((f.from, f.to), (Status::Up, Status::Down));
+    }
+
+    #[test]
+    fn resume_at_is_impairment_plus_grace() {
+        let r = Registry::new();
+        let c = check(Status::Up);
+        let id = c.id;
+        r.insert(c);
+        assert_eq!(r.resume_at(&id, t0()), Some(t0() + Duration::seconds(60)));
+        assert_eq!(r.resume_at(&uuid::Uuid::new_v4(), t0()), None);
     }
 
     #[test]
@@ -547,7 +598,7 @@ mod tests {
         assert!(r.deadline_of(&id).is_some());
         let counts = r.count_by_status();
         assert!(counts.contains(&(Status::Up, 1)));
-        let (flip, snap) = r.expire(&id, t0() + Duration::hours(2)).unwrap();
+        let (flip, snap) = r.expire(&id, t0() + Duration::hours(2), never()).unwrap();
         assert_eq!(flip.to, Status::Down);
         assert_eq!(snap.status, Status::Down);
         assert!(r.remove(&id).is_some());

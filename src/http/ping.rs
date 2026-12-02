@@ -134,6 +134,10 @@ async fn handle(
         Ok(p) => p,
         Err(TrySendError::Full(())) => {
             add(&state.metrics.pings_rejected_total, 1);
+            // This client's ping is lost to us, so its check may look overdue
+            // later through no fault of its own: hold DOWN flips for a while.
+            // One relaxed atomic `fetch_max`, cheap even on a 503 storm.
+            state.metrics.note_impaired(state.clock.now());
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::RETRY_AFTER, "1")],
