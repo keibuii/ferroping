@@ -219,8 +219,9 @@ impl Check {
         }
     }
 
-    /// Test helper: a check with the given schedule, grace and status.
-    #[doc(hidden)]
+    /// Test helper: a check with the given schedule, grace and status. Its
+    /// `created_at` is a fixed instant, so tests never depend on the wall clock.
+    #[cfg(test)]
     pub fn new_for_test(schedule: Schedule, grace: Duration, status: Status) -> Check {
         let mut c = Check::new(
             Uuid::new_v4(),
@@ -228,7 +229,7 @@ impl Check {
             "test",
             schedule,
             grace,
-            Utc::now(),
+            DateTime::UNIX_EPOCH,
         );
         c.status = status;
         c

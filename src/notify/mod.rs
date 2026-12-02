@@ -22,6 +22,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::clock::Clock;
 use crate::db::channels::ChannelKind;
 use crate::model::{CheckId, Status};
 pub use target::{TargetPolicy, check_url};
@@ -43,14 +44,15 @@ pub struct Notification {
 }
 
 impl Notification {
-    /// A synthetic notification used by the "Test" button.
-    pub fn test(channel_name: &str) -> Notification {
+    /// A synthetic notification used by the "Test" button. `now` comes from the
+    /// caller's `Clock`.
+    pub fn test(channel_name: &str, now: DateTime<Utc>) -> Notification {
         Notification {
             check_id: uuid::Uuid::nil(),
             check_name: channel_name.to_string(),
             status: Status::Up,
             previous: Status::Up,
-            at: Utc::now(),
+            at: now,
             last_ping_at: None,
             reason: "test notification from ferroping".into(),
             url: None,
@@ -168,12 +170,14 @@ async fn post_json(
         return Ok(());
     }
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        // Read the header before the body, which consumes the response.
+        // Read the header before the body, which consumes the response. An HTTP
+        // date is the remote server's real time, so it is compared with the real
+        // `SystemClock`, not the injectable one.
         let header = res
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
+            .and_then(|v| parse_retry_after(v, crate::clock::SystemClock.now().into()));
         // Telegram sends the wait in its JSON body instead of the header.
         // That is the only body we ever read, and only its first few KiB.
         let retry_after = match header {
@@ -338,11 +342,12 @@ pub async fn send_test(
     config: &serde_json::Value,
     name: &str,
     policy: TargetPolicy,
+    now: DateTime<Utc>,
 ) -> Result<(), NotifyError> {
     let notifier = build_notifier(kind, config, policy)?;
     tokio::time::timeout(
         dispatcher::SEND_TIMEOUT,
-        notifier.send(http, &Notification::test(name)),
+        notifier.send(http, &Notification::test(name, now)),
     )
     .await
     .map_err(|_| NotifyError::Timeout)?

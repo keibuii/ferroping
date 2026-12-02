@@ -56,7 +56,7 @@ pub fn compile_cron(expr: &str, tz: &str) -> Result<Schedule, ScheduleError> {
 
 /// Like `compile_cron`, and also rejects an expression that never runs,
 /// searching from `now`. Used by the API and dashboard for new input. `now`
-/// is a parameter (not `Utc::now()`) so the caller's clock decides.
+/// is a parameter (not the wall clock) so the caller's clock decides.
 pub fn parse_cron(expr: &str, tz: &str, now: DateTime<Utc>) -> Result<Schedule, ScheduleError> {
     let schedule = compile_cron(expr, tz)?;
     // Parsing alone accepts dates that never occur (30 February): a check

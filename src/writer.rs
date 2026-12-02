@@ -108,13 +108,12 @@ async fn insert_flip(
     stats.flips += 1;
     if flip.should_notify() {
         let flip_id = res.last_insert_rowid();
-        let now = ts(chrono::Utc::now());
         let n = sqlx::query!(
             r#"INSERT INTO outbox (flip_id, channel_id, next_attempt_at, updated_at)
                SELECT ?, channel_id, ?, ? FROM check_channels WHERE check_id = ?"#,
             flip_id,
             at,
-            now,
+            at,
             check_id
         )
         .execute(&mut *tx)
@@ -911,6 +910,22 @@ mod tests {
             checks::get(&pool, c.id).await.unwrap().unwrap().status,
             Status::Down
         );
+    }
+
+    /// The outbox row carries the flip's own time, not a fresh wall-clock read.
+    #[tokio::test]
+    async fn outbox_updated_at_is_the_flip_time() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 1).await;
+        let ev = flip_event(&c, Status::Up, Status::Down);
+        write_batch(&pool, &[ev]).await.unwrap();
+        let (flip_at, updated): (String, String) = sqlx::query_as(
+            "SELECT f.at, o.updated_at FROM outbox o JOIN flips f ON f.id = o.flip_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(updated, flip_at);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! Time source abstraction.
 //!
-//! Code never calls `Utc::now()` directly; it asks a `Clock`. Production uses
+//! Code never reads the wall clock directly; it asks a `Clock`. Production uses
 //! `SystemClock`; tests use `TokioClock`, which follows tokio's (pausable) time so
 //! a test can jump forward an hour instantly with `tokio::time::advance`.
 //!
@@ -91,5 +91,51 @@ mod tests {
         let clock = TokioClock::new(t0);
         tokio::time::advance(std::time::Duration::from_secs(90)).await;
         assert_eq!(clock.now(), t0 + chrono::Duration::seconds(90));
+    }
+
+    /// Only `clock.rs` may read the wall clock (`SystemClock`). Everything else
+    /// asks a `Clock`, so tests can control time. `Instant::now()` is fine: it is
+    /// monotonic, not a timestamp. Code after a `#[cfg(test)] mod` is skipped.
+    #[test]
+    fn no_wall_clock_outside_clock_rs() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let banned = ["Utc::now(", "Local::now(", "SystemTime::now("];
+        let mut found = Vec::new();
+        for f in files {
+            let name = f.file_name().unwrap();
+            if name == "clock.rs" || name == "tests.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                // Stop at the test module; test code may read the wall clock.
+                if line.trim() == "#[cfg(test)]"
+                    && lines.get(i + 1).is_some_and(|n| n.starts_with("mod "))
+                {
+                    break;
+                }
+                if banned.iter().any(|b| line.contains(b)) {
+                    found.push(format!("{}:{}: {}", f.display(), i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "wall-clock reads outside clock.rs:\n{}",
+            found.join("\n")
+        );
     }
 }
