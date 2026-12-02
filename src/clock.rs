@@ -164,7 +164,14 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&f).unwrap();
-            if !text.starts_with("//!") || !text.contains("Rust concepts shown here") {
+            // Only the leading `//!` block counts: the marker elsewhere in the file
+            // (a string, a later comment) must not satisfy the check.
+            let header: String = text
+                .lines()
+                .take_while(|l| l.starts_with("//!"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !header.contains("Rust concepts shown here") {
                 bad.push(f.display().to_string());
             }
         }
