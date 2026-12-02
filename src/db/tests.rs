@@ -513,10 +513,10 @@ async fn outbox_cleanup_uses_index() {
 }
 
 /// The dispatcher's pick of due rows finds them by `outbox_due`, and its
-/// "older pending row for the same check and channel?" subquery reads only
-/// that channel's pending rows through `outbox_channel (channel_id, state)`,
-/// never the whole outbox or a channel's finished history.
-/// The SQL here is copied from `outbox::due`.
+/// "older pending row for the same check and channel?" subquery goes through
+/// the check's own flips (`flips_check_id`) and their outbox rows
+/// (`outbox_flip`). Starting from the channel instead would read every pending
+/// row of a busy channel for each candidate. The SQL is copied from `outbox::due`.
 #[tokio::test]
 async fn outbox_due_uses_indexes() {
     let (pool, _d) = test_pool().await;
@@ -528,20 +528,22 @@ async fn outbox_due_uses_indexes() {
            JOIN channels ch ON ch.id = o.channel_id
            WHERE o.state = 'pending' AND o.next_attempt_at <= ?
              AND NOT EXISTS (
-               SELECT 1 FROM outbox older
-               JOIN flips older_f ON older_f.id = older.flip_id
-               WHERE older.channel_id = o.channel_id AND older.state = 'pending'
-                 AND older.id < o.id AND older_f.check_id = f.check_id)
+               SELECT 1 FROM flips older_f
+               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
+               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
+                 AND older.state = 'pending' AND older.id < o.id)
            ORDER BY o.next_attempt_at, o.id
            LIMIT 100"
             .to_string(),
     )
     .await;
     assert!(plan.contains("outbox_due"), "{plan}");
+    assert!(plan.contains("flips_check_id (check_id=?)"), "{plan}");
     assert!(
-        plan.contains("outbox_channel (channel_id=? AND state=? AND rowid<?)"),
+        plan.contains("outbox_flip (flip_id=? AND rowid<?)"),
         "{plan}"
     );
+    assert!(!plan.contains("outbox_channel"), "{plan}");
     assert!(!plan.contains("SCAN"), "{plan}");
 }
 

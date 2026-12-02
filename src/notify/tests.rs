@@ -589,3 +589,88 @@ async fn same_channel_is_sent_one_at_a_time() {
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     assert_eq!(sent(pool).await, 6);
 }
+
+/// One endpoint that hangs must not hold the pass, and with it every other
+/// channel's alerts: after its first timeout, that channel's other rows wait
+/// for the next pass, untouched.
+#[tokio::test]
+async fn slow_channel_does_not_hold_other_channels() {
+    let slow = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(dispatcher::SEND_TIMEOUT + std::time::Duration::from_secs(5)),
+        )
+        .mount(&slow)
+        .await;
+    let fast = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&fast)
+        .await;
+    let (pool, _d) = db::tests::test_pool().await;
+    let slow_ch = add_channel(&pool, &slow.uri()).await;
+    for _ in 0..30 {
+        add_check_with_down(&pool, vec![slow_ch]).await;
+    }
+    let fast_ch = add_channel(&pool, &fast.uri()).await;
+    add_check_with_down(&pool, vec![fast_ch]).await;
+
+    let started = std::time::Instant::now();
+    // One timed-out row on the slow channel, one sent row on the fast one.
+    assert_eq!(ctx(pool.clone()).run_once(t0()).await.unwrap(), 2);
+    let took = started.elapsed();
+    assert!(
+        took < dispatcher::SEND_TIMEOUT + std::time::Duration::from_secs(2),
+        "took {took:?}"
+    );
+    let count = |sql: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(
+        count("SELECT COUNT(*) FROM outbox WHERE state = 'sent'").await,
+        1
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM outbox WHERE attempts = 1 AND state = 'pending'").await,
+        1
+    );
+    assert_eq!(
+        count("SELECT COUNT(*) FROM outbox WHERE attempts = 0 AND state = 'pending'").await,
+        29
+    );
+}
+
+/// A pass takes at most 10 rows of one channel; the rest stay pending and
+/// untouched for the next pass.
+#[tokio::test]
+async fn per_channel_batch_is_capped() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (pool, _d) = db::tests::test_pool().await;
+    let ch = add_channel(&pool, &server.uri()).await;
+    for _ in 0..15 {
+        add_check_with_down(&pool, vec![ch]).await;
+    }
+    let d = ctx(pool.clone());
+    assert_eq!(d.run_once(t0()).await.unwrap(), 10);
+    let untouched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM outbox WHERE state = 'pending' AND attempts = 0 AND last_error IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(untouched, 5);
+    assert_eq!(d.run_once(t0()).await.unwrap(), 5);
+    assert_eq!(server.received_requests().await.unwrap().len(), 15);
+}

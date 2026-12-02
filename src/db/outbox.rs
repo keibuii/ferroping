@@ -32,9 +32,13 @@ pub struct BadRow {
 ///
 /// The `NOT EXISTS` keeps alerts in order: while an older row for the same
 /// check and channel is pending (even one still waiting for its retry), the
-/// newer one is not picked, so an Up never overtakes the Down it ends. The
-/// subquery walks the `outbox_channel (channel_id, state)` index, which holds
-/// only that channel's pending rows; finished history is never read.
+/// newer one is not picked, so an Up never overtakes the Down it ends.
+///
+/// The subquery starts from the check's own flips (`flips_check_id`) and
+/// then their outbox rows (`outbox_flip`). `CROSS JOIN` fixes that join
+/// order and `INDEXED BY` the index: otherwise SQLite may start from the
+/// channel's rows instead, and a channel with many pending rows (an outage
+/// that took thousands of checks down) makes every candidate read all of them.
 ///
 /// Each row is decoded on its own: one corrupt row comes back as `Err(BadRow)`
 /// and the others stay usable. (Collecting into one `Result` would make a
@@ -57,10 +61,10 @@ pub async fn due(
            JOIN channels ch ON ch.id = o.channel_id
            WHERE o.state = 'pending' AND o.next_attempt_at <= ?
              AND NOT EXISTS (
-               SELECT 1 FROM outbox older
-               JOIN flips older_f ON older_f.id = older.flip_id
-               WHERE older.channel_id = o.channel_id AND older.state = 'pending'
-                 AND older.id < o.id AND older_f.check_id = f.check_id)
+               SELECT 1 FROM flips older_f
+               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
+               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
+                 AND older.state = 'pending' AND older.id < o.id)
            ORDER BY o.next_attempt_at, o.id
            LIMIT ?"#,
         now,
