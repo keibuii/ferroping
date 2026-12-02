@@ -1,0 +1,189 @@
+//! The ping endpoint — the hot path.
+//!
+//! A request here must never wait for the database. The handler:
+//! 1. reserves a slot in the writer queue (or answers `503` if it is full),
+//! 2. updates the check in the in-memory registry,
+//! 3. hands the write event to the reserved slot and answers `OK`.
+//!
+//! Reserving *before* touching the registry guarantees that a rejected ping
+//! leaves no trace, and an accepted one can always be queued.
+//!
+//! Rust concepts shown here: axum extractors (`State`, `Path`, `Query`), building
+//! responses from tuples, and `mpsc::Sender::try_reserve` ("permit") for
+//! backpressure without blocking.
+
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::MethodFilter;
+use axum::routing::on;
+use serde::Deserialize;
+use tokio::sync::mpsc::error::TrySendError;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::http::client_ip::client_ip;
+use crate::metrics::{add, kind_index};
+use crate::model::{PingKind, mask_id};
+use crate::state::PingInput;
+use crate::writer::WriteEvent;
+
+/// Requests larger than this are rejected outright (stored bodies are truncated
+/// much earlier, to `ping_body_limit`).
+pub const MAX_REQUEST_BODY: usize = 1 << 20;
+
+pub fn routes() -> Router<AppState> {
+    let methods = MethodFilter::GET
+        .or(MethodFilter::HEAD)
+        .or(MethodFilter::POST);
+    Router::new()
+        .route("/ping/{id}", on(methods, ping_success))
+        .route("/ping/{id}/{action}", on(methods, ping_action))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PingQuery {
+    rid: Option<String>,
+}
+
+async fn ping_success(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<PingQuery>,
+    req: Request,
+) -> Response {
+    handle(state, &id, PingKind::Success, q.rid, req).await
+}
+
+async fn ping_action(
+    State(state): State<AppState>,
+    Path((id, action)): Path<(String, String)>,
+    Query(q): Query<PingQuery>,
+    req: Request,
+) -> Response {
+    let kind = match action.as_str() {
+        "start" => PingKind::Start,
+        "fail" => PingKind::Fail,
+        "log" => PingKind::Log,
+        code => match code.parse::<u8>() {
+            Ok(c) => PingKind::ExitCode(c),
+            Err(_) => return (StatusCode::BAD_REQUEST, "invalid url format").into_response(),
+        },
+    };
+    handle(state, &id, kind, q.rid, req).await
+}
+
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+/// Keep at most `limit` bytes, cutting on a UTF-8 character boundary.
+pub fn truncate_body(bytes: &[u8], limit: usize) -> String {
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().min(limit.saturating_add(4))]);
+    if text.len() <= limit {
+        return text.into_owned();
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn header_string(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.chars().take(200).collect())
+}
+
+async fn handle(
+    state: AppState,
+    id: &str,
+    kind: PingKind,
+    rid: Option<String>,
+    req: Request,
+) -> Response {
+    let Ok(id) = id.parse::<Uuid>() else {
+        add(&state.metrics.pings_unknown_total, 1);
+        return not_found();
+    };
+    // Cheap existence check first, so unknown ids never cost a queue slot.
+    if !state.registry.contains(&id) {
+        add(&state.metrics.pings_unknown_total, 1);
+        return not_found();
+    }
+
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
+        Ok(b) => b,
+        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "payload too large").into_response(),
+    };
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+
+    // 1. Backpressure: get a guaranteed slot in the writer queue, or give up.
+    let permit = match state.writer_tx.try_reserve() {
+        Ok(p) => p,
+        Err(TrySendError::Full(())) => {
+            add(&state.metrics.pings_rejected_total, 1);
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "1")],
+                "busy, retry later",
+            )
+                .into_response();
+        }
+        Err(TrySendError::Closed(())) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "shutting down").into_response();
+        }
+    };
+
+    let input = PingInput {
+        kind,
+        rid: rid.map(|r| r.chars().take(100).collect()),
+        at: state.clock.now(),
+        method: parts.method.to_string(),
+        remote_addr: client_ip(peer, &parts.headers, &state.cfg.trusted_proxies),
+        user_agent: header_string(&parts.headers, header::USER_AGENT),
+        body: truncate_body(&bytes, state.cfg.ping_body_limit),
+    };
+
+    // 2. Update in-memory state (the check may have been deleted meanwhile).
+    let Some(outcome) = state.registry.apply_ping(&id, input) else {
+        add(&state.metrics.pings_unknown_total, 1);
+        return not_found();
+    };
+    add(&state.metrics.pings_by_kind[kind_index(kind)], 1);
+    if let Some(flip) = &outcome.flip {
+        tracing::info!(check = %mask_id(&id), from = %flip.from, to = %flip.to, reason = %flip.reason, "status changed");
+    }
+    if let Some(at) = outcome.reschedule {
+        state.scheduler.schedule(id, at);
+    }
+
+    // 3. Queue the write; never blocks thanks to the permit.
+    permit.send(WriteEvent::Ping {
+        record: outcome.record,
+        snapshot: outcome.snapshot,
+        flip: outcome.flip,
+    });
+    (StatusCode::OK, "OK").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_body;
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate_body("héllo".as_bytes(), 2), "h");
+        assert_eq!(truncate_body(b"hello", 10), "hello");
+        assert_eq!(truncate_body(b"hello", 0), "");
+    }
+}

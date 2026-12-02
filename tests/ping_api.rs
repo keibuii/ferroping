@@ -1,0 +1,223 @@
+mod common;
+
+use std::time::Duration;
+
+use common::{TestApp, eventually};
+use ferroping::app::WriterMode;
+use ferroping::model::Status;
+
+const T: Duration = Duration::from_secs(3);
+
+#[tokio::test]
+async fn success_ping_returns_ok_and_marks_up() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{id}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "OK");
+    assert_eq!(app.state.registry.get(&id).unwrap().status, Status::Up);
+    eventually(T, || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    let row: (String, i64) = sqlx::query_as("SELECT status, n_pings FROM checks")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(row, ("up".to_string(), 1));
+}
+
+#[tokio::test]
+async fn all_variants_route_correctly() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    for suffix in ["/start", "/fail", "/log", "/0", "/7?rid=x"] {
+        let res = app
+            .client
+            .get(app.url(&format!("/ping/{id}{suffix}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200, "{suffix}");
+    }
+    eventually(T, || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 5
+    })
+    .await;
+    let rows: Vec<(String, Option<i64>, Option<String>)> =
+        sqlx::query_as("SELECT kind, exit_code, rid FROM pings ORDER BY id")
+            .fetch_all(&app.state.pool)
+            .await
+            .unwrap();
+    let kinds: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(kinds, ["start", "fail", "log", "exit_code", "exit_code"]);
+    assert_eq!(rows[3].1, Some(0));
+    assert_eq!(rows[4].1, Some(7));
+    assert_eq!(rows[4].2.as_deref(), Some("x"));
+}
+
+#[tokio::test]
+async fn head_and_post_are_accepted() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    let url = app.url(&format!("/ping/{id}"));
+    assert_eq!(app.client.head(&url).send().await.unwrap().status(), 200);
+    assert_eq!(
+        app.client
+            .post(&url)
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(app.state.registry.get(&id).unwrap().n_pings, 2);
+}
+
+#[tokio::test]
+async fn post_body_is_stored_truncated() {
+    let app = TestApp::spawn(|c| c.ping_body_limit = 16).await;
+    let id = app.create_check(60, 10).await;
+    let body = "é".repeat(50); // 100 bytes, multi-byte chars
+    app.client
+        .post(app.url(&format!("/ping/{id}/log")))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    eventually(T, || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    let stored: String = sqlx::query_scalar("SELECT body FROM pings")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 16);
+    assert_eq!(stored, "é".repeat(8));
+}
+
+#[tokio::test]
+async fn unknown_and_garbage_ids_are_404() {
+    let app = TestApp::spawn(|_| {}).await;
+    for path in [
+        format!("/ping/{}", uuid::Uuid::new_v4()),
+        "/ping/not-a-uuid".to_string(),
+    ] {
+        let res = app.client.get(app.url(&path)).send().await.unwrap();
+        assert_eq!(res.status(), 404, "{path}");
+        assert_eq!(res.text().await.unwrap(), "not found");
+    }
+}
+
+#[tokio::test]
+async fn bad_action_is_400() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    for suffix in ["/256", "/-1", "/explode"] {
+        let res = app
+            .client
+            .get(app.url(&format!("/ping/{id}{suffix}")))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400, "{suffix}");
+    }
+    assert_eq!(app.state.registry.get(&id).unwrap().n_pings, 0);
+}
+
+#[tokio::test]
+async fn body_over_1mib_is_413() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    let res = app
+        .client
+        .post(app.url(&format!("/ping/{id}")))
+        .body(vec![b'a'; (1 << 20) + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 413);
+}
+
+#[tokio::test]
+async fn xff_from_untrusted_peer_is_ignored() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    app.client
+        .get(app.url(&format!("/ping/{id}")))
+        .header("X-Forwarded-For", "1.2.3.4")
+        .send()
+        .await
+        .unwrap();
+    eventually(T, || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    let ip: String = sqlx::query_scalar("SELECT remote_addr FROM pings")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(ip, "127.0.0.1");
+}
+
+#[tokio::test]
+async fn xff_from_trusted_peer_is_used() {
+    let app = TestApp::spawn(|c| c.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()]).await;
+    let id = app.create_check(60, 10).await;
+    app.client
+        .get(app.url(&format!("/ping/{id}")))
+        .header("X-Forwarded-For", "1.2.3.4")
+        .header("User-Agent", "cron/1.0")
+        .send()
+        .await
+        .unwrap();
+    eventually(T, || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    let row: (String, String) = sqlx::query_as("SELECT remote_addr, user_agent FROM pings")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(row, ("1.2.3.4".to_string(), "cron/1.0".to_string()));
+}
+
+#[tokio::test]
+async fn full_queue_returns_503_and_does_not_mutate_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::spawn_in(dir, WriterMode::Paused, |c| c.writer_queue_capacity = 1).await;
+    let id = app.create_check(60, 10).await;
+    let url = app.url(&format!("/ping/{id}"));
+    assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
+    let res = app.client.get(&url).send().await.unwrap();
+    assert_eq!(res.status(), 503);
+    assert_eq!(res.headers()["retry-after"], "1");
+    assert_eq!(app.state.registry.get(&id).unwrap().n_pings, 1);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_flushes_queued_pings() {
+    let app = TestApp::spawn(|c| c.writer_flush_ms = 60_000).await;
+    let id = app.create_check(60, 10).await;
+    for _ in 0..200 {
+        app.client
+            .get(app.url(&format!("/ping/{id}")))
+            .send()
+            .await
+            .unwrap();
+    }
+    let pool = app.state.pool.clone();
+    app.shutdown().await;
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 200);
+}

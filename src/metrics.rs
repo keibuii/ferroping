@@ -8,12 +8,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// All counters of one ferroping process.
 #[derive(Debug, Default)]
 pub struct Metrics {
+    /// Accepted pings, indexed by `kind_index`.
+    pub pings_by_kind: [AtomicU64; 5],
+    pub pings_unknown_total: AtomicU64,
+    pub pings_rejected_total: AtomicU64,
     pub writer_batches_total: AtomicU64,
     pub writer_events_total: AtomicU64,
     pub writer_errors_total: AtomicU64,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
 }
+
+/// Index of a ping kind in `Metrics::pings_by_kind`.
+pub fn kind_index(kind: crate::model::PingKind) -> usize {
+    use crate::model::PingKind::*;
+    match kind {
+        Success => 0,
+        Start => 1,
+        Fail => 2,
+        Log => 3,
+        ExitCode(_) => 4,
+    }
+}
+
+/// Label values matching `kind_index`.
+pub const KIND_LABELS: [&str; 5] = ["success", "start", "fail", "log", "exit_code"];
 
 /// Increment a counter by `n`.
 pub fn add(counter: &AtomicU64, n: u64) {
