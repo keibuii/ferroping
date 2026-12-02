@@ -1,0 +1,38 @@
+# ferroping configuration. Every key can also be set as an environment variable:
+# FERROPING_<KEY IN CAPITALS>, e.g. FERROPING_ADMIN_PASSWORD.
+# Pass this file with `ferroping --config ferroping.toml`.
+
+# Where to accept connections: "host:port" or "unix:/path/to.sock".
+listen = "127.0.0.1:8000"
+# Public URL people and cron jobs use; ping URLs are built from it.
+base_url = "https://ping.example.com"
+data_dir = "/var/lib/ferroping"
+
+# Dashboard login. Leave unset to disable the dashboard.
+# admin_password = "change-me"
+# REST API bearer token. Leave unset to disable /api/v1.
+# api_key = "a-long-random-string"
+# Base64, at least 64 bytes. If unset, a key is created in data_dir/secret.key.
+# secret_key = ""
+
+# Behind a reverse proxy: which proxies may set X-Forwarded-For.
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+# --- Standalone HTTPS (pick one, or neither when behind a proxy) ---
+# Your own certificate files:
+# tls_cert = "/etc/ferroping/cert.pem"
+# tls_key = "/etc/ferroping/key.pem"
+# Or automatic Let's Encrypt (needs port 443 reachable from the internet):
+# listen = "0.0.0.0:443"
+# acme_domains = ["ping.example.com"]
+# acme_email = "you@example.com"
+# acme_staging = false
+# Redirect plain HTTP to HTTPS:
+# http_redirect_listen = "0.0.0.0:80"
+
+# History kept per check.
+pings_kept_per_check = 100
+flips_kept_per_check = 100
+
+metrics_enabled = true
+log_format = "pretty"   # or "json"

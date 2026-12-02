@@ -1,0 +1,8 @@
+ping.example.com {
+	# Ping traffic is high volume and dull; keep it out of the access log.
+	@ping path /ping/*
+	log_skip @ping
+	log
+
+	reverse_proxy ferroping:8000
+}

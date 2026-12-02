@@ -1,0 +1,16 @@
+# Used by the release workflow: packs a binary that CI already built.
+FROM alpine:3 AS certs
+RUN apk add --no-cache ca-certificates && mkdir -p /out/data
+
+FROM scratch
+ARG TARGETARCH
+COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY dist/${TARGETARCH}/ferroping /ferroping
+COPY --from=certs --chown=65532:65532 /out/data /data
+USER 65532:65532
+ENV FERROPING_LISTEN=0.0.0.0:8000 \
+    FERROPING_DATA_DIR=/data \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+VOLUME /data
+EXPOSE 8000
+ENTRYPOINT ["/ferroping"]

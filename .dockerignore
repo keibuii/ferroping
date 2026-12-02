@@ -1,0 +1,9 @@
+target
+data
+*.db
+*.db-*
+.env
+.git
+.superpowers
+bench/target
+rust-toolchain.toml

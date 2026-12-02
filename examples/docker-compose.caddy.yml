@@ -1,0 +1,23 @@
+# Behind Caddy: Caddy terminates HTTPS, ferroping speaks plain HTTP inside the network.
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+  ferroping:
+    image: ghcr.io/keibuii/ferroping:latest
+    restart: unless-stopped
+    environment:
+      FERROPING_BASE_URL: "https://ping.example.com"
+      FERROPING_ADMIN_PASSWORD: "change-me"
+      # Caddy's address inside the compose network may set X-Forwarded-For.
+      FERROPING_TRUSTED_PROXIES: "172.16.0.0/12"
+    volumes:
+      - ferroping-data:/data
+
+volumes:
+  caddy-data:
+  ferroping-data:
