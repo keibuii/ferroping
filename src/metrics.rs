@@ -45,6 +45,8 @@ pub struct Metrics {
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
     pub notifications_sent_total: AtomicU64,
+    /// Failed or rate-limited sends that were scheduled for another try.
+    pub notifications_retried_total: AtomicU64,
     /// Notifications that failed permanently (after all retries).
     pub notifications_failed_total: AtomicU64,
     /// Check rows that could not be loaded at startup (a gauge, set once).

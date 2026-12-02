@@ -248,8 +248,22 @@ Then link it to checks and press **Test**.
 | `webhook` | `{"url": "https://example.com/hook"}`: receives a JSON POST |
 
 Each alert includes the check name, its new status, the last ping time, and a
-link to the dashboard. A failed delivery is retried with exponential backoff,
-up to 5 attempts. It then counts as failed in the logs and in `/metrics`.
+link to the dashboard. Delivery works like this:
+
+- **Retried for about a day.** A failed delivery is retried with exponential
+  backoff (10 s, 30 s, 90 s, … then once an hour), for about a day (30
+  attempts). After that it counts as failed in the logs and in `/metrics`.
+- **Rate limits are respected.** When a channel answers `429 Too Many
+  Requests`, ferroping waits as long as its `Retry-After` says (at most one
+  hour; Telegram's `retry_after` is read too) and the wait does not use up an
+  attempt. An alert that is still rate limited after about a day is given up.
+- **Down before Up.** For each check and channel, alerts go out in order: an
+  Up is never sent before the Down it ends, even while that Down is waiting
+  to be retried.
+- **One at a time per channel.** Alerts to the same channel are sent one after
+  another, so a burst does not trip its rate limit. Different channels are
+  sent in parallel, and a channel that is down or slow does not hold up the
+  others.
 
 A `webhook` channel receives this JSON (`event` is `"test"` for the **Test**
 button):

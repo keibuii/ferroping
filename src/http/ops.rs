@@ -129,6 +129,12 @@ pub async fn render(state: &AppState) -> String {
     );
     counter(
         &mut out,
+        "ferroping_notifications_retried_total",
+        "Failed or rate-limited sends scheduled for another try.",
+        load(&m.notifications_retried_total),
+    );
+    counter(
+        &mut out,
         "ferroping_notifications_failed_total",
         "Notifications that failed after all retries.",
         load(&m.notifications_failed_total),

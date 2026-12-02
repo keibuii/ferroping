@@ -1,8 +1,9 @@
 //! The dispatcher task: delivers rows of the `outbox` table.
 //!
 //! It wakes up when the writer commits new outbox rows (`Notify`) or when the
-//! next retry is due, sends every due row (several at once), and records the result. Failed sends
-//! are retried with exponential backoff (10 s, 30 s, 90 s, 270 s); after 5
+//! next retry is due, sends every due row (several at once), and records the
+//! result. Failed sends are retried with exponential backoff (10 s, 30 s,
+//! 90 s, … capped at one hour), for about a day: after `MAX_ATTEMPTS` (30)
 //! attempts the row is marked `failed`. Because rows live in SQLite, pending
 //! notifications survive restarts.
 //!
@@ -40,7 +41,9 @@ use crate::clock::Clock;
 use crate::db::{DbResult, outbox};
 use crate::metrics::{Metrics, add};
 
-pub const MAX_ATTEMPTS: i64 = 5;
+/// Failed sends before a row is given up on. With [`backoff`] that is about a
+/// day of retrying, so an endpoint that is down overnight still gets the alert.
+pub const MAX_ATTEMPTS: i64 = 30;
 /// (Shorter in unit tests, which wait for it in real time.)
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 const BATCH: u32 = 100;
@@ -56,12 +59,19 @@ const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(3600);
 /// spends no attempt, so without a floor it could be retried in a tight loop.
 const MIN_RATE_LIMIT_WAIT: Duration = Duration::from_secs(1);
 
-/// Wait before the next attempt after `attempts` failures: 10 s × 3^(attempts − 1).
+/// Longest wait between two attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
+
+/// Wait before the next attempt after `attempts` failures:
+/// 10 s × 3^(attempts − 1), at most an hour (10 s, 30 s, 90 s, 270 s, 810 s,
+/// 2430 s, then 3600 s each time).
 pub fn backoff(attempts: i64) -> Duration {
+    // The exponent is clamped first: 3^7 × 10 s is already past the cap, and
+    // an unclamped `pow` would overflow for a large count.
     let exp = u32::try_from(attempts.saturating_sub(1))
         .unwrap_or(0)
-        .min(10);
-    Duration::from_secs(10 * 3u64.pow(exp))
+        .min(7);
+    Duration::from_secs(10 * 3u64.pow(exp)).min(MAX_BACKOFF)
 }
 
 /// One channel's queue within one pass of `run_once`.
@@ -231,6 +241,7 @@ impl Dispatcher {
                     now,
                 )
                 .await?;
+                add(&self.metrics.notifications_retried_total, 1);
                 tracing::warn!(channel = %item.channel.name, wait_secs = wait.as_secs(), "notification rate limited, will retry");
             }
             Ok(()) => {
@@ -247,6 +258,7 @@ impl Dispatcher {
                 let next = now + chrono::Duration::from_std(backoff(attempts)).unwrap_or_default();
                 outbox::mark_retry(&self.pool, item.id, attempts, next, &e.to_string(), now)
                     .await?;
+                add(&self.metrics.notifications_retried_total, 1);
                 tracing::warn!(channel = %item.channel.name, error = %e, attempts, "notification failed, will retry");
             }
         }

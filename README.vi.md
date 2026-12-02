@@ -247,8 +247,22 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 | `webhook` | `{"url": "https://example.com/hook"}`: nhận một POST JSON |
 
 Mỗi cảnh báo gồm tên check, trạng thái mới, thời điểm ping cuối và link tới
-dashboard. Gửi lỗi thì được thử lại với backoff tăng dần, tối đa 5 lần. Sau đó
-cảnh báo được tính là thất bại trong log và trong `/metrics`.
+dashboard. Cách gửi cảnh báo:
+
+- **Thử lại trong khoảng một ngày.** Gửi lỗi thì được thử lại với backoff tăng
+  dần (10 s, 30 s, 90 s, … rồi mỗi giờ một lần), trong khoảng một ngày (30
+  lần). Sau đó cảnh báo được tính là thất bại trong log và trong `/metrics`.
+- **Tôn trọng giới hạn tốc độ.** Khi một kênh trả `429 Too Many Requests`,
+  ferroping chờ đúng thời gian trong `Retry-After` (tối đa một giờ; đọc cả
+  `retry_after` của Telegram) và lần chờ này không tính vào số lần thử. Cảnh
+  báo vẫn bị giới hạn sau khoảng một ngày thì bị bỏ.
+- **Down trước Up.** Với mỗi check và kênh, cảnh báo được gửi theo thứ tự: Up
+  không bao giờ được gửi trước Down mà nó kết thúc, kể cả khi Down đó đang chờ
+  thử lại.
+- **Mỗi kênh gửi từng cái một.** Cảnh báo tới cùng một kênh được gửi lần lượt,
+  để một loạt cảnh báo dồn dập không chạm giới hạn tốc độ của kênh. Các kênh
+  khác nhau được gửi song song, và một kênh hỏng hay chậm không làm chậm các
+  kênh còn lại.
 
 Kênh `webhook` nhận JSON dưới đây (`event` là `"test"` khi bấm nút **Test**):
 

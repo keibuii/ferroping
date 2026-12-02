@@ -314,7 +314,7 @@ async fn bad_row_is_failed_and_others_are_sent() {
 
 /// The backoff counts from when a send *finished*. A batch can take a while
 /// (16 sends at a time, each up to 10 s), and counting from the batch start
-/// made late rows due again at once: their 5 attempts were spent in minutes,
+/// made late rows due again at once: their attempts were spent in minutes,
 /// and the alert was given up on far too early.
 #[tokio::test]
 async fn retry_backoff_starts_when_the_send_finished() {
@@ -331,18 +331,22 @@ async fn retry_backoff_starts_when_the_send_finished() {
     assert_eq!(next, db::ts(finished + Duration::seconds(10)));
 }
 
+/// A failing endpoint is retried on the schedule 10 s, 30 s, 90 s, 270 s,
+/// 810 s, 2430 s, then every hour, and given up on after 30 attempts: about
+/// a day, so an endpoint that is down overnight still gets the alert.
 #[tokio::test]
 async fn dispatcher_retries_with_backoff_then_fails() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(500))
-        .expect(5)
+        .expect(30)
         .mount(&server)
         .await;
     let (pool, _d, id) = outbox_fixture(server.uri()).await;
     let d = ctx(pool.clone());
     let mut now = t0();
-    for (attempt, wait) in [(1, 10), (2, 30), (3, 90), (4, 270)] {
+    let schedule = [10, 30, 90, 270, 810, 2430].into_iter().chain([3600; 23]);
+    for (attempt, wait) in (1..).zip(schedule) {
         d.run_once(now).await.unwrap();
         let (state, attempts, next) = row(&pool, id).await;
         assert_eq!((state.as_str(), attempts), ("pending", attempt));
@@ -356,7 +360,20 @@ async fn dispatcher_retries_with_backoff_then_fails() {
     }
     d.run_once(now).await.unwrap();
     let (state, attempts, _) = row(&pool, id).await;
-    assert_eq!((state.as_str(), attempts), ("failed", 5));
+    assert_eq!((state.as_str(), attempts), ("failed", 30));
+    let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(load(&d.metrics.notifications_retried_total), 29);
+    assert_eq!(load(&d.metrics.notifications_failed_total), 1);
+}
+
+#[test]
+fn backoff_is_capped_at_one_hour() {
+    let secs = |n| dispatcher::backoff(n).as_secs();
+    assert_eq!(secs(6), 2430);
+    assert_eq!(secs(7), 3600, "10 s × 3^6 = 7290 s is cut to an hour");
+    assert_eq!(secs(29), 3600);
+    assert_eq!(secs(1000), 3600, "no overflow on a huge count");
+    assert_eq!(dispatcher::MAX_ATTEMPTS, 30);
 }
 
 /// A channel and a webhook URL for the pacing and ordering tests.
