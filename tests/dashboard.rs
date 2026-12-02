@@ -352,3 +352,104 @@ async fn login_lockout_renders_page_with_429() {
     assert!(body.contains("Too many attempts, try again in 15 minutes"));
     assert!(body.contains("<form"));
 }
+
+async fn redirects_to_login(app: &TestApp, cookie: &str) -> bool {
+    let res = app
+        .client
+        .get(app.url("/"))
+        .header(COOKIE, cookie)
+        .send()
+        .await
+        .unwrap();
+    res.status() == 303 && res.headers()[LOCATION] == "/login"
+}
+
+#[tokio::test]
+async fn logout_revokes_other_sessions() {
+    let app = TestApp::spawn(|_| {}).await;
+    let a = login(&app).await;
+    let b = login(&app).await;
+    assert!(!redirects_to_login(&app, &a).await);
+    assert!(!redirects_to_login(&app, &b).await);
+    let res = app
+        .client
+        .post(app.url("/logout"))
+        .header(COOKIE, &a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    assert!(redirects_to_login(&app, &a).await);
+    assert!(redirects_to_login(&app, &b).await, "other session revoked");
+}
+
+#[tokio::test]
+async fn logout_revocation_survives_restart() {
+    let app = TestApp::spawn(|_| {}).await;
+    let a = login(&app).await;
+    let key = std::fs::read(app.dir.path().join("secret.key")).unwrap();
+    app.client
+        .post(app.url("/logout"))
+        .header(COOKIE, &a)
+        .send()
+        .await
+        .unwrap();
+    let dir = app.shutdown().await;
+    assert_eq!(key, std::fs::read(dir.path().join("secret.key")).unwrap());
+    let app = TestApp::spawn_in(dir, ferroping::app::WriterMode::Normal, |_| {}).await;
+    assert!(redirects_to_login(&app, &a).await);
+}
+
+#[tokio::test]
+async fn password_change_revokes_sessions() {
+    let app = TestApp::spawn(|_| {}).await;
+    let old = login(&app).await;
+    assert!(!redirects_to_login(&app, &old).await);
+    let dir = app.shutdown().await;
+    let app = TestApp::spawn_in(dir, ferroping::app::WriterMode::Normal, |c| {
+        c.admin_password = Some("new-pass".into())
+    })
+    .await;
+    assert!(redirects_to_login(&app, &old).await);
+}
+
+#[tokio::test]
+async fn cross_origin_post_is_refused() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let id = api_create(&app, "victim").await;
+    let del = |origin: Option<String>, fetch_site: Option<&'static str>| {
+        let mut req = app
+            .client
+            .post(app.url(&format!("/checks/{id}/delete")))
+            .header(COOKIE, &cookie);
+        if let Some(o) = origin {
+            req = req.header("Origin", o);
+        }
+        if let Some(s) = fetch_site {
+            req = req.header("Sec-Fetch-Site", s);
+        }
+        req.send()
+    };
+    let res = del(Some("https://evil.example".into()), None)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    assert_eq!(res.text().await.unwrap(), "cross-site request refused");
+    let res = del(None, Some("cross-site")).await.unwrap();
+    assert_eq!(res.status(), 403);
+    assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 1);
+    // A cross-origin login form is refused too.
+    let res = app
+        .client
+        .post(app.url("/login"))
+        .header("Origin", "https://evil.example")
+        .form(&[("password", "admin-pass")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let res = del(Some(app.base.clone()), None).await.unwrap();
+    assert_eq!(res.status(), 303);
+    assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 0);
+}

@@ -12,6 +12,7 @@ pub mod channels;
 pub mod checks;
 pub mod outbox;
 pub mod pings;
+pub mod settings;
 
 use std::path::Path;
 use std::str::FromStr;

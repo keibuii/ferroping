@@ -1,23 +1,33 @@
 //! Dashboard login: one admin password, a private (encrypted + authenticated)
-//! session cookie holding the session's expiry time.
+//! session cookie holding the session's expiry, the session epoch and a
+//! fingerprint of the admin password. Logout bumps the epoch and a password
+//! change alters the fingerprint, so either revokes old cookies.
 //!
-//! Rust concepts shown here: implementing an axum extractor (`FromRequestParts`)
+//! Rust concepts shown here: an `AtomicU64` shared through an `Arc` (a lock-free
+//! counter read on every request), middleware as a plain `async fn`, and implementing an axum extractor (`FromRequestParts`)
 //! so a handler that takes `Session` simply cannot run for logged-out users.
 
 use std::path::Path;
 
-use axum::extract::{FromRef, FromRequestParts};
+use std::sync::atomic::Ordering;
+
+use axum::extract::{FromRef, FromRequestParts, Request, State};
 use axum::http::request::Parts;
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum_extra::extract::PrivateCookieJar;
 use axum_extra::extract::cookie::{Cookie, Key, SameSite};
 use base64::Engine;
+use sha2::{Digest, Sha256};
 
 use crate::app::AppState;
 use crate::config::Config;
 
 pub const COOKIE_NAME: &str = "ferroping_session";
 const SESSION_DAYS: i64 = 7;
+/// Key of the session epoch in the `settings` table.
+pub const EPOCH_KEY: &str = "session_epoch";
 
 impl FromRef<AppState> for Key {
     fn from_ref(state: &AppState) -> Key {
@@ -80,10 +90,22 @@ pub fn password_ok(cfg: &Config, given: &str) -> bool {
     }
 }
 
+/// First 16 hex characters of SHA-256(admin password): changing the password
+/// changes this, which invalidates every cookie signed under the old one.
+fn password_fingerprint(cfg: &Config) -> String {
+    let digest = Sha256::digest(cfg.admin_password.as_deref().unwrap_or("").as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Add a fresh session cookie to the jar.
 pub fn start_session(state: &AppState, jar: PrivateCookieJar) -> PrivateCookieJar {
     let expires = state.clock.now().timestamp() + SESSION_DAYS * 86_400;
-    let cookie = Cookie::build((COOKIE_NAME, expires.to_string()))
+    let value = format!(
+        "{expires}.{}.{}",
+        state.session_epoch.load(Ordering::SeqCst),
+        password_fingerprint(&state.cfg)
+    );
+    let cookie = Cookie::build((COOKIE_NAME, value))
         .path("/")
         .http_only(true)
         .same_site(SameSite::Lax)
@@ -94,6 +116,81 @@ pub fn start_session(state: &AppState, jar: PrivateCookieJar) -> PrivateCookieJa
 
 pub fn end_session(jar: PrivateCookieJar) -> PrivateCookieJar {
     jar.remove(Cookie::build(COOKIE_NAME).path("/").build())
+}
+
+/// Revoke every session: bump the epoch in memory and in the database. Callers
+/// hold `config_lock`, so two logouts cannot write the stored value backwards.
+pub async fn revoke_all_sessions(state: &AppState) -> crate::db::DbResult<()> {
+    let _guard = state.config_lock.lock().await;
+    let next = state.session_epoch.load(Ordering::SeqCst) + 1;
+    crate::db::settings::set_u64(&state.pool, EPOCH_KEY, next).await?;
+    state.session_epoch.store(next, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Does this cookie value (`expires.epoch.fp`) belong to a live session?
+fn session_valid(value: &str, state: &AppState) -> bool {
+    let mut parts = value.split('.');
+    let (Some(exp), Some(epoch), Some(fp), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    exp.parse::<i64>()
+        .is_ok_and(|e| e > state.clock.now().timestamp())
+        && epoch
+            .parse::<u64>()
+            .is_ok_and(|e| e == state.session_epoch.load(Ordering::SeqCst))
+        && crate::http::rate_limit::secrets_match(fp, &password_fingerprint(&state.cfg))
+}
+
+/// `scheme://host:port` with the scheme's default port made explicit, so
+/// `https://a.example` and `https://a.example:443` compare equal.
+fn normalize_origin(s: &str) -> Option<String> {
+    let (scheme, rest) = s.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    let host_port = host_port.to_ascii_lowercase();
+    let has_port = match host_port.rsplit_once(':') {
+        Some((_, p)) => !p.contains(']') && !p.is_empty(),
+        None => false,
+    };
+    if has_port {
+        return Some(format!("{scheme}://{host_port}"));
+    }
+    let port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    Some(format!("{scheme}://{host_port}:{port}"))
+}
+
+/// Refuse cross-site form posts (CSRF). `SameSite=Lax` already helps; this is
+/// the second layer. Non-browser clients send neither header and pass.
+pub async fn require_same_origin(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let h = req.headers();
+    let ok = match h.get(header::ORIGIN).map(|v| v.to_str().ok()) {
+        Some(Some(origin)) => normalize_origin(origin)
+            .is_some_and(|o| Some(o) == normalize_origin(&state.cfg.base_url)),
+        Some(None) => false,
+        None => match h.get("sec-fetch-site").map(|v| v.to_str().ok()) {
+            None => true,
+            Some(v) => matches!(v, Some("same-origin" | "none")),
+        },
+    };
+    if ok {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "cross-site request refused").into_response()
+    }
 }
 
 /// Proof that the request comes from a logged-in admin.
@@ -110,12 +207,26 @@ impl FromRequestParts<AppState> for Session {
         let Ok(jar) = PrivateCookieJar::<Key>::from_request_parts(parts, state).await;
         let valid = jar
             .get(COOKIE_NAME)
-            .and_then(|c| c.value().parse::<i64>().ok())
-            .is_some_and(|exp| exp > state.clock.now().timestamp());
+            .is_some_and(|c| session_valid(c.value(), state));
         if valid && state.cfg.admin_password.is_some() {
             Ok(Session)
         } else {
             Err(Redirect::to("/login").into_response())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_origin;
+
+    #[test]
+    fn origins_compare_by_scheme_host_and_port() {
+        let n = |s| normalize_origin(s);
+        assert_eq!(n("https://A.example"), n("https://a.example:443/"));
+        assert_eq!(n("http://a.example"), n("http://a.example:80"));
+        assert_ne!(n("http://a.example"), n("https://a.example"));
+        assert_ne!(n("http://a.example:8000"), n("http://a.example"));
+        assert_eq!(n("null"), None);
     }
 }

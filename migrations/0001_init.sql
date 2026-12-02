@@ -126,3 +126,10 @@ CREATE INDEX outbox_flip ON outbox(flip_id);
 CREATE INDEX outbox_channel_due ON outbox(channel_id, state, next_attempt_at);
 -- For retention: finished rows are deleted by (state, updated_at).
 CREATE INDEX outbox_done ON outbox(state, updated_at);
+
+-- Small server-wide values that are not per-check config (e.g. the session
+-- epoch: bumping it at logout revokes every dashboard session).
+CREATE TABLE settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

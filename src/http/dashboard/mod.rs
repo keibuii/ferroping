@@ -39,22 +39,33 @@ use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::model::{Check, Schedule, Status};
 use crate::schedule;
 
-pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/login", get(login_page).post(login))
+pub fn routes(state: AppState) -> Router<AppState> {
+    // Every state-changing route (POST) goes through the same-origin check; the
+    // login form too, since login CSRF is a real attack.
+    let posts = Router::new()
+        .route("/login", post(login))
         .route("/logout", post(logout))
+        .route("/checks", post(create_check_form))
+        .route("/checks/{id}", post(update_check_form))
+        .route("/checks/{id}/pause", post(pause_form))
+        .route("/checks/{id}/delete", post(delete_form))
+        .route("/channels", post(create_channel_form))
+        .route("/channels/{id}/delete", post(delete_channel_form))
+        .route("/channels/{id}/test", post(test_channel_form))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            auth::require_same_origin,
+        ));
+    Router::new()
+        .merge(posts)
+        .route("/login", get(login_page))
         .route("/", get(index))
         .route("/partials/checks", get(checks_partial))
         .route("/checks/new", get(new_check_page))
-        .route("/checks", post(create_check_form))
-        .route("/checks/{id}", get(check_page).post(update_check_form))
+        .route("/checks/{id}", get(check_page))
         .route("/checks/{id}/edit", get(edit_check_page))
-        .route("/checks/{id}/pause", post(pause_form))
-        .route("/checks/{id}/delete", post(delete_form))
-        .route("/channels", get(channels_page).post(create_channel_form))
+        .route("/channels", get(channels_page))
         .route("/channels/new", get(new_channel_page))
-        .route("/channels/{id}/delete", post(delete_channel_form))
-        .route("/channels/{id}/test", post(test_channel_form))
         .route("/static/{file}", get(static_file))
 }
 
@@ -215,7 +226,12 @@ async fn login(
     }
 }
 
-async fn logout(jar: PrivateCookieJar) -> Response {
+async fn logout(State(state): State<AppState>, jar: PrivateCookieJar) -> Response {
+    // Revokes every session, not just this one: there is a single admin.
+    if let Err(e) = auth::revoke_all_sessions(&state).await {
+        tracing::error!(error = %e, "persisting the session epoch failed");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     (end_session(jar), Redirect::to("/login")).into_response()
 }
 

@@ -17,7 +17,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(ping::routes())
         .merge(api::routes(state.clone()))
-        .merge(dashboard::routes())
+        .merge(dashboard::routes(state.clone()))
         .merge(ops::routes(state.cfg.metrics_enabled))
         .with_state(state)
 }

@@ -50,6 +50,9 @@ pub struct AppState {
     pub config_lock: Arc<tokio::sync::Mutex<()>>,
     /// Wrong dashboard passwords and API keys, per client IP.
     pub auth_failures: Arc<crate::http::rate_limit::FailureLimiter>,
+    /// Bumped at logout; a session cookie is valid only for the epoch it was
+    /// issued in. Persisted in `settings` so a restart does not revive sessions.
+    pub session_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Test hook: `Paused` keeps the writer queue but never drains it.
@@ -230,6 +233,9 @@ pub async fn build_with(
         .build()
         .context("building HTTP client")?;
 
+    let session_epoch = db::settings::get_u64(&pool, crate::http::dashboard::auth::EPOCH_KEY)
+        .await?
+        .unwrap_or(0);
     let cookie_key = crate::http::dashboard::auth::load_or_create_key(&cfg)?;
     let state = AppState {
         cfg: Arc::new(cfg),
@@ -244,6 +250,7 @@ pub async fn build_with(
         cookie_key,
         config_lock: Arc::new(tokio::sync::Mutex::new(())),
         auth_failures: Default::default(),
+        session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(session_epoch)),
     };
     let dispatcher = spawn_dispatcher(
         Dispatcher {
