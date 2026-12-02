@@ -45,7 +45,7 @@ impl From<&Schedule> for ScheduleView {
             Schedule::Period { period } => ScheduleView::Period {
                 period_secs: period.num_seconds(),
             },
-            Schedule::Cron { expr, tz } => ScheduleView::Cron {
+            Schedule::Cron { expr, tz, .. } => ScheduleView::Cron {
                 cron: expr.clone(),
                 tz: tz.name().to_string(),
             },
@@ -53,18 +53,16 @@ impl From<&Schedule> for ScheduleView {
     }
 }
 
-impl TryFrom<ScheduleView> for Schedule {
-    type Error = ApiError;
-    fn try_from(v: ScheduleView) -> Result<Self, ApiError> {
-        Ok(match v {
+impl ScheduleView {
+    /// Validate and build a `Schedule`. `now` is the app clock, so a cron
+    /// that never fires is rejected relative to the same time the app uses.
+    pub fn into_schedule(self, now: DateTime<Utc>) -> Result<Schedule, ApiError> {
+        Ok(match self {
             ScheduleView::Period { period_secs } => {
                 validate_period(period_secs)?;
                 schedule::period_secs(period_secs)
             }
-            ScheduleView::Cron { cron, tz } => {
-                let (expr, tz) = parse_cron(&cron, &tz)?;
-                Schedule::Cron { expr, tz }
-            }
+            ScheduleView::Cron { cron, tz } => parse_cron(&cron, &tz, now)?,
         })
     }
 }
@@ -239,7 +237,7 @@ pub async fn create_check(state: &AppState, input: CreateCheck) -> Result<Check,
         return Err(ping_key_taken());
     }
     let schedule = match input.schedule {
-        Some(v) => Schedule::try_from(v)?,
+        Some(v) => v.into_schedule(state.clock.now())?,
         None => schedule::period_secs(DEFAULT_PERIOD_SECS),
     };
     let mut check = Check::new(
@@ -291,7 +289,7 @@ pub async fn update_check(
         check.tags = clean_tags(t);
     }
     if let Some(s) = input.schedule {
-        check.schedule = Schedule::try_from(s)?;
+        check.schedule = s.into_schedule(state.clock.now())?;
     }
     if let Some(g) = input.grace_secs {
         check.grace = grace(g)?;

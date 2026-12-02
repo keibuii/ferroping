@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::model::{Check, Flip, Status};
-use crate::schedule::{parse_cron, period_secs};
+use crate::schedule::{compile_cron, period_secs};
 
 pub(crate) async fn test_pool() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -84,12 +84,12 @@ async fn checks_roundtrip_period_and_cron() {
     a.description = "nightly backup".into();
     a.tags = vec!["db".into(), "prod".into()];
     a.channel_ids = vec![ch.id];
-    let (expr, tz) = parse_cron("0 9 * * *", "Asia/Ho_Chi_Minh").unwrap();
+    let schedule = compile_cron("0 9 * * *", "Asia/Ho_Chi_Minh").unwrap();
     let b = Check::new(
         Uuid::new_v4(),
         Uuid::new_v4(),
         "report",
-        crate::model::Schedule::Cron { expr, tz },
+        schedule,
         Duration::seconds(0),
         t0(),
     );

@@ -111,6 +111,12 @@ pub async fn render(state: &AppState) -> String {
     );
     counter(
         &mut out,
+        "ferroping_schedule_errors_total",
+        "Cron schedules that could not be evaluated (the check falls back to last ping + grace).",
+        crate::metrics::SCHEDULE_ERRORS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
         "ferroping_notifications_sent_total",
         "Notifications delivered.",
         load(&m.notifications_sent_total),

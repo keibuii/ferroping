@@ -100,7 +100,7 @@ fn until(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
 fn describe_schedule(s: &Schedule) -> String {
     match s {
         Schedule::Period { period } => format!("every {}", human(period.num_seconds())),
-        Schedule::Cron { expr, tz } => format!("cron \"{expr}\" ({})", tz.name()),
+        Schedule::Cron { expr, tz, .. } => format!("cron \"{expr}\" ({})", tz.name()),
     }
 }
 
@@ -380,7 +380,7 @@ impl CheckForm {
                 f.schedule_kind = "period".into();
                 f.period_secs = period.num_seconds().to_string();
             }
-            Schedule::Cron { expr, tz } => {
+            Schedule::Cron { expr, tz, .. } => {
                 f.schedule_kind = "cron".into();
                 f.cron = expr.clone();
                 f.tz = tz.name().to_string();

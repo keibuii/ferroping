@@ -5,6 +5,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Cron evaluations that failed at runtime. A process-wide static because
+/// `schedule::deadline` is a pure function with no `Metrics` handle.
+pub static SCHEDULE_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 /// All counters of one ferroping process.
 #[derive(Debug, Default)]
 pub struct Metrics {

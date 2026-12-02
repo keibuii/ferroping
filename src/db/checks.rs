@@ -5,13 +5,15 @@ use std::collections::HashMap;
 
 use super::{DbError, DbResult, SqlitePool, opt_ts, parse_enum, parse_ts, parse_uuid, ts};
 use crate::model::{ChannelId, Check, CheckId, Schedule};
-use crate::schedule::parse_cron;
+use crate::schedule::compile_cron;
 
 /// Columns derived from a `Schedule`: (kind, period_secs, cron_expr, timezone).
 fn schedule_columns(s: &Schedule) -> (&'static str, Option<i64>, Option<String>, String) {
     match s {
         Schedule::Period { period } => ("period", Some(period.num_seconds()), None, "UTC".into()),
-        Schedule::Cron { expr, tz } => ("cron", None, Some(expr.clone()), tz.name().to_string()),
+        Schedule::Cron { expr, tz, .. } => {
+            ("cron", None, Some(expr.clone()), tz.name().to_string())
+        }
     }
 }
 
@@ -26,8 +28,9 @@ fn schedule_from(
             period: Duration::seconds(p),
         }),
         ("cron", _, Some(expr)) => {
-            let (expr, tz) = parse_cron(&expr, tz).map_err(|e| DbError::Corrupt(e.to_string()))?;
-            Ok(Schedule::Cron { expr, tz })
+            // Syntax and timezone only: a stored schedule that cannot fire
+            // is handled by `deadline`'s fallback, not by refusing to load.
+            compile_cron(&expr, tz).map_err(|e| DbError::Corrupt(e.to_string()))
         }
         _ => Err(DbError::Corrupt(format!("schedule kind {kind}"))),
     }

@@ -4,12 +4,14 @@
 //! makes the trickiest rules easy to unit-test.
 //!
 //! Rust concepts shown here: `Option` combinators (`map`, `min`), `Result` with a
-//! custom error enum (`thiserror`), and pattern matching on enums.
+//! custom error enum (`thiserror`), `unwrap_or_else` to turn an error into a
+//! fallback value, and pattern matching on enums.
 
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Duration, Utc};
-use croner::Cron;
 use croner::parser::{CronParser, Seconds};
 
 use crate::model::{Check, Schedule, Status};
@@ -32,17 +34,31 @@ fn parser() -> CronParser {
     CronParser::builder().seconds(Seconds::Disallowed).build()
 }
 
-/// Validate a cron expression and timezone name.
-pub fn parse_cron(expr: &str, tz: &str) -> Result<(String, chrono_tz::Tz), ScheduleError> {
+/// Parse a cron expression and timezone name into a `Schedule`, once.
+/// Checks syntax and timezone only. Used when loading from the database,
+/// where a stored schedule must still load even if it cannot fire.
+pub fn compile_cron(expr: &str, tz: &str) -> Result<Schedule, ScheduleError> {
     let tz = chrono_tz::Tz::from_str(tz).map_err(|_| ScheduleError::InvalidTimezone(tz.into()))?;
     let cron = parser()
         .parse(expr)
         .map_err(|e| ScheduleError::InvalidCron(format!("{expr}: {e}")))?;
+    Ok(Schedule::Cron {
+        expr: expr.trim().to_string(),
+        tz,
+        cron: Arc::new(cron),
+    })
+}
+
+/// Like `compile_cron`, and also rejects an expression that never runs,
+/// searching from `now`. Used by the API and dashboard for new input. `now`
+/// is a parameter (not `Utc::now()`) so the caller's clock decides.
+pub fn parse_cron(expr: &str, tz: &str, now: DateTime<Utc>) -> Result<Schedule, ScheduleError> {
+    let schedule = compile_cron(expr, tz)?;
     // Parsing alone accepts dates that never occur (30 February): a check
     // with such a schedule would never be due, and so never alert.
-    cron.find_next_occurrence(&chrono::Utc::now().with_timezone(&tz), false)
+    next_expected(&schedule, now)
         .map_err(|_| ScheduleError::InvalidCron(format!("{expr}: this schedule never runs")))?;
-    Ok((expr.trim().to_string(), tz))
+    Ok(schedule)
 }
 
 pub fn validate_period(secs: i64) -> Result<(), ScheduleError> {
@@ -68,10 +84,7 @@ pub fn next_expected(
 ) -> Result<DateTime<Utc>, ScheduleError> {
     match schedule {
         Schedule::Period { period } => Ok(after + *period),
-        Schedule::Cron { expr, tz } => {
-            let cron: Cron = parser()
-                .parse(expr)
-                .map_err(|e| ScheduleError::InvalidCron(e.to_string()))?;
+        Schedule::Cron { tz, cron, .. } => {
             let local = after.with_timezone(tz);
             let next = cron
                 .find_next_occurrence(&local, false)
@@ -101,10 +114,17 @@ pub fn deadline(check: &Check) -> Option<DateTime<Utc>> {
         Status::Down | Status::Paused => None,
         Status::New => running_deadline,
         Status::Up => {
-            let scheduled = check
-                .last_ping_at
-                .and_then(|p| next_expected(&check.schedule, p).ok())
-                .map(|e| e + check.grace);
+            let scheduled = check.last_ping_at.map(|p| {
+                // If the schedule cannot be evaluated, do not silently drop
+                // the deadline (the check would never alert). Count it, log
+                // it, and expire grace after the last ping so it goes DOWN.
+                let expected = next_expected(&check.schedule, p).unwrap_or_else(|e| {
+                    tracing::error!(check = %check.id, error = %e, "cannot evaluate schedule; falling back to last ping + grace");
+                    crate::metrics::SCHEDULE_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    p
+                });
+                expected + check.grace
+            });
             match (scheduled, running_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -175,8 +195,8 @@ mod tests {
 
     #[test]
     fn cron_deadline_uses_timezone() {
-        let (expr, tz) = parse_cron("0 9 * * *", "Asia/Ho_Chi_Minh").unwrap();
-        let mut c = check(Schedule::Cron { expr, tz }, Status::Up);
+        let s = parse_cron("0 9 * * *", "Asia/Ho_Chi_Minh", t(0, 0, 0)).unwrap();
+        let mut c = check(s, Status::Up);
         c.last_ping_at = Some(Utc.with_ymd_and_hms(2026, 12, 2, 1, 30, 0).unwrap());
         assert_eq!(
             deadline(&c),
@@ -186,9 +206,10 @@ mod tests {
 
     #[test]
     fn cron_across_dst_gap_does_not_panic() {
-        let (expr, tz) = parse_cron("30 2 * * *", "America/New_York").unwrap();
+        let s = parse_cron("30 2 * * *", "America/New_York", t(0, 0, 0)).unwrap();
+        let tz = chrono_tz::America::New_York;
         let after = Utc.with_ymd_and_hms(2026, 3, 8, 6, 0, 0).unwrap();
-        let next = next_expected(&Schedule::Cron { expr, tz }, after).unwrap();
+        let next = next_expected(&s, after).unwrap();
         assert!(next > after);
         // 02:30 does not exist on 2026-03-08 in New York: expect the first valid
         // time after the gap (03:00 local) or the next day's 02:30.
@@ -201,9 +222,9 @@ mod tests {
 
     #[test]
     fn next_expected_is_strictly_after() {
-        let (expr, tz) = parse_cron("0 9 * * *", "UTC").unwrap();
+        let s = parse_cron("0 9 * * *", "UTC", t(0, 0, 0)).unwrap();
         let at_nine = Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, 0).unwrap();
-        let next = next_expected(&Schedule::Cron { expr, tz }, at_nine).unwrap();
+        let next = next_expected(&s, at_nine).unwrap();
         assert_eq!(next, at_nine + Duration::days(1));
     }
 
@@ -214,25 +235,28 @@ mod tests {
     fn cron_that_never_fires_is_rejected() {
         for expr in ["0 0 30 2 *", "0 0 31 4 *"] {
             assert!(
-                matches!(parse_cron(expr, "UTC"), Err(ScheduleError::InvalidCron(_))),
+                matches!(
+                    parse_cron(expr, "UTC", t(0, 0, 0)),
+                    Err(ScheduleError::InvalidCron(_))
+                ),
                 "{expr} was accepted"
             );
         }
-        assert!(parse_cron("0 0 29 2 *", "UTC").is_ok());
+        assert!(parse_cron("0 0 29 2 *", "UTC", t(0, 0, 0)).is_ok());
     }
 
     #[test]
     fn invalid_cron_and_tz_are_rejected() {
         assert!(matches!(
-            parse_cron("not a cron", "UTC"),
+            parse_cron("not a cron", "UTC", t(0, 0, 0)),
             Err(ScheduleError::InvalidCron(_))
         ));
         assert!(matches!(
-            parse_cron("* * * * * *", "UTC"),
+            parse_cron("* * * * * *", "UTC", t(0, 0, 0)),
             Err(ScheduleError::InvalidCron(_))
         ));
         assert!(matches!(
-            parse_cron("* * * * *", "Mars/Base"),
+            parse_cron("* * * * *", "Mars/Base", t(0, 0, 0)),
             Err(ScheduleError::InvalidTimezone(_))
         ));
     }
@@ -246,5 +270,40 @@ mod tests {
         assert!(validate_grace(0).is_ok());
         assert!(validate_grace(-1).is_err());
         assert!(validate_grace(31_536_001).is_err());
+    }
+
+    /// `compile_cron` accepts `0 0 30 2 *` (valid syntax) but evaluating it
+    /// fails, which is exactly the case `deadline` must not swallow.
+    #[test]
+    fn cron_failure_falls_back_to_going_down() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let s = compile_cron("0 0 30 2 *", "UTC").unwrap();
+        assert!(next_expected(&s, t(12, 0, 0)).is_err());
+        let mut c = check(s, Status::Up);
+        c.last_ping_at = Some(t(12, 0, 0));
+        // The counter is process-wide and tests run in parallel, so only
+        // assert that it grew.
+        let before = crate::metrics::SCHEDULE_ERRORS_TOTAL.load(Relaxed);
+        assert_eq!(deadline(&c), Some(t(12, 1, 0)));
+        assert!(crate::metrics::SCHEDULE_ERRORS_TOTAL.load(Relaxed) > before);
+    }
+
+    #[test]
+    fn cron_is_parsed_once() {
+        let s = compile_cron("*/5 * * * *", "UTC").unwrap();
+        let mut at = t(12, 0, 0);
+        for _ in 0..1000 {
+            at = next_expected(&s, at).unwrap();
+        }
+        assert_eq!(at, t(12, 0, 0) + Duration::minutes(5 * 1000));
+    }
+
+    #[test]
+    fn schedules_compare_by_expr_and_tz() {
+        let a = compile_cron("0 9 * * *", "UTC").unwrap();
+        assert_eq!(a, compile_cron("0 9 * * *", "UTC").unwrap());
+        assert_ne!(a, compile_cron("0 10 * * *", "UTC").unwrap());
+        assert_ne!(a, compile_cron("0 9 * * *", "Asia/Tokyo").unwrap());
+        assert_ne!(a, period_secs(60));
     }
 }

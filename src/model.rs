@@ -72,12 +72,37 @@ impl FromStr for Status {
 }
 
 /// When a check expects its pings.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Schedule {
     /// Every `period` after the previous ping.
     Period { period: Duration },
-    /// On a 5-field cron expression evaluated in `tz`.
-    Cron { expr: String, tz: chrono_tz::Tz },
+    /// On a 5-field cron expression evaluated in `tz`. `cron` is the parsed
+    /// form of `expr`, built once so evaluating it never re-parses the text.
+    /// The `Arc` makes cloning a check cheap (the parsed tree is shared).
+    Cron {
+        expr: String,
+        tz: chrono_tz::Tz,
+        cron: std::sync::Arc<croner::Cron>,
+    },
+}
+
+/// `croner::Cron` has no `PartialEq`, and `expr` + `tz` already decide what
+/// `cron` is, so two schedules are equal when those two agree.
+impl PartialEq for Schedule {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Schedule::Period { period: a }, Schedule::Period { period: b }) => a == b,
+            (
+                Schedule::Cron {
+                    expr: e1, tz: t1, ..
+                },
+                Schedule::Cron {
+                    expr: e2, tz: t2, ..
+                },
+            ) => e1 == e2 && t1 == t2,
+            _ => false,
+        }
+    }
 }
 
 /// What a ping says.
