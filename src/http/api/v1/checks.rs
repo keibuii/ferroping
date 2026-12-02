@@ -5,16 +5,23 @@
 //! check in URLs and alerts. `ping_key` is the secret in the ping URL; a client
 //! may choose it (to keep a Healthchecks ping URL working) but never the id.
 //!
+//! Listings are paged: `list_page` returns one page in (lowercase name, id)
+//! order plus an opaque cursor for the next one, so neither the API nor the
+//! dashboard ever copies every check.
+//!
 //! Rust concepts shown here: serde derives with `deny_unknown_fields` (a typo,
 //! or a forbidden field such as `id`, is a 400 rather than silently ignored),
-//! and `Result`-returning service functions shared by two front ends.
+//! `Result`-returning service functions shared by two front ends, and taking
+//! an extractor as `Result<Query<T>, QueryRejection>` to shape its error.
 
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -24,13 +31,16 @@ use crate::db;
 use crate::http::error::ApiError;
 use crate::model::{ChannelId, Check, CheckId, Flip, PingKey, Schedule, Status};
 use crate::schedule::{self, parse_cron, validate_grace, validate_period};
-use crate::state::PingRecord;
+use crate::state::{ListFilter, ListKey, PingRecord};
 use crate::writer::WriteEvent;
 
 pub const DEFAULT_PERIOD_SECS: i64 = 86_400;
 pub const DEFAULT_GRACE_SECS: i64 = 3_600;
 const MAX_NAME: usize = 100;
 const MAX_LIST: u32 = 100;
+/// Checks per page of `GET /checks` when `limit` is absent, and its cap.
+pub const DEFAULT_PAGE: usize = 100;
+pub const MAX_PAGE: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
@@ -330,6 +340,44 @@ pub async fn delete_check(state: &AppState, id: CheckId) -> Result<(), ApiError>
     }
 }
 
+/// The opaque cursor for "after this row": base64url of `name\0id`, where
+/// `name` is lowercased (the sort key). Clients must not build it themselves.
+pub fn encode_cursor(key: &ListKey) -> String {
+    URL_SAFE_NO_PAD.encode(format!("{}\0{}", key.0, key.1))
+}
+
+pub fn decode_cursor(s: &str) -> Result<ListKey, ApiError> {
+    let bad = || ApiError::InvalidInput("invalid cursor".into());
+    let bytes = URL_SAFE_NO_PAD.decode(s).map_err(|_| bad())?;
+    let text = String::from_utf8(bytes).map_err(|_| bad())?;
+    // The id never contains NUL, so the last one is the separator even if a
+    // name somehow does.
+    let (name, id) = text.rsplit_once('\0').ok_or_else(bad)?;
+    Ok((name.to_string(), id.parse().map_err(|_| bad())?))
+}
+
+/// One page of checks after the cursor `after`, and the cursor of the next
+/// page (`None` on the last one). One extra row is asked for, so a page that
+/// ends exactly at the last check already says there is no next page.
+pub fn list_page(
+    state: &AppState,
+    filter: &ListFilter,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<Check>, Option<String>), ApiError> {
+    let after = after.map(decode_cursor).transpose()?;
+    let mut checks = state.registry.page(filter, after, limit + 1);
+    let next = if checks.len() > limit {
+        checks.truncate(limit);
+        checks
+            .last()
+            .map(|c| encode_cursor(&(c.name.to_lowercase(), c.id)))
+    } else {
+        None
+    };
+    Ok((checks, next))
+}
+
 /// How long pausing waits for a slot in the writer queue before giving up.
 const PAUSE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -363,15 +411,48 @@ fn parse_id(s: &str) -> Result<Uuid, ApiError> {
     s.parse().map_err(|_| ApiError::NotFound)
 }
 
-async fn list(State(state): State<AppState>) -> Json<Vec<CheckView>> {
-    let mut checks = state.registry.list();
-    checks.sort_by(|a, b| a.name.cmp(&b.name).then(a.created_at.cmp(&b.created_at)));
-    Json(
-        checks
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    limit: Option<u32>,
+    after: Option<String>,
+    status: Option<String>,
+    tag: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckPage {
+    checks: Vec<CheckView>,
+    /// The `after` value for the next page; `null` on the last page.
+    next: Option<String>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<CheckPage>, ApiError> {
+    let Query(q) = query.map_err(|e| ApiError::InvalidInput(e.body_text()))?;
+    let status = q
+        .status
+        .map(|s| s.parse::<Status>())
+        .transpose()
+        .map_err(|e| ApiError::InvalidInput(format!("status: {e}")))?;
+    let filter = ListFilter {
+        status,
+        tag: q.tag,
+        q: None,
+    };
+    let limit = q
+        .limit
+        .map_or(DEFAULT_PAGE, |n| n as usize)
+        .clamp(1, MAX_PAGE);
+    let (checks, next) = list_page(&state, &filter, q.after.as_deref(), limit)?;
+    Ok(Json(CheckPage {
+        checks: checks
             .iter()
             .map(|c| CheckView::new(c, state.cfg.base()))
             .collect(),
-    )
+        next,
+    }))
 }
 
 async fn create(

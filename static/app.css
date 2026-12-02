@@ -21,6 +21,11 @@ th { font-weight:600; color:var(--muted); font-size:.85rem; }
 .badge { display:inline-block; padding:.05rem .5rem; border-radius:999px; font-size:.8rem; font-weight:600; color:#fff; background:var(--new); }
 .badge.up { background:var(--up); } .badge.down { background:var(--down); } .badge.paused { background:var(--paused); }
 .counts { display:flex; gap:.4rem; }
+a.badge { text-decoration:none; }
+.filters { display:flex; gap:.5rem; margin-bottom:1rem; }
+.filters input { flex:1; }
+.filters select { width:auto; }
+.pager { display:flex; gap:1rem; justify-content:flex-end; margin-top:.75rem; }
 .tags { color:var(--muted); font-size:.85rem; }
 .muted { color:var(--muted); }
 label { display:block; margin:.6rem 0; } label.radio { display:flex; gap:.4rem; align-items:center; }

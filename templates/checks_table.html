@@ -1,10 +1,14 @@
-{% if rows.is_empty() %}
+{% if list.rows.is_empty() %}
+{% if list.filtered || list.first_url.is_some() %}
+<p class="muted">No checks match. <a href="/">Show all checks</a>.</p>
+{% else %}
 <p class="muted">No checks yet. <a href="/checks/new">Create the first one</a>.</p>
+{% endif %}
 {% else %}
 <table class="checks">
   <thead><tr><th>Status</th><th>Name</th><th>Schedule</th><th>Last ping</th><th>Next due</th></tr></thead>
   <tbody>
-  {% for r in rows %}
+  {% for r in list.rows %}
     <tr>
       <td><span class="badge {{ r.status }}">{{ r.status }}</span></td>
       <td><a href="/checks/{{ r.id }}">{{ r.name }}</a>{% if !r.tags.is_empty() %} <span class="tags">{{ r.tags }}</span>{% endif %}</td>
@@ -15,4 +19,10 @@
   {% endfor %}
   </tbody>
 </table>
+{% endif %}
+{% if list.first_url.is_some() || list.next_url.is_some() %}
+<nav class="pager">
+  {% if let Some(url) = list.first_url %}<a href="{{ url }}">First page</a>{% endif %}
+  {% if let Some(url) = list.next_url %}<a href="{{ url }}">Next</a>{% endif %}
+</nav>
 {% endif %}

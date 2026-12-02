@@ -38,6 +38,13 @@ All notable changes to this project are documented here. The format follows
 
 - **Breaking for API callers:** `period_secs` and `grace_secs` must be at least
   60, as in Healthchecks. Smaller values get `400` from the API and the dashboard.
+- **Breaking for API callers:** `GET /api/v1/checks` is paged. It returns
+  `{"checks": [...], "next": "<cursor>" | null}` in name order, takes `limit`
+  (default 100, at most 500), `after` (the `next` of the previous page),
+  `status` and `tag`. The dashboard list shows 100 checks per page, with search
+  and a status filter.
+- Periodic work (retention, `/metrics`) reads checks in place instead of
+  copying every check on each pass.
 
 ### Known limitations and possible follow-ups
 

@@ -13,7 +13,12 @@
 //! - Closures (`update_config(id, |c| ...)`) to run code while holding a lock.
 //! - A second index (`ping_index`) kept in step with the main map, so a ping
 //!   can find its check by the secret key while everything else uses the id.
+//! - Visiting by reference (`for_each(|c: &Check| ...)`) instead of returning
+//!   copies: periodic tasks read every check without cloning any of them.
+//! - A bounded `BinaryHeap` to pick the smallest `limit` keys out of n in
+//!   O(n log limit), so a page is selected without sorting everything.
 
+use std::collections::BinaryHeap;
 use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
@@ -205,6 +210,41 @@ pub fn pause(check: &mut Check, now: DateTime<Utc>) -> Option<Flip> {
     transition(check, Status::Paused, now, "paused".to_string())
 }
 
+/// Which checks a listing shows. `None` fields match everything.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ListFilter {
+    pub status: Option<Status>,
+    /// Exact tag.
+    pub tag: Option<String>,
+    /// Case-insensitive substring of the name or of any tag.
+    pub q: Option<String>,
+}
+
+impl ListFilter {
+    /// `q_lower` is `self.q` lowercased once by the caller, not once per check.
+    fn matches(&self, c: &Check, q_lower: Option<&str>) -> bool {
+        if self.status.is_some_and(|s| s != c.status) {
+            return false;
+        }
+        if let Some(tag) = &self.tag
+            && !c.tags.iter().any(|t| t == tag)
+        {
+            return false;
+        }
+        match q_lower {
+            None => true,
+            Some(q) => {
+                c.name.to_lowercase().contains(q)
+                    || c.tags.iter().any(|t| t.to_lowercase().contains(q))
+            }
+        }
+    }
+}
+
+/// The order of every listing: lowercase name, then id to break ties. The
+/// same pair, taken from the last row, is the cursor for the next page.
+pub type ListKey = (String, CheckId);
+
 /// All checks, in memory, safe to use from many tasks at once.
 #[derive(Debug, Default)]
 pub struct Registry {
@@ -258,9 +298,58 @@ impl Registry {
         self.checks.is_empty()
     }
 
-    /// A copy of every check (for listings; not used on the hot path).
+    /// A copy of every check. O(n) clones: only for one-off work such as
+    /// startup; periodic tasks use `for_each` and listings use `page`.
     pub fn list(&self) -> Vec<Check> {
         self.checks.iter().map(|c| c.value().clone()).collect()
+    }
+
+    /// Call `f` on every check by reference, without cloning. Each shard's
+    /// read lock is held while `f` runs on its checks, so `f` must be quick
+    /// and must not call back into the registry to change a check (that
+    /// would wait on the lock this loop holds).
+    pub fn for_each(&self, mut f: impl FnMut(&Check)) {
+        for entry in self.checks.iter() {
+            f(entry.value());
+        }
+    }
+
+    /// Up to `limit` checks matching `filter` whose key comes after `after`,
+    /// in `ListKey` order. Reading every check is O(n), but only small keys
+    /// are kept while scanning, and only the returned page is cloned.
+    ///
+    /// The page is read in two steps (keys, then copies), so a check renamed
+    /// or deleted in between may appear slightly out of order or be missing
+    /// from this page. A listing is a snapshot; that is acceptable.
+    pub fn page(&self, filter: &ListFilter, after: Option<ListKey>, limit: usize) -> Vec<Check> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let q_lower = filter.q.as_deref().map(str::to_lowercase);
+        // A max-heap holding the `limit` smallest keys seen so far: its top
+        // is the largest of them, the first one to drop for a smaller key.
+        let mut best: BinaryHeap<ListKey> = BinaryHeap::with_capacity(limit + 1);
+        self.for_each(|c| {
+            if !filter.matches(c, q_lower.as_deref()) {
+                return;
+            }
+            let key = (c.name.to_lowercase(), c.id);
+            if after.as_ref().is_some_and(|a| key <= *a) {
+                return;
+            }
+            if best.len() < limit {
+                best.push(key);
+            } else if best.peek().is_some_and(|top| key < *top) {
+                best.pop();
+                best.push(key);
+            }
+        });
+        // Ascending order; the keys are already computed, so no key is
+        // rebuilt during this sort.
+        best.into_sorted_vec()
+            .into_iter()
+            .filter_map(|(_, id)| self.get(&id))
+            .collect()
     }
 
     // State changes come in two forms. The `_then` form runs a closure while
@@ -350,11 +439,11 @@ impl Registry {
 
     pub fn count_by_status(&self) -> [(Status, usize); 4] {
         let mut counts = Status::ALL.map(|s| (s, 0usize));
-        for c in self.checks.iter() {
+        self.for_each(|c| {
             if let Some(slot) = counts.iter_mut().find(|(s, _)| *s == c.status) {
                 slot.1 += 1;
             }
-        }
+        });
         counts
     }
 }
@@ -666,6 +755,102 @@ mod tests {
         assert_eq!(snap.status, Status::Down);
         assert!(r.remove(&id).is_some());
         assert!(!r.contains(&id));
+    }
+
+    fn named(name: &str, status: Status, tags: &[&str]) -> Check {
+        let mut c = check(status);
+        c.name = name.to_string();
+        c.tags = tags.iter().map(|t| t.to_string()).collect();
+        c
+    }
+
+    fn key(c: &Check) -> (String, CheckId) {
+        (c.name.to_lowercase(), c.id)
+    }
+
+    #[test]
+    fn page_returns_sorted_slices_with_cursor() {
+        let r = Registry::new();
+        // Mixed case and a duplicate name: order is (lowercase name, id).
+        for i in 0..249 {
+            let name = if i % 2 == 0 {
+                format!("Check-{i:03}")
+            } else {
+                format!("check-{i:03}")
+            };
+            r.insert(named(&name, Status::New, &[]));
+        }
+        r.insert(named("CHECK-000", Status::New, &[]));
+        let all = ListFilter::default();
+
+        let mut seen = Vec::new();
+        let mut after = None;
+        let mut sizes = Vec::new();
+        loop {
+            let page = r.page(&all, after.clone(), 100);
+            if page.is_empty() {
+                break;
+            }
+            sizes.push(page.len());
+            after = page.last().map(key);
+            seen.extend(page.iter().map(key));
+        }
+        assert_eq!(sizes, [100, 100, 50]);
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(seen, sorted, "pages are in (lowercase name, id) order");
+        sorted.dedup();
+        assert_eq!(sorted.len(), 250, "no check is skipped or repeated");
+        assert!(r.page(&all, None, 0).is_empty());
+    }
+
+    #[test]
+    fn filter_by_status_and_tag() {
+        let r = Registry::new();
+        r.insert(named("db-backup", Status::Down, &["prod", "db"]));
+        r.insert(named("web-cron", Status::Up, &["prod"]));
+        r.insert(named("Staging DB", Status::Down, &["staging"]));
+        r.insert(named("logs", Status::Paused, &["Ops"]));
+        let names = |f: ListFilter| -> Vec<String> {
+            r.page(&f, None, 10).into_iter().map(|c| c.name).collect()
+        };
+
+        let down = ListFilter {
+            status: Some(Status::Down),
+            ..Default::default()
+        };
+        assert_eq!(names(down), ["db-backup", "Staging DB"]);
+        let prod = ListFilter {
+            tag: Some("prod".into()),
+            ..Default::default()
+        };
+        assert_eq!(names(prod), ["db-backup", "web-cron"]);
+        let both = ListFilter {
+            status: Some(Status::Down),
+            tag: Some("prod".into()),
+            q: None,
+        };
+        assert_eq!(names(both), ["db-backup"]);
+        // `q` is a case-insensitive substring of the name or of a tag.
+        let q = |s: &str| ListFilter {
+            q: Some(s.into()),
+            ..Default::default()
+        };
+        assert_eq!(names(q("DB")), ["db-backup", "Staging DB"]);
+        assert_eq!(names(q("ops")), ["logs"]);
+        assert!(names(q("nothing")).is_empty());
+    }
+
+    #[test]
+    fn for_each_visits_every_check() {
+        let r = Registry::new();
+        r.insert(named("a", Status::Up, &[]));
+        r.insert(named("b", Status::Down, &[]));
+        let mut names = Vec::new();
+        r.for_each(|c| names.push(c.name.clone()));
+        names.sort();
+        assert_eq!(names, ["a", "b"]);
+        assert!(r.count_by_status().contains(&(Status::Down, 1)));
     }
 
     #[test]

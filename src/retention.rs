@@ -138,11 +138,9 @@ pub fn spawn_retention(
             tick.tick().await;
             // Cheap; keeps the login/API-key failure map from growing forever.
             auth_failures.prune(std::time::Instant::now());
-            let current = registry
-                .list()
-                .into_iter()
-                .map(|c| (c.id, (c.n_pings, c.status)))
-                .collect();
+            // Reads every check by reference: no `Check` is cloned.
+            let mut current = Vec::with_capacity(registry.len());
+            registry.for_each(|c| current.push((c.id, (c.n_pings, c.status))));
             let changed = changed_checks(current, &mut seen);
             match run_once(&pool, &cfg, clock.now(), &changed, &metrics).await {
                 Ok(s) => tracing::debug!(?s, checks = changed.len(), "retention pass"),

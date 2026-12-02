@@ -7,6 +7,8 @@
 //!   HTML-escaped automatically.
 //! - Small "view model" structs that hold display-ready strings, keeping logic
 //!   out of templates.
+//! - `Option<String>` query fields normalised once (`""` means "not set"), so
+//!   the rest of the code never has to tell an empty filter from a missing one.
 
 pub mod auth;
 
@@ -14,7 +16,7 @@ use askama::Template;
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -29,7 +31,7 @@ use self::auth::{Session, end_session, password_ok, start_session};
 use super::api::v1::channels::{CreateChannel, create_channel, delete_channel, test_channel};
 use super::api::v1::checks::{
     CreateCheck, DEFAULT_GRACE_SECS, DEFAULT_PERIOD_SECS, ScheduleView, UpdateCheck, create_check,
-    delete_check, pause_check, update_check,
+    delete_check, list_page, pause_check, update_check,
 };
 use super::error::ApiError;
 use super::rate_limit::limiter_key;
@@ -38,6 +40,7 @@ use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::model::{Check, Schedule, Status};
 use crate::schedule;
+use crate::state::ListFilter;
 
 pub fn routes(state: AppState) -> Router<AppState> {
     // Every state-changing route (POST) goes through the same-origin check; the
@@ -154,12 +157,116 @@ impl CheckRow {
     }
 }
 
-fn sorted_rows(state: &AppState) -> Vec<CheckRow> {
+/// Rows per page of the check list.
+const DASHBOARD_PAGE: usize = 100;
+
+/// The list's query string: `q` (search), `status` and `after` (cursor).
+/// An HTML form sends empty fields as `q=`; those count as "not set".
+#[derive(Deserialize, Default)]
+struct ListParams {
+    q: Option<String>,
+    status: Option<String>,
+    after: Option<String>,
+}
+
+impl ListParams {
+    fn normalised(self) -> ListParams {
+        let set = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+        ListParams {
+            q: set(self.q).map(|s| s.trim().to_string()),
+            status: set(self.status),
+            after: set(self.after),
+        }
+    }
+
+    /// `q` and `status` as a query string, without the cursor.
+    fn filter_query(&self) -> String {
+        let mut qs = form_urlencoded::Serializer::new(String::new());
+        if let Some(q) = &self.q {
+            qs.append_pair("q", q);
+        }
+        if let Some(s) = &self.status {
+            qs.append_pair("status", s);
+        }
+        qs.finish()
+    }
+}
+
+/// `path` with `query` appended, or bare `path` when the query is empty.
+fn with_query(path: &str, query: &str) -> String {
+    if query.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{query}")
+    }
+}
+
+/// `a&b`, skipping empty parts.
+fn join_query(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_string(),
+        (_, true) => a.to_string(),
+        _ => format!("{a}&{b}"),
+    }
+}
+
+/// One page of the check list, ready for `checks_table.html`.
+pub struct ListView {
+    pub rows: Vec<CheckRow>,
+    /// A search or status filter is active (changes the empty-list message).
+    pub filtered: bool,
+    /// Link to the next page, if there is one.
+    pub next_url: Option<String>,
+    /// Link back to the first page, when not on it. A cursor only points
+    /// forward, so "first page" replaces a "previous" link.
+    pub first_url: Option<String>,
+    /// What the 5 s HTMX refresh requests: the same page and filter.
+    pub partial_url: String,
+    pub q: String,
+    pub status: String,
+}
+
+fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ApiError> {
+    let p = params.normalised();
+    let status = p
+        .status
+        .as_deref()
+        .map(str::parse::<Status>)
+        .transpose()
+        .map_err(|e| ApiError::InvalidInput(format!("status: {e}")))?;
+    let filter = ListFilter {
+        status,
+        tag: None,
+        q: p.q.clone(),
+    };
+    let (checks, next) = list_page(state, &filter, p.after.as_deref(), DASHBOARD_PAGE)?;
     let now = state.clock.now();
-    let mut checks = state.registry.list();
-    // Down first, then by name.
-    checks.sort_by_key(|c| (c.status != Status::Down, c.name.to_lowercase()));
-    checks.iter().map(|c| CheckRow::new(c, now)).collect()
+    let filter_qs = p.filter_query();
+    let cursor_qs = |c: &str| {
+        form_urlencoded::Serializer::new(String::new())
+            .append_pair("after", c)
+            .finish()
+    };
+    let here = join_query(
+        &filter_qs,
+        &p.after.as_deref().map(cursor_qs).unwrap_or_default(),
+    );
+    Ok(ListView {
+        rows: checks.iter().map(|c| CheckRow::new(c, now)).collect(),
+        filtered: p.q.is_some() || p.status.is_some(),
+        next_url: next.map(|c| with_query("/", &join_query(&filter_qs, &cursor_qs(&c)))),
+        first_url: p.after.is_some().then(|| with_query("/", &filter_qs)),
+        partial_url: with_query("/partials/checks", &here),
+        q: p.q.unwrap_or_default(),
+        status: p.status.unwrap_or_default(),
+    })
+}
+
+fn list_error(e: ApiError) -> Response {
+    match e {
+        ApiError::InvalidInput(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        other => other.into_response(),
+    }
 }
 
 // ---------- login ----------
@@ -240,33 +347,53 @@ async fn logout(State(state): State<AppState>, jar: PrivateCookieJar) -> Respons
 #[derive(Template)]
 #[template(path = "checks.html")]
 struct ChecksPage {
-    rows: Vec<CheckRow>,
+    list: ListView,
     counts: Vec<(&'static str, usize)>,
+    /// `(value, selected)` for the status filter's options.
+    statuses: Vec<(&'static str, bool)>,
 }
 
 #[derive(Template)]
 #[template(path = "checks_table.html")]
 struct ChecksTable {
-    rows: Vec<CheckRow>,
+    list: ListView,
 }
 
-async fn index(_s: Session, State(state): State<AppState>) -> Response {
+async fn index(
+    _s: Session,
+    State(state): State<AppState>,
+    Query(params): Query<ListParams>,
+) -> Response {
+    let list = match list_view(&state, params) {
+        Ok(l) => l,
+        Err(e) => return list_error(e),
+    };
     let counts = state
         .registry
         .count_by_status()
         .iter()
         .map(|(s, n)| (s.as_str(), *n))
         .collect();
+    let statuses = Status::ALL
+        .iter()
+        .map(|s| (s.as_str(), s.as_str() == list.status))
+        .collect();
     render(&ChecksPage {
-        rows: sorted_rows(&state),
+        list,
         counts,
+        statuses,
     })
 }
 
-async fn checks_partial(_s: Session, State(state): State<AppState>) -> Response {
-    render(&ChecksTable {
-        rows: sorted_rows(&state),
-    })
+async fn checks_partial(
+    _s: Session,
+    State(state): State<AppState>,
+    Query(params): Query<ListParams>,
+) -> Response {
+    match list_view(&state, params) {
+        Ok(list) => render(&ChecksTable { list }),
+        Err(e) => list_error(e),
+    }
 }
 
 pub struct PingRow {

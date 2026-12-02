@@ -492,3 +492,66 @@ async fn same_origin_post_is_allowed() {
     assert_eq!(res.status(), 303);
     assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 0);
 }
+
+/// The value of `name=` in the first link of `html` that carries it.
+fn query_param<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+    let start = html.find(&format!("{name}="))? + name.len() + 1;
+    let rest = &html[start..];
+    let end = rest.find(['"', '&']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// The list shows 100 rows per page with a Next link, filters by `q` and
+/// `status`, and the HTMX refresh asks for the same page and filter.
+#[tokio::test]
+async fn dashboard_partial_respects_page_and_filter() {
+    let app = TestApp::spawn(|_| {}).await;
+    for i in 0..105 {
+        api_create(&app, &format!("job-{i:03}")).await;
+    }
+    let special = api_create(&app, "Special-Backup").await;
+    let cookie = login(&app).await;
+
+    // Page 1: job-000..job-099 and a link to the next page.
+    let (s, page1) = get(&app, "/partials/checks", &cookie).await;
+    assert_eq!(s, 200);
+    assert!(page1.contains("job-000") && page1.contains("job-099"));
+    assert!(!page1.contains("job-100"));
+    let after = query_param(&page1, "after")
+        .expect("a Next link")
+        .to_string();
+
+    // Page 2, through the full page: its refresh keeps the cursor.
+    let (s, full2) = get(&app, &format!("/?after={after}"), &cookie).await;
+    assert_eq!(s, 200);
+    assert!(full2.contains(&format!("hx-get=\"/partials/checks?after={after}\"")));
+    let (_, page2) = get(&app, &format!("/partials/checks?after={after}"), &cookie).await;
+    assert!(page2.contains("job-100") && page2.contains("Special-Backup"));
+    assert!(!page2.contains("job-000"));
+    assert!(
+        query_param(&page2, "after").is_none(),
+        "last page has no Next"
+    );
+
+    // Search is a case-insensitive substring; the refresh keeps it.
+    let (_, found) = get(&app, "/?q=backup", &cookie).await;
+    assert!(found.contains("hx-get=\"/partials/checks?q=backup\""));
+    let (_, part) = get(&app, "/partials/checks?q=backup", &cookie).await;
+    assert!(part.contains("Special-Backup") && !part.contains("job-001"));
+
+    // Status filter.
+    app.client
+        .post(app.url(&format!("/api/v1/checks/{special}/pause")))
+        .bearer_auth("test-key")
+        .send()
+        .await
+        .unwrap();
+    let (_, paused) = get(&app, "/partials/checks?status=paused", &cookie).await;
+    assert!(paused.contains("Special-Backup") && !paused.contains("job-000"));
+    let (_, none) = get(&app, "/partials/checks?status=down&q=", &cookie).await;
+    assert!(none.contains("No checks match"), "{none}");
+
+    // A tampered cursor is refused.
+    let (s, _) = get(&app, "/partials/checks?after=%21%21", &cookie).await;
+    assert_eq!(s, 400);
+}

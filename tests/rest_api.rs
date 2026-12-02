@@ -387,7 +387,8 @@ async fn list_and_pings_and_flips_newest_first() {
             .unwrap();
     }
     let (_, list) = api(&app, reqwest::Method::GET, "/checks", None).await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list["checks"].as_array().unwrap().len(), 2);
+    assert_eq!(list["next"], Value::Null);
     eventually(Duration::from_secs(2), || async {
         api(
             &app,
@@ -697,4 +698,89 @@ async fn lockout_is_per_ip_and_spares_pings() {
         .await
         .unwrap();
     assert_eq!(res.status(), 200);
+}
+
+fn names(list: &Value) -> Vec<String> {
+    list["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `GET /checks` pages through every check in name order with an opaque
+/// cursor; `next` is null on the last page.
+#[tokio::test]
+async fn page_returns_sorted_slices_with_cursor() {
+    let app = TestApp::spawn(|_| {}).await;
+    for i in (0..250).rev() {
+        create(&app, json!({"name": format!("job-{i:03}")})).await;
+    }
+    let mut path = "/checks".to_string();
+    let mut sizes = Vec::new();
+    let mut all = Vec::new();
+    loop {
+        let (s, v) = api(&app, reqwest::Method::GET, &path, None).await;
+        assert_eq!(s, 200, "{v}");
+        sizes.push(v["checks"].as_array().unwrap().len());
+        all.extend(names(&v));
+        match v["next"].as_str() {
+            Some(next) => path = format!("/checks?after={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(sizes, [100, 100, 50]);
+    let expected: Vec<String> = (0..250).map(|i| format!("job-{i:03}")).collect();
+    assert_eq!(all, expected);
+
+    // An explicit limit; the cursor is opaque but stable.
+    let (_, v) = api(&app, reqwest::Method::GET, "/checks?limit=3", None).await;
+    assert_eq!(names(&v), ["job-000", "job-001", "job-002"]);
+    let next = v["next"].as_str().unwrap();
+    let (_, v) = api(
+        &app,
+        reqwest::Method::GET,
+        &format!("/checks?limit=3&after={next}"),
+        None,
+    )
+    .await;
+    assert_eq!(names(&v), ["job-003", "job-004", "job-005"]);
+}
+
+#[tokio::test]
+async fn filter_by_status_and_tag() {
+    let app = TestApp::spawn(|_| {}).await;
+    let a = create(&app, json!({"name": "a", "tags": ["prod"]})).await;
+    create(&app, json!({"name": "b", "tags": ["prod"]})).await;
+    create(&app, json!({"name": "c", "tags": ["dev"]})).await;
+    let id = a["id"].as_str().unwrap();
+    let (s, _) = api(
+        &app,
+        reqwest::Method::POST,
+        &format!("/checks/{id}/pause"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let get = |q: &'static str| api(&app, reqwest::Method::GET, q, None);
+    assert_eq!(names(&get("/checks?tag=prod").await.1), ["a", "b"]);
+    assert_eq!(names(&get("/checks?status=paused").await.1), ["a"]);
+    assert_eq!(names(&get("/checks?status=new&tag=prod").await.1), ["b"]);
+    assert!(names(&get("/checks?tag=nope").await.1).is_empty());
+
+    for bad in [
+        "/checks?after=not-a-cursor!",
+        "/checks?after=AAAA",
+        "/checks?status=bogus",
+        "/checks?limit=-1",
+    ] {
+        let (s, v) = get(bad).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (400, Some("invalid_input")),
+            "{bad}: {v}"
+        );
+    }
 }

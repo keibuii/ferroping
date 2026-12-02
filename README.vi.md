@@ -227,6 +227,13 @@ hoặc `X-Api-Key: <api_key>`. Dữ liệu vào và ra đều là JSON. Lỗi c�
 | `GET`, `PATCH`, `DELETE /channels/{id}` | Xem, sửa, xóa |
 | `POST /channels/{id}/test` | Gửi tin nhắn thử |
 
+`GET /checks` trả về từng trang, sắp theo tên. Phản hồi có dạng
+`{"checks": [...], "next": "<cursor>"}`; gửi lại `next` qua `?after=` để lấy trang
+sau, cho đến khi `next` là `null`. Cursor là chuỗi mờ, đừng tự tạo. Các tham số
+khác: `limit` (mặc định 100, tối đa 500), `status` (`new`, `up`, `down`, `paused`)
+và `tag` (khớp đúng một tag). `after` hoặc `status` sai định dạng bị trả
+`400 invalid_input`.
+
 ```sh
 curl -X POST http://localhost:8000/api/v1/checks \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \

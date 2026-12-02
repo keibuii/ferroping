@@ -228,6 +228,12 @@ responses are JSON. Errors look like `{"error": "...", "code": "..."}`.
 | `GET`, `PATCH`, `DELETE /channels/{id}` | Read, update, delete |
 | `POST /channels/{id}/test` | Send a test message |
 
+`GET /checks` is paged and sorted by name. It returns
+`{"checks": [...], "next": "<cursor>"}`; pass `next` back as `?after=` for the
+following page, until `next` is `null`. The cursor is opaque. Other parameters:
+`limit` (default 100, at most 500), `status` (`new`, `up`, `down`, `paused`) and
+`tag` (an exact tag). A malformed `after` or `status` is a `400 invalid_input`.
+
 ```sh
 curl -X POST http://localhost:8000/api/v1/checks \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \

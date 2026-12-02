@@ -4,11 +4,19 @@
 <div class="bar">
   <h1>Checks</h1>
   <div class="counts">
-    {% for (status, n) in counts %}<span class="badge {{ status }}">{{ status }} {{ n }}</span>{% endfor %}
+    {% for (status, n) in counts %}<a class="badge {{ status }}" href="/?status={{ status }}">{{ status }} {{ n }}</a>{% endfor %}
   </div>
   <a class="button" href="/checks/new">New check</a>
 </div>
-<div hx-get="/partials/checks" hx-trigger="every 5s" hx-swap="innerHTML">
+<form class="filters" method="get" action="/">
+  <input type="search" name="q" value="{{ list.q }}" placeholder="Search name or tag" aria-label="Search">
+  <select name="status" aria-label="Status">
+    <option value="">any status</option>
+    {% for (value, selected) in statuses %}<option value="{{ value }}"{% if *selected %} selected{% endif %}>{{ value }}</option>{% endfor %}
+  </select>
+  <button>Filter</button>
+</form>
+<div hx-get="{{ list.partial_url }}" hx-trigger="every 5s" hx-swap="innerHTML">
   {% include "checks_table.html" %}
 </div>
 {% endblock %}
