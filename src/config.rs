@@ -300,7 +300,10 @@ mod tests {
             figment::Jail::expect_with(|jail| {
                 jail.set_env(format!("FERROPING_{var}"), "  ");
                 let err = Config::load(None).expect_err(var);
-                assert!(err.to_string().contains("must not be empty"), "{var}: {err}");
+                assert!(
+                    err.to_string().contains("must not be empty"),
+                    "{var}: {err}"
+                );
                 Ok(())
             });
         }
