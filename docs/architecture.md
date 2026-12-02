@@ -106,5 +106,5 @@ These are the main ones. The full list, with reasons, is in
   allows one writer at a time anyway, and batching is what makes it fast.
 - **A durable outbox instead of an in-memory notification queue.** A restart
   or an outage of Telegram does not lose alerts.
-- **Failed batches are retried, not dropped.** Pings get `503` and `/healthz`
+- **Failed batches are retried, not dropped.** Pings get `503` and `/readyz`
   fails until the disk works again.

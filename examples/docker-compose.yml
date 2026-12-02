@@ -17,6 +17,10 @@ services:
       FERROPING_API_KEY: "change-me-too"
     volumes:
       - ferroping-data:/data
+    healthcheck:
+      test: ["CMD", "/ferroping", "healthcheck"]
+      interval: 30s
+      timeout: 5s
     mem_limit: 256m
 
 volumes:

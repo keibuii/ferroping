@@ -1,4 +1,9 @@
-//! Operational endpoints: `/healthz` for load balancers and `/metrics` for Prometheus.
+//! Operational endpoints: `/livez` (is the process up), `/readyz` (can it take
+//! traffic; `/healthz` is an alias) and `/metrics` for Prometheus.
+//!
+//! Use `/livez` to decide on restarts and `/readyz` for load balancers. Do not
+//! restart on a failing `/readyz` caused by a full disk: the pings queued in memory
+//! would be lost. Bodies are fixed short strings and reveal nothing sensitive.
 
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
@@ -15,7 +20,10 @@ use crate::http::rate_limit::secrets_match;
 use crate::metrics::KIND_LABELS;
 
 pub fn routes(metrics_enabled: bool) -> Router<AppState> {
-    let r = Router::new().route("/healthz", get(healthz));
+    let r = Router::new()
+        .route("/livez", get(livez))
+        .route("/readyz", get(readyz))
+        .route("/healthz", get(readyz));
     if metrics_enabled {
         r.route("/metrics", get(metrics))
     } else {
@@ -23,7 +31,24 @@ pub fn routes(metrics_enabled: bool) -> Router<AppState> {
     }
 }
 
-async fn healthz(State(state): State<AppState>) -> Response {
+/// Liveness: the process is running and serving HTTP. No DB access, so it stays
+/// green while the disk is full and a restart would only lose queued pings.
+async fn livez() -> &'static str {
+    "ok"
+}
+
+/// Readiness: can this instance do its job right now?
+async fn readyz(State(state): State<AppState>) -> Response {
+    if state.metrics.checks_unreadable.load(Ordering::Relaxed) > 0 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "some checks could not be loaded",
+        )
+            .into_response();
+    }
+    if state.writer_tx.is_closed() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "writer stopped").into_response();
+    }
     // A database that answers SELECT 1 but rejects every write is not healthy.
     if state.metrics.writer_failing.load(Ordering::Relaxed) {
         return (

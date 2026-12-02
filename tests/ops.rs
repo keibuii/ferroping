@@ -113,3 +113,108 @@ async fn metrics_open_without_token() {
     assert_eq!(res.status(), 200);
     app.shutdown().await;
 }
+
+// --- liveness, readiness and the `healthcheck` probe ---
+
+fn set_writer_failing(app: &TestApp) {
+    app.state
+        .metrics
+        .writer_failing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[tokio::test]
+async fn livez_ok_while_writer_failing() {
+    let app = TestApp::spawn(|_| {}).await;
+    set_writer_failing(&app);
+    let res = app.client.get(app.url("/livez")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "ok");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn readyz_503_while_writer_failing() {
+    let app = TestApp::spawn(|_| {}).await;
+    assert_eq!(
+        app.client
+            .get(app.url("/readyz"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    set_writer_failing(&app);
+    for path in ["/readyz", "/healthz"] {
+        let res = app.client.get(app.url(path)).send().await.unwrap();
+        assert_eq!(res.status(), 503, "{path}");
+        // The body names the problem but nothing sensitive (no paths, no SQL errors).
+        assert!(res.text().await.unwrap().contains("writer"), "{path}");
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn readyz_503_when_checks_are_unreadable() {
+    let app = TestApp::spawn(|_| {}).await;
+    app.state
+        .metrics
+        .checks_unreadable
+        .store(2, std::sync::atomic::Ordering::Relaxed);
+    let res = app.client.get(app.url("/readyz")).send().await.unwrap();
+    assert_eq!(res.status(), 503);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_succeeds_against_running_app() {
+    let app = TestApp::spawn(|_| {}).await;
+    ferroping::ops_client::probe(&app.url("/livez"))
+        .await
+        .unwrap();
+    // A 503 from /readyz is a failed probe.
+    set_writer_failing(&app);
+    let err = ferroping::ops_client::probe(&app.url("/readyz"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("503"), "{err}");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn probe_fails_on_connection_refused() {
+    // Bind then drop, so the port is known to be closed.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let err = ferroping::ops_client::probe(&format!("http://127.0.0.1:{port}/livez"))
+        .await
+        .unwrap_err();
+    assert!(err.contains("connect"), "{err}");
+}
+
+#[tokio::test]
+async fn probe_rejects_https_urls() {
+    let err = ferroping::ops_client::probe("https://127.0.0.1:8000/livez")
+        .await
+        .unwrap_err();
+    assert!(err.contains("https"), "{err}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn probe_unix_socket_serves_livez() {
+    let app = TestApp::spawn(|_| {}).await;
+    let sock = app.dir.path().join("p.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let router = ferroping::http::router(app.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = ferroping::ops_client::probe_unix(&sock, "/livez").await;
+    // The router holds a clone of the state (and so of the writer's sender); stop it
+    // first or `shutdown` waits for the writer until its timeout.
+    server.abort();
+    result.unwrap();
+    app.shutdown().await;
+}

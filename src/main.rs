@@ -19,6 +19,12 @@ struct Cli {
 enum Command {
     /// Validate the configuration and print it (secrets redacted).
     CheckConfig,
+    /// Probe a running server and exit 0 (healthy) or 1. For container HEALTHCHECKs.
+    Healthcheck {
+        /// Probe this http:// URL instead of the address from `listen`.
+        #[arg(long)]
+        url: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -29,6 +35,16 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::CheckConfig) => {
             println!("{cfg:#?}");
             Ok(())
+        }
+        Some(Command::Healthcheck { url }) => {
+            // Config only supplies `listen`; the DB is never opened.
+            match ferroping::ops_client::run(&cfg, url.as_deref()).await {
+                Ok(()) => Ok(()),
+                Err(msg) => {
+                    eprintln!("healthcheck failed: {msg}");
+                    std::process::exit(1);
+                }
+            }
         }
         None => ferroping::app::run(cfg).await,
     }

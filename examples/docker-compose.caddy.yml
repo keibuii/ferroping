@@ -17,6 +17,10 @@ services:
       FERROPING_TRUSTED_PROXIES: "172.16.0.0/12"
     volumes:
       - ferroping-data:/data
+    healthcheck:
+      test: ["CMD", "/ferroping", "healthcheck"]
+      interval: 30s
+      timeout: 5s
 
 volumes:
   caddy-data:

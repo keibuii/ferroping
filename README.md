@@ -26,7 +26,7 @@ on one CPU.
 - **Runs standalone** (plain HTTP, TLS from files, or automatic Let's Encrypt
   certificates) **or behind any reverse proxy** (Caddy, nginx, Traefik,
   Cloudflare Tunnel…). It can also listen on a Unix socket.
-- **`/metrics`** in Prometheus format and **`/healthz`** for load balancers.
+- **`/metrics`** in Prometheus format and **`/livez`** and **`/readyz`** for restarts and load balancers.
 - **Small**: an 18.6 MB container image and ~15 MB of RAM with 10 000 checks.
 
 ## Quick start
@@ -196,6 +196,33 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 - `docker-compose.caddy.yml` with a `Caddyfile`, and `nginx.conf`: behind a proxy;
 - `ferroping.service`: a hardened systemd unit.
 
+### Health endpoints
+
+| Endpoint | Meaning | Use it for |
+|---|---|---|
+| `/livez` | The process is up and serving HTTP. No database access. | Restarts (liveness) |
+| `/readyz` | Ready for traffic: the database answers, the writer is saving pings and every check loaded. `503` otherwise. `/healthz` is an alias. | Load balancers (readiness) |
+
+They need no authentication and their bodies reveal nothing sensitive.
+
+**Do not restart on a failing `/readyz` caused by a full disk.** Pings wait in
+memory while the writer retries; a restart would lose them. Free the disk
+instead and ferroping recovers by itself.
+
+`ferroping healthcheck [--url <http-url>]` probes a running server and exits `0`
+or `1`. The Docker images run it as their `HEALTHCHECK` (the image has no `curl`).
+It reads the same config as `serve` (`listen`, from TOML and `FERROPING_*`) and
+never opens the database:
+
+- plain TCP: `GET /livez` (an unspecified address such as `0.0.0.0` is probed
+  through loopback);
+- unix socket: `GET /livez` over the socket;
+- TLS (files or ACME): only a TCP connect to the TLS port, with no handshake. It
+  shows the process is accepting connections, which is all liveness needs.
+
+`--url` overrides the target and accepts `http://` only. The probe gives up after
+3 seconds. The images also set `FERROPING_LOG_FORMAT=json`.
+
 ### Behind a reverse proxy
 
 - **Set `FERROPING_BASE_URL`** to the public `https://` URL. Session cookies
@@ -330,7 +357,7 @@ Every contract that other programs depend on carries a version:
 | Webhook payload | `1` | the `"version"` field |
 | Ping API | none | `/ping/…` follows Healthchecks' URLs, so existing clients keep working |
 
-`/healthz`, `/metrics` and the dashboard pages are not versioned APIs.
+`/livez`, `/readyz`, `/healthz`, `/metrics` and the dashboard pages are not versioned APIs.
 
 Within a version, changes are only additive: new endpoints, new optional
 request fields, new response fields. Clients must ignore response fields they do
@@ -364,7 +391,7 @@ is what makes ferroping fast, and it shapes what a crash can lose:
   - Ping history is committed without that flush. It survives a process crash,
     but on power loss or an OS crash the last few batches can roll back.
 - **A failing disk.** If SQLite cannot write, ferroping keeps the batch and
-  retries it. Pings get `503` and `/healthz` reports the problem until it
+  retries it. Pings get `503` and `/readyz` reports the problem until it
   recovers.
 
 ## Performance

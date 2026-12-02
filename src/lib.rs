@@ -6,6 +6,7 @@ pub mod app;
 pub mod clock;
 pub mod config;
 pub mod http;
+pub mod ops_client;
 
 use config::LogFormat;
 use tracing_subscriber::EnvFilter;

@@ -26,7 +26,7 @@ trên một CPU.
 - **Chạy độc lập** (HTTP thường, TLS từ file, hoặc tự lấy chứng chỉ Let's
   Encrypt) **hoặc sau bất kỳ reverse proxy nào** (Caddy, nginx, Traefik,
   Cloudflare Tunnel…). Cũng có thể lắng nghe qua Unix socket.
-- **`/metrics`** theo định dạng Prometheus và **`/healthz`** cho load balancer.
+- **`/metrics`** theo định dạng Prometheus và **`/livez`** và **`/readyz`** cho việc khởi động lại và load balancer.
 - **Gọn nhẹ**: image container 18.6 MB, khoảng 15 MB RAM với 10.000 check.
 
 ## Bắt đầu nhanh
@@ -195,6 +195,33 @@ Thư mục [`examples/`](examples/) có:
 - `docker-compose.caddy.yml` kèm `Caddyfile`, và `nginx.conf`: chạy sau proxy;
 - `ferroping.service`: unit systemd đã được siết bảo mật.
 
+### Endpoint sức khỏe
+
+| Endpoint | Ý nghĩa | Dùng cho |
+|---|---|---|
+| `/livez` | Tiến trình đang chạy và phục vụ HTTP. Không đụng đến database. | Khởi động lại (liveness) |
+| `/readyz` | Sẵn sàng nhận traffic: database trả lời, writer đang lưu ping và mọi check đã nạp được. Ngược lại trả `503`. `/healthz` là tên khác của endpoint này. | Load balancer (readiness) |
+
+Các endpoint này không cần xác thực và nội dung trả về không để lộ gì nhạy cảm.
+
+**Đừng khởi động lại khi `/readyz` lỗi vì đầy đĩa.** Ping đang nằm trong bộ nhớ
+trong lúc writer thử lại; khởi động lại sẽ làm mất chúng. Hãy giải phóng đĩa,
+ferroping sẽ tự phục hồi.
+
+`ferroping healthcheck [--url <http-url>]` kiểm tra một server đang chạy và thoát
+với mã `0` hoặc `1`. Image Docker dùng nó làm `HEALTHCHECK` (image không có
+`curl`). Nó đọc cùng cấu hình với `serve` (`listen`, từ TOML và `FERROPING_*`) và
+không bao giờ mở database:
+
+- TCP thường: `GET /livez` (địa chỉ không xác định như `0.0.0.0` được kiểm tra
+  qua loopback);
+- unix socket: `GET /livez` qua socket;
+- TLS (file hoặc ACME): chỉ kết nối TCP tới cổng TLS, không bắt tay TLS. Việc này
+  cho thấy tiến trình vẫn nhận kết nối, đủ cho liveness.
+
+`--url` đổi đích kiểm tra và chỉ nhận `http://`. Probe bỏ cuộc sau 3 giây. Các
+image cũng đặt sẵn `FERROPING_LOG_FORMAT=json`.
+
 ### Chạy sau reverse proxy
 
 - **Đặt `FERROPING_BASE_URL`** là URL `https://` công khai. Cookie phiên sẽ
@@ -327,7 +354,7 @@ Mọi hợp đồng mà chương trình khác phụ thuộc vào đều có phi�
 | Payload webhook | `1` | trường `"version"` |
 | Ping API | không có | `/ping/…` theo đúng URL của Healthchecks, để client sẵn có vẫn chạy |
 
-`/healthz`, `/metrics` và các trang dashboard không phải API có phiên bản.
+`/livez`, `/readyz`, `/healthz`, `/metrics` và các trang dashboard không phải API có phiên bản.
 
 Trong cùng một phiên bản, chỉ có thay đổi kiểu thêm vào: endpoint mới, trường
 request tùy chọn mới, trường response mới. Client phải bỏ qua các trường
@@ -361,7 +388,7 @@ Ping được nhận là áp dụng vào bộ nhớ ngay: trạng thái, hạn c
     trình bị sập, nhưng nếu mất điện hoặc hệ điều hành sập thì vài lô cuối có
     thể bị mất.
 - **Đĩa lỗi.** Nếu SQLite không ghi được, ferroping giữ lại lô và thử lại. Ping
-  nhận `503` và `/healthz` báo lỗi cho đến khi đĩa hoạt động lại.
+  nhận `503` và `/readyz` báo lỗi cho đến khi đĩa hoạt động lại.
 
 ## Hiệu năng
 
