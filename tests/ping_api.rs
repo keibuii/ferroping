@@ -288,3 +288,26 @@ async fn graceful_shutdown_flushes_queued_pings() {
         .unwrap();
     assert_eq!(n, 200);
 }
+
+#[tokio::test]
+async fn repeated_rid_takes_the_first() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 60).await;
+    let key = app.ping_key(id);
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{key}/start?rid=a&rid=b&other=1")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    eventually(T, || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    let rid: Option<String> = sqlx::query_scalar("SELECT rid FROM pings")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(rid.as_deref(), Some("a"));
+}

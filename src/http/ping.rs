@@ -11,7 +11,7 @@
 //! Reserving *before* touching the registry guarantees that a rejected ping
 //! leaves no trace, and an accepted one can always be queued.
 //!
-//! Rust concepts shown here: axum extractors (`State`, `Path`, `Query`), building
+//! Rust concepts shown here: axum extractors (`State`, `Path`, `RawQuery`), building
 //! responses from tuples, and `mpsc::Sender::try_reserve` ("permit") for
 //! backpressure without blocking.
 
@@ -19,13 +19,12 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodFilter;
 use axum::routing::on;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::app::AppState;
@@ -48,24 +47,44 @@ pub fn routes() -> Router<AppState> {
         .route("/ping/{key}/{action}", on(methods, ping_action))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct PingQuery {
-    rid: Option<String>,
+/// Longest `rid` we keep, in characters.
+const RID_MAX_CHARS: usize = 100;
+
+/// First `rid` value of a raw query string, cut to [`RID_MAX_CHARS`] characters.
+///
+/// Healthchecks accepts `?rid=a&rid=b` (it takes the first), but a serde
+/// `Query<struct>` extractor rejects the repeat with a 400. So we read the raw
+/// query and scan it ourselves. Other parameters are ignored. On the common
+/// no-query path this does nothing and allocates nothing; parsing is lazy and
+/// stops at the first `rid`. Truncating by `chars()` never splits a multibyte
+/// character.
+fn first_rid(raw_query: Option<&str>) -> Option<String> {
+    let raw = raw_query.filter(|q| !q.is_empty())?;
+    form_urlencoded::parse(raw.as_bytes())
+        .find(|(k, _)| k == "rid")
+        .map(|(_, v)| v.chars().take(RID_MAX_CHARS).collect())
 }
 
 async fn ping_success(
     State(state): State<AppState>,
     Path(key): Path<String>,
-    Query(q): Query<PingQuery>,
+    RawQuery(query): RawQuery,
     req: Request,
 ) -> Response {
-    handle(state, &key, PingKind::Success, q.rid, req).await
+    handle(
+        state,
+        &key,
+        PingKind::Success,
+        first_rid(query.as_deref()),
+        req,
+    )
+    .await
 }
 
 async fn ping_action(
     State(state): State<AppState>,
     Path((key, action)): Path<(String, String)>,
-    Query(q): Query<PingQuery>,
+    RawQuery(query): RawQuery,
     req: Request,
 ) -> Response {
     let kind = match action.as_str() {
@@ -77,7 +96,7 @@ async fn ping_action(
             Err(_) => return (StatusCode::BAD_REQUEST, "invalid url format").into_response(),
         },
     };
-    handle(state, &key, kind, q.rid, req).await
+    handle(state, &key, kind, first_rid(query.as_deref()), req).await
 }
 
 fn not_found() -> Response {
@@ -178,7 +197,7 @@ async fn handle(
 
     let input = PingInput {
         kind,
-        rid: rid.map(|r| r.chars().take(100).collect()),
+        rid,
         // Placeholder: `apply_ping_then` overwrites it with the time read
         // under the check's lock.
         at: DateTime::<Utc>::UNIX_EPOCH,
@@ -223,7 +242,25 @@ async fn handle(
 
 #[cfg(test)]
 mod tests {
-    use super::truncate_body;
+    use super::{first_rid, truncate_body};
+
+    #[test]
+    fn first_rid_cases() {
+        assert_eq!(first_rid(None), None);
+        assert_eq!(first_rid(Some("")), None);
+        assert_eq!(first_rid(Some("other=1")), None);
+        assert_eq!(first_rid(Some("rid=")), Some(String::new()));
+        assert_eq!(first_rid(Some("rid=a&rid=b")), Some("a".into()));
+        assert_eq!(first_rid(Some("x=1&rid=a&y=2")), Some("a".into()));
+        assert_eq!(first_rid(Some("rid=a%20b%2Fc+d")), Some("a b/c d".into()));
+        let long = format!("rid={}", "z".repeat(150));
+        assert_eq!(first_rid(Some(&long)).unwrap().chars().count(), 100);
+        // 150 two-byte characters: cut at 100 characters, not 100 bytes.
+        let multi = format!("rid={}", "é".repeat(150));
+        let got = first_rid(Some(&multi)).unwrap();
+        assert_eq!(got.chars().count(), 100);
+        assert_eq!(got.len(), 200);
+    }
 
     #[test]
     fn truncate_respects_char_boundaries() {
