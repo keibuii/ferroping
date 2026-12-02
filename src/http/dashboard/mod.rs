@@ -5,11 +5,10 @@
 //! - `#[derive(Template)]`: askama compiles each template into Rust code at build
 //!   time, so a typo in a variable name is a compile error, and values are
 //!   HTML-escaped automatically.
-//! - Small "view model" structs that hold display-ready strings, keeping logic
-//!   out of templates.
+//! - Small "view model" structs (in `views.rs`) that hold display-ready strings,
+//!   keeping logic out of templates.
 //! - Splitting one big module into a directory of sub-modules: `mod` declares
 //!   them, `pub(super)` shares items with this parent only.
-//! - Small "view model" structs (in `views.rs`) that hold display-ready strings.
 //!
 //! One file per page group: `login`, `list` (check list), `checks` (detail),
 //! `check_form`, `channels`, `views` (formatting + row structs), `assets`;

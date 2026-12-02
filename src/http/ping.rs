@@ -24,14 +24,13 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodFilter;
 use axum::routing::on;
-use chrono::{DateTime, Utc};
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::app::AppState;
 use crate::http::client_ip::client_ip;
 use crate::metrics::{add, kind_index};
 use crate::model::{PingKey, PingKind, mask_id};
-use crate::state::PingInput;
+use crate::state::PingRequest;
 use crate::writer::WriteEvent;
 
 /// Requests larger than this are rejected outright (stored bodies are truncated
@@ -195,12 +194,10 @@ async fn handle(
             .into_response();
     }
 
-    let input = PingInput {
+    // No timestamp yet: `apply_ping_then` reads the clock under the check's lock.
+    let request = PingRequest {
         kind,
         rid,
-        // Placeholder: `apply_ping_then` overwrites it with the time read
-        // under the check's lock.
-        at: DateTime::<Utc>::UNIX_EPOCH,
         method: parts.method.to_string(),
         remote_addr: client_ip(peer, &parts.headers, &state.cfg.trusted_proxies),
         user_agent: header_string(&parts.headers, header::USER_AGENT),
@@ -213,7 +210,7 @@ async fn handle(
     //    never blocks: the slot was reserved above.
     let Some((flip, reschedule)) = state.registry.apply_ping_then(
         &id,
-        input,
+        request,
         || state.clock.now(),
         |outcome| {
             let summary = (outcome.flip.clone(), outcome.reschedule);

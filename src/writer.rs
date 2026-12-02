@@ -21,7 +21,7 @@
 //! - `PoolConnection`: a connection checked out of the pool. The writer keeps
 //!   one for its whole life, so its per-connection settings stay its own.
 //! - `impl Acquire<'c>`: one function that accepts either a pool or a single
-//!   connection (`merge_staged`).
+//!   connection (`merge_or_warn`, which calls `db::pings::merge_staged`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::clock::Clock;
+use crate::db::pings::merge_staged;
 use crate::db::ts;
 use crate::metrics::{Metrics, add};
 use crate::model::{CheckId, Flip};
@@ -195,31 +196,6 @@ async fn update_runtimes(
         qb.build().execute(&mut *tx).await?;
     }
     Ok(())
-}
-
-/// Move staged pings into `pings_main`, sorted by check so the index is
-/// written page by page. Returns the number of rows moved.
-///
-/// Safe to call from any connection at any time: it is one transaction, and
-/// SQLite runs write transactions one after another. The writer passes its own
-/// connection; retention and tests pass the pool.
-pub async fn merge_staged<'c>(
-    conn: impl sqlx::Acquire<'c, Database = Sqlite>,
-) -> Result<u64, sqlx::Error> {
-    let mut tx = conn.begin().await?;
-    let moved = sqlx::query(
-        "INSERT INTO pings_main (id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
-         SELECT id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
-         FROM pings_new ORDER BY check_seq, id",
-    )
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    sqlx::query("DELETE FROM pings_new")
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(moved)
 }
 
 /// Persist a batch of events in one transaction.

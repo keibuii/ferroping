@@ -14,7 +14,7 @@ use crate::model::{Check, Schedule};
 use crate::schedule;
 
 /// "5m", "3h", "2d" — compact human durations.
-pub fn human(secs: i64) -> String {
+pub(super) fn human(secs: i64) -> String {
     let s = secs.abs();
     match s {
         0..60 => format!("{s}s"),
@@ -24,14 +24,14 @@ pub fn human(secs: i64) -> String {
     }
 }
 
-pub fn ago(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
+pub(super) fn ago(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
     match t {
         None => "never".into(),
         Some(t) => format!("{} ago", human((now - t).num_seconds())),
     }
 }
 
-pub fn until(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
+pub(super) fn until(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
     match t {
         None => "—".into(),
         Some(t) if t <= now => "overdue".into(),
@@ -39,7 +39,7 @@ pub fn until(now: DateTime<Utc>, t: Option<DateTime<Utc>>) -> String {
     }
 }
 
-pub fn describe_schedule(s: &Schedule) -> String {
+pub(super) fn describe_schedule(s: &Schedule) -> String {
     match s {
         Schedule::Period { period } => format!("every {}", human(period.num_seconds())),
         Schedule::Cron { expr, tz, .. } => format!("cron \"{expr}\" ({})", tz.name()),

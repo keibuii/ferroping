@@ -299,34 +299,65 @@ fn redact(v: &Option<String>) -> &'static str {
 
 impl fmt::Debug for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Destructure WITHOUT `..`: a new field is a compile error here until
+        // someone decides whether it is a secret (redact) or safe to print.
+        let Config {
+            listen,
+            data_dir,
+            base_url,
+            admin_password,
+            api_key,
+            metrics_token,
+            secret_key,
+            ping_body_limit,
+            writer_batch_max,
+            writer_flush_ms,
+            writer_queue_capacity,
+            writer_queue_bytes,
+            pings_kept_per_check,
+            flips_kept_per_check,
+            retention_interval_secs,
+            sqlite_cache_mb,
+            trusted_proxies,
+            tls_cert,
+            tls_key,
+            acme_domains,
+            acme_email,
+            acme_staging,
+            http_redirect_listen,
+            max_connections,
+            metrics_enabled,
+            log_format,
+            allow_private_targets,
+        } = self;
         f.debug_struct("Config")
-            .field("listen", &self.listen)
-            .field("data_dir", &self.data_dir)
-            .field("base_url", &self.base_url)
-            .field("admin_password", &redact(&self.admin_password))
-            .field("api_key", &redact(&self.api_key))
-            .field("metrics_token", &redact(&self.metrics_token))
-            .field("secret_key", &redact(&self.secret_key))
-            .field("ping_body_limit", &self.ping_body_limit)
-            .field("writer_batch_max", &self.writer_batch_max)
-            .field("writer_flush_ms", &self.writer_flush_ms)
-            .field("writer_queue_capacity", &self.writer_queue_capacity)
-            .field("writer_queue_bytes", &self.writer_queue_bytes)
-            .field("pings_kept_per_check", &self.pings_kept_per_check)
-            .field("flips_kept_per_check", &self.flips_kept_per_check)
-            .field("retention_interval_secs", &self.retention_interval_secs)
-            .field("sqlite_cache_mb", &self.sqlite_cache_mb)
-            .field("trusted_proxies", &self.trusted_proxies)
-            .field("tls_cert", &self.tls_cert)
-            .field("tls_key", &self.tls_key)
-            .field("acme_domains", &self.acme_domains)
-            .field("acme_email", &self.acme_email)
-            .field("acme_staging", &self.acme_staging)
-            .field("http_redirect_listen", &self.http_redirect_listen)
-            .field("max_connections", &self.max_connections)
-            .field("metrics_enabled", &self.metrics_enabled)
-            .field("log_format", &self.log_format)
-            .field("allow_private_targets", &self.allow_private_targets)
+            .field("listen", listen)
+            .field("data_dir", data_dir)
+            .field("base_url", base_url)
+            .field("admin_password", &redact(admin_password))
+            .field("api_key", &redact(api_key))
+            .field("metrics_token", &redact(metrics_token))
+            .field("secret_key", &redact(secret_key))
+            .field("ping_body_limit", ping_body_limit)
+            .field("writer_batch_max", writer_batch_max)
+            .field("writer_flush_ms", writer_flush_ms)
+            .field("writer_queue_capacity", writer_queue_capacity)
+            .field("writer_queue_bytes", writer_queue_bytes)
+            .field("pings_kept_per_check", pings_kept_per_check)
+            .field("flips_kept_per_check", flips_kept_per_check)
+            .field("retention_interval_secs", retention_interval_secs)
+            .field("sqlite_cache_mb", sqlite_cache_mb)
+            .field("trusted_proxies", trusted_proxies)
+            .field("tls_cert", tls_cert)
+            .field("tls_key", tls_key)
+            .field("acme_domains", acme_domains)
+            .field("acme_email", acme_email)
+            .field("acme_staging", acme_staging)
+            .field("http_redirect_listen", http_redirect_listen)
+            .field("max_connections", max_connections)
+            .field("metrics_enabled", metrics_enabled)
+            .field("log_format", log_format)
+            .field("allow_private_targets", allow_private_targets)
             .finish()
     }
 }

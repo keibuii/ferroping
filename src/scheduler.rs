@@ -244,7 +244,7 @@ mod tests {
     use crate::clock::TokioClock;
     use crate::model::{Check, PingKind, Status};
     use crate::schedule::period_secs;
-    use crate::state::PingInput;
+    use crate::state::PingRequest;
     use crate::writer::WriteEvent;
     use chrono::{Duration as CDuration, TimeZone, Utc};
     use std::time::Duration;
@@ -309,11 +309,10 @@ mod tests {
         id
     }
 
-    fn ping(kind: PingKind, at: DateTime<Utc>) -> PingInput {
-        PingInput {
+    fn request(kind: PingKind) -> PingRequest {
+        PingRequest {
             kind,
             rid: None,
-            at,
             method: "GET".into(),
             remote_addr: None,
             user_agent: None,
@@ -425,7 +424,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(71)).await; // past t0+70
         settle().await; // scheduler is now parked in reserve()
         let o = registry
-            .apply_ping(&id, ping(PingKind::Success, clock.now()))
+            .apply_ping_then(&id, request(PingKind::Success), || clock.now(), |o| o)
             .unwrap();
         assert!(o.reschedule.is_none(), "Up → Up does not reschedule");
         rx.recv().await.unwrap(); // free the slot
@@ -457,7 +456,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(50)).await;
         // Registry updated, scheduler NOT told: it must notice lazily.
         h.registry
-            .apply_ping(&id, ping(PingKind::Success, h.clock.now()))
+            .apply_ping_then(&id, request(PingKind::Success), || h.clock.now(), |o| o)
             .unwrap();
         tokio::time::advance(Duration::from_secs(21)).await; // t=71s
         settle().await;
@@ -478,7 +477,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(10)).await;
         let o = h
             .registry
-            .apply_ping(&id, ping(PingKind::Start, h.clock.now()))
+            .apply_ping_then(&id, request(PingKind::Start), || h.clock.now(), |o| o)
             .unwrap();
         h.handle.schedule(id, o.reschedule.unwrap());
         tokio::time::advance(Duration::from_secs(11)).await; // t=21s > start+10
@@ -549,7 +548,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(5)).await;
         // The scheduler is not told: an Up → Up ping never reschedules.
         h.registry
-            .apply_ping(&id, ping(PingKind::Success, h.clock.now()))
+            .apply_ping_then(&id, request(PingKind::Success), || h.clock.now(), |o| o)
             .unwrap();
         tokio::time::advance(Duration::from_secs(10)).await; // past t0 + grace
         settle().await;
@@ -681,11 +680,11 @@ mod tests {
             tokio::time::advance(Duration::from_secs(30)).await;
             let o = h
                 .registry
-                .apply_ping(&id, ping(PingKind::Start, h.clock.now()))
+                .apply_ping_then(&id, request(PingKind::Start), || h.clock.now(), |o| o)
                 .unwrap();
             h.handle.schedule(id, o.reschedule.unwrap());
             h.registry
-                .apply_ping(&id, ping(PingKind::Success, h.clock.now()))
+                .apply_ping_then(&id, request(PingKind::Success), || h.clock.now(), |o| o)
                 .unwrap();
             settle().await;
         }

@@ -382,7 +382,7 @@ mod tests {
         let (pool, _d) = db::tests::test_pool().await;
         let id = check_with_pings(&pool, 120).await;
         // Move the 120 pings to pings_main, then stage one more, so a merge has work to do.
-        crate::writer::merge_staged(&pool).await.unwrap();
+        crate::db::pings::merge_staged(&pool).await.unwrap();
         sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET', 'x')")
             .bind(id.to_string())
             .bind(ts(t0()))

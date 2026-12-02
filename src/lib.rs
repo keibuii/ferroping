@@ -5,8 +5,19 @@
 pub mod app;
 pub mod clock;
 pub mod config;
+pub mod db;
 pub mod http;
+pub mod metrics;
+pub mod model;
+pub mod notify;
 pub mod ops_client;
+pub mod retention;
+pub mod schedule;
+pub mod scheduler;
+pub mod server;
+pub mod service;
+pub mod state;
+pub mod writer;
 
 use config::LogFormat;
 use tracing_subscriber::EnvFilter;
@@ -27,14 +38,3 @@ pub fn init_tracing(format: LogFormat) {
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
-pub mod db;
-pub mod metrics;
-pub mod model;
-pub mod notify;
-pub mod retention;
-pub mod schedule;
-pub mod scheduler;
-pub mod server;
-pub mod service;
-pub mod state;
-pub mod writer;

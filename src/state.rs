@@ -28,7 +28,38 @@ use crate::metrics::Impairment;
 use crate::model::{Check, CheckId, Flip, PingKey, PingKind, Status};
 use crate::schedule::{deadline, is_running};
 
-/// A ping as received by the HTTP layer.
+/// A ping as received by the HTTP layer, before it has a timestamp.
+///
+/// It has no `at` on purpose: the time must be read under the check's lock
+/// (see `Registry::apply_ping_then`), so the caller cannot supply one, and
+/// there is no placeholder value that could be read by mistake.
+#[derive(Debug, Clone)]
+pub struct PingRequest {
+    pub kind: PingKind,
+    pub rid: Option<String>,
+    pub method: String,
+    pub remote_addr: Option<IpAddr>,
+    pub user_agent: Option<String>,
+    pub body: String,
+}
+
+impl PingRequest {
+    /// Stamp the request with its time. The fields are moved, not cloned, so
+    /// the hot path allocates nothing here.
+    fn at(self, at: DateTime<Utc>) -> PingInput {
+        PingInput {
+            kind: self.kind,
+            rid: self.rid,
+            at,
+            method: self.method,
+            remote_addr: self.remote_addr,
+            user_agent: self.user_agent,
+            body: self.body,
+        }
+    }
+}
+
+/// A timestamped ping, as `on_ping` consumes it.
 #[derive(Debug, Clone)]
 pub struct PingInput {
     pub kind: PingKind,
@@ -380,34 +411,20 @@ impl Registry {
     // `WriteEvent` (with a writer slot reserved beforehand), so events for one
     // check reach the writer in exactly the order they happened in memory.
 
-    pub fn apply_ping(&self, id: &CheckId, input: PingInput) -> Option<PingOutcome> {
-        let at = input.at;
-        self.apply_ping_then(id, input, move || at, |o| o)
-    }
-
     /// `now` is called only after the check's lock is taken, and its result
-    /// replaces `input.at`. Why: two pings to one check that race for the lock
+    /// becomes the ping's time. Why: two pings to one check that race for the lock
     /// would otherwise be applied in the opposite order of their timestamps
     /// (the clock was read before waiting), and `last_ping_at` could go back.
     pub fn apply_ping_then<R>(
         &self,
         id: &CheckId,
-        mut input: PingInput,
+        request: PingRequest,
         now: impl FnOnce() -> DateTime<Utc>,
         then: impl FnOnce(PingOutcome) -> R,
     ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
-        input.at = now();
+        let input = request.at(now());
         Some(then(on_ping(entry.value_mut(), input)))
-    }
-
-    pub fn expire(
-        &self,
-        id: &CheckId,
-        now: DateTime<Utc>,
-        impaired: Impairment,
-    ) -> Option<(Flip, RuntimeSnapshot)> {
-        self.expire_then(id, now, impaired, |f, s| (f, s))
     }
 
     /// Mark the check down if due; `then` runs under the lock with the flip.
@@ -422,10 +439,6 @@ impl Registry {
         let check = entry.value_mut();
         let flip = on_deadline(check, now, impaired)?;
         Some(then(flip, RuntimeSnapshot::from(&*check)))
-    }
-
-    pub fn pause(&self, id: &CheckId, now: DateTime<Utc>) -> Option<(Flip, RuntimeSnapshot)> {
-        self.pause_then(id, now, |f, s| (f, s))
     }
 
     /// Pause the check; `then` runs under the lock with the flip.
@@ -507,6 +520,22 @@ mod tests {
             user_agent: None,
             body: String::new(),
         }
+    }
+
+    fn request(kind: PingKind) -> PingRequest {
+        PingRequest {
+            kind,
+            rid: None,
+            method: "GET".into(),
+            remote_addr: None,
+            user_agent: None,
+            body: String::new(),
+        }
+    }
+
+    /// Apply a ping to a registered check at the fixed time `at`.
+    fn apply(r: &Registry, id: &CheckId, kind: PingKind, at: DateTime<Utc>) -> Option<PingOutcome> {
+        r.apply_ping_then(id, request(kind), move || at, |o| o)
     }
 
     #[test]
@@ -737,15 +766,11 @@ mod tests {
         let id = c.id;
         r.insert(c);
         // A run starts at t0+2s.
-        r.apply_ping(&id, ping(PingKind::Start, t0() + Duration::seconds(2)))
-            .unwrap();
+        apply(&r, &id, PingKind::Start, t0() + Duration::seconds(2)).unwrap();
         // First ping applied under the lock at t0+2s... then a second whose
         // input was built earlier (t0+1s) but which gets the lock at t0+3s.
         let t3 = t0() + Duration::seconds(3);
-        let stale = ping(PingKind::Success, t0() + Duration::seconds(1));
-        let o = r
-            .apply_ping_then(&id, stale, || t3, |o| o)
-            .expect("check exists");
+        let o = apply(&r, &id, PingKind::Success, t3).expect("check exists");
         assert_eq!(r.get(&id).unwrap().last_ping_at, Some(t3));
         // 3s - 2s = 1s; had the stale input time been used it would clamp to 0.
         assert_eq!(o.record.duration_ms, Some(1000));
@@ -754,10 +779,7 @@ mod tests {
     #[test]
     fn registry_apply_ping_unknown_id_returns_none() {
         let r = Registry::new();
-        assert!(
-            r.apply_ping(&uuid::Uuid::new_v4(), ping(PingKind::Success, t0()))
-                .is_none()
-        );
+        assert!(apply(&r, &uuid::Uuid::new_v4(), PingKind::Success, t0()).is_none());
     }
 
     #[test]
@@ -767,13 +789,15 @@ mod tests {
         let id = c.id;
         r.insert(c);
         assert!(r.contains(&id));
-        let o = r.apply_ping(&id, ping(PingKind::Success, t0())).unwrap();
+        let o = apply(&r, &id, PingKind::Success, t0()).unwrap();
         assert_eq!(o.snapshot.status, Status::Up);
         assert_eq!(r.get(&id).unwrap().status, Status::Up);
         assert!(r.deadline_of(&id).is_some());
         let counts = r.count_by_status();
         assert!(counts.contains(&(Status::Up, 1)));
-        let (flip, snap) = r.expire(&id, t0() + Duration::hours(2), never()).unwrap();
+        let (flip, snap) = r
+            .expire_then(&id, t0() + Duration::hours(2), never(), |f, s| (f, s))
+            .unwrap();
         assert_eq!(flip.to, Status::Down);
         assert_eq!(snap.status, Status::Down);
         assert!(r.remove(&id).is_some());

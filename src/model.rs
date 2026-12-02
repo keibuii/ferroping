@@ -128,14 +128,6 @@ impl PingKind {
         }
     }
 
-    /// A completion ends a run: success, fail or an exit code.
-    pub fn is_completion(&self) -> bool {
-        matches!(
-            self,
-            PingKind::Success | PingKind::Fail | PingKind::ExitCode(_)
-        )
-    }
-
     pub fn is_failure(&self) -> bool {
         match self {
             PingKind::Fail => true,
@@ -298,9 +290,6 @@ mod tests {
         assert!(!PingKind::ExitCode(0).is_failure());
         assert!(PingKind::ExitCode(3).is_failure());
         assert!(PingKind::Fail.is_failure());
-        assert!(PingKind::Success.is_completion());
-        assert!(!PingKind::Start.is_completion());
-        assert!(!PingKind::Log.is_completion());
     }
 
     #[test]

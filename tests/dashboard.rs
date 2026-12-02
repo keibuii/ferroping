@@ -693,9 +693,9 @@ async fn internal_error_renders_html() {
     assert!(!body.to_lowercase().contains("sqlx"), "{body}");
 }
 
-/// A validation error re-renders the form in the mode it came from: the edit
-/// form keeps posting to its check (and has no ping-key field), the new form
-/// keeps posting to the collection (and has one).
+/// Guards the form-mode wiring: a validation error re-renders the form in the
+/// mode it came from. The edit form keeps posting to its check (and has no
+/// ping-key field); the new form keeps posting to the collection (and has one).
 #[tokio::test]
 async fn form_keeps_its_mode_after_a_validation_error() {
     let app = TestApp::spawn(|_| {}).await;
