@@ -35,9 +35,13 @@ fn parser() -> CronParser {
 /// Validate a cron expression and timezone name.
 pub fn parse_cron(expr: &str, tz: &str) -> Result<(String, chrono_tz::Tz), ScheduleError> {
     let tz = chrono_tz::Tz::from_str(tz).map_err(|_| ScheduleError::InvalidTimezone(tz.into()))?;
-    parser()
+    let cron = parser()
         .parse(expr)
         .map_err(|e| ScheduleError::InvalidCron(format!("{expr}: {e}")))?;
+    // Parsing alone accepts dates that never occur (30 February): a check
+    // with such a schedule would never be due, and so never alert.
+    cron.find_next_occurrence(&chrono::Utc::now().with_timezone(&tz), false)
+        .map_err(|_| ScheduleError::InvalidCron(format!("{expr}: this schedule never runs")))?;
     Ok((expr.trim().to_string(), tz))
 }
 
@@ -201,6 +205,20 @@ mod tests {
         let at_nine = Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, 0).unwrap();
         let next = next_expected(&Schedule::Cron { expr, tz }, at_nine).unwrap();
         assert_eq!(next, at_nine + Duration::days(1));
+    }
+
+    /// An expression that parses but can never fire (30 February, 31 April)
+    /// would give a check that is never scheduled and never alerts. Reject it
+    /// when the check is created. A rare but real date (29 February) is fine.
+    #[test]
+    fn cron_that_never_fires_is_rejected() {
+        for expr in ["0 0 30 2 *", "0 0 31 4 *"] {
+            assert!(
+                matches!(parse_cron(expr, "UTC"), Err(ScheduleError::InvalidCron(_))),
+                "{expr} was accepted"
+            );
+        }
+        assert!(parse_cron("0 0 29 2 *", "UTC").is_ok());
     }
 
     #[test]
