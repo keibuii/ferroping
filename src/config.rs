@@ -71,6 +71,8 @@ pub struct Config {
     pub acme_email: Option<String>,
     pub acme_staging: bool,
     pub http_redirect_listen: Option<String>,
+    /// Most connections open at once; more clients wait in the accept queue.
+    pub max_connections: usize,
     pub metrics_enabled: bool,
     pub log_format: LogFormat,
 }
@@ -99,6 +101,7 @@ impl Default for Config {
             acme_email: None,
             acme_staging: false,
             http_redirect_listen: None,
+            max_connections: 10_000,
             metrics_enabled: true,
             log_format: LogFormat::Pretty,
         }
@@ -138,6 +141,9 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "writer_queue_capacity and writer_batch_max must be > 0".into(),
             ));
+        }
+        if self.max_connections == 0 {
+            return Err(ConfigError::Invalid("max_connections must be > 0".into()));
         }
         if !(self.base_url.starts_with("http://") || self.base_url.starts_with("https://")) {
             return Err(ConfigError::Invalid(
@@ -205,6 +211,7 @@ impl fmt::Debug for Config {
             .field("acme_email", &self.acme_email)
             .field("acme_staging", &self.acme_staging)
             .field("http_redirect_listen", &self.http_redirect_listen)
+            .field("max_connections", &self.max_connections)
             .field("metrics_enabled", &self.metrics_enabled)
             .field("log_format", &self.log_format)
             .finish()

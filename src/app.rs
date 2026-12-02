@@ -302,7 +302,8 @@ pub async fn run_until(
             _ = died_rx => {}
         }
     };
-    let server = crate::server::serve(router, mode, redirect, stop);
+    let max_connections = state.cfg.max_connections;
+    let server = crate::server::serve(router, mode, redirect, max_connections, stop);
     tokio::pin!(server);
     let mut died = None;
     let served = tokio::select! {

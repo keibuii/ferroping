@@ -129,7 +129,7 @@ bằng dấu phẩy.
 | `FERROPING_DATA_DIR` | `./data` (`/data` trong Docker) | Cơ sở dữ liệu, khóa bí mật và chứng chỉ ACME |
 | `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | URL công khai, dùng trong URL ping và link cảnh báo |
 | `FERROPING_ADMIN_PASSWORD` | chưa đặt | Mật khẩu dashboard. Không đặt thì không đăng nhập dashboard được |
-| `FERROPING_API_KEY` | chưa đặt | Khóa REST API. Không đặt thì API bị tắt |
+| `FERROPING_API_KEY` | chưa đặt | Khóa REST API. Không đặt thì API bị tắt. Giá trị rỗng bị từ chối khi khởi động (mật khẩu và secret key cũng vậy) |
 | `FERROPING_SECRET_KEY` | tự sinh | Base64, ít nhất 64 byte; dùng để mã hóa cookie phiên. Không đặt thì tự sinh vào `<data_dir>/secret.key` |
 | `FERROPING_PING_BODY_LIMIT` | `10240` | Số byte của body ping được lưu |
 | `FERROPING_WRITER_BATCH_MAX` | `5000` | Số sự kiện trong một transaction |
@@ -145,6 +145,7 @@ bằng dấu phẩy.
 | `FERROPING_ACME_EMAIL` | chưa đặt | Email liên hệ cho Let's Encrypt |
 | `FERROPING_ACME_STAGING` | `false` | Dùng server staging của Let's Encrypt (để thử) |
 | `FERROPING_HTTP_REDIRECT_LISTEN` | chưa đặt | Khi bật TLS, nghe thêm ở đây (ví dụ `0.0.0.0:80`) và chuyển hướng sang HTTPS |
+| `FERROPING_MAX_CONNECTIONS` | `10000` | Số kết nối client mở cùng lúc tối đa; kết nối vượt quá sẽ chờ trong hàng đợi accept của hệ điều hành. Nên đặt thấp hơn giới hạn file descriptor của process |
 | `FERROPING_METRICS_ENABLED` | `true` | Bật `/metrics` |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` hoặc `json` |
 

@@ -130,7 +130,7 @@ variables.
 | `FERROPING_DATA_DIR` | `./data` (`/data` in Docker) | Database, secret key and ACME certificates |
 | `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | Public URL, used in ping URLs and alert links |
 | `FERROPING_ADMIN_PASSWORD` | unset | Dashboard password. Unset means the dashboard login is disabled |
-| `FERROPING_API_KEY` | unset | REST API key. Unset means the API is disabled |
+| `FERROPING_API_KEY` | unset | REST API key. Unset means the API is disabled. An empty value is refused at startup (as for the password and secret key) |
 | `FERROPING_SECRET_KEY` | generated | Base64, at least 64 bytes; encrypts session cookies. If unset, it is generated into `<data_dir>/secret.key` |
 | `FERROPING_PING_BODY_LIMIT` | `10240` | Bytes of a ping body that are stored |
 | `FERROPING_WRITER_BATCH_MAX` | `5000` | Events per database transaction |
@@ -146,6 +146,7 @@ variables.
 | `FERROPING_ACME_EMAIL` | unset | Contact address for Let's Encrypt |
 | `FERROPING_ACME_STAGING` | `false` | Use the Let's Encrypt staging server (for testing) |
 | `FERROPING_HTTP_REDIRECT_LISTEN` | unset | With TLS on, also listen here (e.g. `0.0.0.0:80`) and redirect to HTTPS |
+| `FERROPING_MAX_CONNECTIONS` | `10000` | Most client connections open at once; more wait in the OS accept queue. Keep it below the process's file-descriptor limit |
 | `FERROPING_METRICS_ENABLED` | `true` | Serve `/metrics` |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` or `json` |
 

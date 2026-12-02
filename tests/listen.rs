@@ -37,7 +37,7 @@ async fn start(
     state.registry.insert(check);
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        serve(router, mode, redirect, async {
+        serve(router, mode, redirect, 100, async {
             let _ = rx.await;
         })
         .await
@@ -76,7 +76,7 @@ async fn unix_socket_refuses_to_delete_regular_file() {
     let path = dir.path().join("important.txt");
     std::fs::write(&path, b"keep me").unwrap();
     let router = axum::Router::new();
-    let err = serve(router, ListenMode::Unix(path.clone()), None, async {})
+    let err = serve(router, ListenMode::Unix(path.clone()), None, 100, async {})
         .await
         .unwrap_err();
     assert!(err.to_string().contains("not a socket"), "{err}");
@@ -139,17 +139,26 @@ async fn tls_files_serve_ping() {
     )
     .await;
 
-    let client = reqwest::Client::builder()
-        .tls_danger_accept_invalid_certs(true)
-        .build()
-        .unwrap();
-    let res = client
-        .get(format!("https://localhost:{}/ping/{id}", addr.port()))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-    assert_eq!(res.text().await.unwrap(), "OK");
+    // The protocol is picked from ALPN: check both.
+    for (h1_only, want) in [
+        (false, reqwest::Version::HTTP_2),
+        (true, reqwest::Version::HTTP_11),
+    ] {
+        let mut builder = reqwest::Client::builder().tls_danger_accept_invalid_certs(true);
+        if h1_only {
+            builder = builder.http1_only();
+        }
+        let res = builder
+            .build()
+            .unwrap()
+            .get(format!("https://localhost:{}/ping/{id}", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.version(), want);
+        assert_eq!(res.text().await.unwrap(), "OK");
+    }
 }
 
 #[tokio::test]

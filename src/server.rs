@@ -12,19 +12,33 @@
 //! Rust concepts shown here:
 //! - `#[cfg(feature = "tls")]`: code that only exists when a Cargo feature is on,
 //!   so a proxy-only build carries no TLS code at all.
-//! - A hand-written accept loop: `tokio-rustls` does the TLS handshake and
-//!   `hyper-util` speaks HTTP/1 + HTTP/2 over the encrypted stream.
+//! - One hand-written accept loop for every mode (`serve_listener`): a trait
+//!   (`Listener`) hides whether connections come from TCP or a unix socket, and
+//!   a closure turns each one into the stream HTTP runs over (as is, or after a
+//!   `tokio-rustls` handshake). `hyper-util` then speaks HTTP/1 + HTTP/2.
+//! - A `Semaphore` caps open connections; a permit lives as long as its
+//!   connection task.
 //! - `tokio::sync::watch` as a broadcast "please stop" signal shared by tasks.
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{ConnectInfo, Request};
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder;
+use hyper_util::server::graceful::GracefulShutdown;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Semaphore;
+use tower_service::Service;
 
 use crate::config::Config;
 
@@ -88,10 +102,14 @@ impl ListenMode {
 ///
 /// `redirect`, when set, also runs a plain-HTTP listener that answers every
 /// request with a 308 redirect to the same path on `https://`.
+///
+/// At most `max_connections` connections are open at once; past that, new
+/// clients wait in the kernel's accept queue.
 pub async fn serve(
     router: Router,
     mode: ListenMode,
     redirect: Option<SocketAddr>,
+    max_connections: usize,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     // Fan the single shutdown future out to every listener.
@@ -104,12 +122,13 @@ pub async fn serve(
     let redirect_task = redirect.map(|addr| tokio::spawn(serve_redirect(addr, stop_rx.clone())));
 
     let result = match mode {
-        ListenMode::Tcp(addr) => serve_tcp(router, addr, stop_rx).await,
-        ListenMode::Unix(path) => serve_unix(router, path, stop_rx).await,
+        ListenMode::Tcp(addr) => serve_tcp(router, addr, stop_rx, max_connections).await,
+        ListenMode::Unix(path) => serve_unix(router, path, stop_rx, max_connections).await,
         #[cfg(feature = "tls")]
         ListenMode::TlsFiles { addr, cert, key } => {
             let config = tls::config_from_files(&cert, &key)?;
-            tls::serve(router, addr, tls::Source::Static(config), stop_rx).await
+            let source = tls::Source::Static(config);
+            tls::serve(router, addr, source, stop_rx, max_connections).await
         }
         #[cfg(feature = "tls")]
         ListenMode::Acme {
@@ -120,7 +139,7 @@ pub async fn serve(
             cache_dir,
         } => {
             let source = tls::acme_source(domains, email, staging, cache_dir);
-            tls::serve(router, addr, source, stop_rx).await
+            tls::serve(router, addr, source, stop_rx, max_connections).await
         }
         #[cfg(not(feature = "tls"))]
         ListenMode::TlsFiles { .. } | ListenMode::Acme { .. } => {
@@ -141,22 +160,165 @@ async fn stopped(mut rx: tokio::sync::watch::Receiver<bool>) {
     let _ = rx.wait_for(|v| *v).await;
 }
 
+/// A client must finish sending a request's headers within this time, or the
+/// connection is closed. Without it, a client that opens connections and then
+/// sends nothing ("slowloris") holds each one, and its file descriptor, forever.
+/// (Shorter in unit tests, which wait for it in real time.)
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How long to wait for in-flight requests on shutdown. Bounded so a stuck
+/// client cannot delay the writer's final flush until the process is killed.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// A source of connections: a TCP listener or a unix socket listener.
+trait Listener: Send + 'static {
+    type Io: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    /// The next connection and, for TCP, the peer address.
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Io, Option<SocketAddr>)>> + Send;
+}
+
+impl Listener for tokio::net::TcpListener {
+    type Io = tokio::net::TcpStream;
+    async fn accept(&self) -> io::Result<(Self::Io, Option<SocketAddr>)> {
+        let (tcp, peer) = tokio::net::TcpListener::accept(self).await?;
+        let _ = tcp.set_nodelay(true);
+        Ok((tcp, Some(peer)))
+    }
+}
+
+#[cfg(unix)]
+impl Listener for tokio::net::UnixListener {
+    type Io = tokio::net::UnixStream;
+    async fn accept(&self) -> io::Result<(Self::Io, Option<SocketAddr>)> {
+        let (stream, _) = tokio::net::UnixListener::accept(self).await?;
+        Ok((stream, None))
+    }
+}
+
+/// HTTP settings shared by every listener, for one protocol.
+///
+/// The protocol is fixed per connection (HTTP/1 for plain sockets, the ALPN
+/// choice for TLS) instead of sniffed from the first bytes: while sniffing,
+/// hyper has no timeout, so a client that sends nothing would never be dropped.
+fn http_builder(h2: bool) -> Builder<TokioExecutor> {
+    let builder = Builder::new(TokioExecutor::new());
+    if h2 {
+        let mut builder = builder.http2_only();
+        // Drop HTTP/2 connections whose peer stops answering pings.
+        builder
+            .http2()
+            .timer(TokioTimer::new())
+            .keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10));
+        builder
+    } else {
+        let mut builder = builder.http1_only();
+        // hyper ignores `header_read_timeout` unless a timer is set. It also
+        // covers the wait for the next request on a kept-alive connection.
+        builder
+            .http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT);
+        builder
+    }
+}
+
+/// The accept loop used by every listen mode.
+///
+/// `wrap` turns a raw connection into the stream HTTP is spoken over (the
+/// connection itself, or the result of a TLS handshake) and says whether that
+/// stream speaks HTTP/2. It runs inside the connection's own task, so a slow
+/// handshake never blocks `accept`. `None` drops the connection.
+async fn serve_listener<L, W, F, S>(
+    listener: L,
+    router: Router,
+    stop: tokio::sync::watch::Receiver<bool>,
+    max_connections: usize,
+    wrap: W,
+) -> anyhow::Result<()>
+where
+    L: Listener,
+    W: Fn(L::Io, Option<SocketAddr>) -> F,
+    F: Future<Output = Option<(S, bool)>> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let limit = Arc::new(Semaphore::new(max_connections.max(1)));
+    let h1 = Arc::new(http_builder(false));
+    let h2 = Arc::new(http_builder(true));
+    let graceful = GracefulShutdown::new();
+    let stop_signal = stopped(stop);
+    tokio::pin!(stop_signal);
+
+    loop {
+        // Wait for a free slot first: past the limit, clients queue in the
+        // kernel instead of each costing a task and a buffer here.
+        let permit = tokio::select! {
+            p = limit.clone().acquire_owned() => p.expect("the semaphore is never closed"),
+            _ = &mut stop_signal => break,
+        };
+        let (io, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(e) => {
+                    // Usually "too many open files": back off briefly.
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+            _ = &mut stop_signal => break,
+        };
+        let stream = wrap(io, peer);
+        let router = router.clone();
+        let (h1, h2) = (h1.clone(), h2.clone());
+        let watcher = graceful.watcher();
+        tokio::spawn(async move {
+            let _permit = permit; // released when the connection ends
+            let Some((stream, is_h2)) = stream.await else {
+                return;
+            };
+            // Give handlers the peer address (unix sockets have none).
+            let svc = hyper::service::service_fn(
+                move |mut req: hyper::Request<hyper::body::Incoming>| {
+                    if let Some(peer) = peer {
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                    }
+                    router.clone().call(req)
+                },
+            );
+            let builder = if is_h2 { h2 } else { h1 };
+            // `serve_connection`, not `_with_upgrades`: the latter ignores the
+            // protocol chosen above and sniffs again. Nothing here upgrades.
+            let conn = builder.serve_connection(TokioIo::new(stream), svc);
+            if let Err(e) = watcher.watch(conn).await {
+                tracing::debug!(error = %e, "connection error");
+            }
+        });
+    }
+
+    tracing::info!("draining connections");
+    if tokio::time::timeout(DRAIN_TIMEOUT, graceful.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("some connections did not finish in time");
+    }
+    Ok(())
+}
+
 async fn serve_tcp(
     router: Router,
     addr: SocketAddr,
     stop: tokio::sync::watch::Receiver<bool>,
+    max_connections: usize,
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("binding {addr}"))?;
     tracing::info!(%addr, "listening (http)");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(stopped(stop))
-    .await?;
-    Ok(())
+    serve_listener(listener, router, stop, max_connections, |io, _| async {
+        Some((io, false))
+    })
+    .await
 }
 
 #[cfg(unix)]
@@ -164,6 +326,7 @@ async fn serve_unix(
     router: Router,
     path: PathBuf,
     stop: tokio::sync::watch::Receiver<bool>,
+    max_connections: usize,
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::FileTypeExt;
     // A socket file left by a previous run blocks `bind`; remove it, but never
@@ -183,11 +346,12 @@ async fn serve_unix(
     tracing::info!(path = %path.display(), "listening (unix socket)");
     // No peer address over a unix socket: the proxy's X-Forwarded-For is the
     // only source, so `trusted_proxies` should include the proxy.
-    axum::serve(listener, router.into_make_service())
-        .with_graceful_shutdown(stopped(stop))
-        .await?;
+    let served = serve_listener(listener, router, stop, max_connections, |io, _| async {
+        Some((io, false))
+    })
+    .await;
     let _ = std::fs::remove_file(&path);
-    Ok(())
+    served
 }
 
 #[cfg(not(unix))]
@@ -195,6 +359,7 @@ async fn serve_unix(
     _router: Router,
     _path: PathBuf,
     _stop: tokio::sync::watch::Receiver<bool>,
+    _max_connections: usize,
 ) -> anyhow::Result<()> {
     bail!("unix sockets are not supported on this platform")
 }
@@ -249,7 +414,7 @@ fn strip_port(host: &str) -> &str {
 
 #[cfg(feature = "tls")]
 mod tls {
-    //! HTTPS: TLS handshake with rustls, then HTTP/1 or HTTP/2 via hyper.
+    //! HTTPS: TLS handshake with rustls; the shared accept loop does the rest.
 
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
@@ -258,20 +423,13 @@ mod tls {
 
     use anyhow::Context;
     use axum::Router;
-    use axum::extract::ConnectInfo;
     use futures_util::StreamExt;
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
-    use hyper_util::server::graceful::GracefulShutdown;
     use rustls::ServerConfig;
     use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tokio::io::AsyncWriteExt;
     use tokio_rustls::LazyConfigAcceptor;
-    use tower_service::Service;
 
-    /// How long to wait for in-flight requests on shutdown.
-    const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
     /// A client that has not finished the TLS handshake by now is dropped.
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -345,34 +503,16 @@ mod tls {
         addr: SocketAddr,
         source: Source,
         stop: tokio::sync::watch::Receiver<bool>,
+        max_connections: usize,
     ) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding {addr}"))?;
         tracing::info!(%addr, "listening (https)");
         let source = Arc::new(source);
-        let graceful = GracefulShutdown::new();
-        let stop_signal = super::stopped(stop);
-        tokio::pin!(stop_signal);
-
-        loop {
-            let (tcp, peer) = tokio::select! {
-                accepted = listener.accept() => match accepted {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        // Usually "too many open files": back off briefly.
-                        tracing::warn!(error = %e, "accept failed");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                },
-                _ = &mut stop_signal => break,
-            };
-            let _ = tcp.set_nodelay(true);
+        super::serve_listener(listener, router, stop, max_connections, move |tcp, peer| {
             let source = source.clone();
-            let router = router.clone();
-            let watcher = graceful.watcher();
-            tokio::spawn(async move {
+            async move {
                 let handshake = async {
                     let start =
                         LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp).await?;
@@ -390,44 +530,111 @@ mod tls {
                     };
                     start.into_stream(config).await.map(Some)
                 };
-                let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
-                    Ok(Ok(Some(tls))) => tls,
-                    Ok(Ok(None)) => return,
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                    Ok(Ok(tls)) => tls.map(|tls| {
+                        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                        (tls, h2)
+                    }),
                     Ok(Err(e)) => {
-                        tracing::debug!(%peer, error = %e, "tls handshake failed");
-                        return;
+                        let e: std::io::Error = e;
+                        tracing::debug!(?peer, error = %e, "tls handshake failed");
+                        None
                     }
-                    Err(_) => return,
-                };
-                // Give handlers the real peer address, as the TCP mode does.
-                let svc = hyper::service::service_fn(
-                    move |mut req: hyper::Request<hyper::body::Incoming>| {
-                        req.extensions_mut().insert(ConnectInfo(peer));
-                        router.clone().call(req)
-                    },
-                );
-                let builder = Builder::new(TokioExecutor::new());
-                let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls), svc);
-                if let Err(e) = watcher.watch(conn.into_owned()).await {
-                    tracing::debug!(%peer, error = %e, "connection error");
+                    Err(_) => None,
                 }
-            });
-        }
-
-        tracing::info!("draining https connections");
-        if tokio::time::timeout(DRAIN_TIMEOUT, graceful.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!("some connections did not finish in time");
-        }
-        Ok(())
+            }
+        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::strip_port;
+    use super::*;
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// Serve `router` on a free port with at most `max` connections.
+    /// Returns the address and the sender that stops the server.
+    async fn start(
+        router: Router,
+        max: usize,
+    ) -> (
+        SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(serve_listener(listener, router, rx, max, |io, _| async {
+            Some((io, false))
+        }));
+        (addr, tx, task)
+    }
+
+    fn hello() -> Router {
+        Router::new().route("/", axum::routing::get(|| async { "hi" }))
+    }
+
+    async fn get(addr: SocketAddr) -> TcpStream {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET / HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        c
+    }
+
+    /// A client that connects and never sends a request is disconnected.
+    #[tokio::test]
+    async fn idle_connection_is_closed_after_the_header_timeout() {
+        let (addr, _stop, _task) = start(hello(), 10).await;
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), idle.read_to_end(&mut buf)).await;
+        assert!(read.is_ok(), "the server kept an idle connection open");
+    }
+
+    /// Past `max_connections`, a new client waits until a slot frees up.
+    #[tokio::test]
+    async fn connection_limit_holds_new_clients_back() {
+        let (addr, _stop, _task) = start(hello(), 1).await;
+        let first = TcpStream::connect(addr).await.unwrap(); // takes the only slot
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut second = get(addr).await;
+        let mut buf = [0u8; 64];
+        let early = tokio::time::timeout(Duration::from_millis(300), second.read(&mut buf)).await;
+        assert!(early.is_err(), "answered while over the limit");
+
+        drop(first);
+        let mut body = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), second.read_to_end(&mut body))
+            .await
+            .expect("served once a slot was free")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).ends_with("hi"));
+    }
+
+    /// A request that never finishes cannot hold shutdown up forever.
+    #[tokio::test]
+    async fn shutdown_drain_is_bounded() {
+        let stuck = Router::new().route(
+            "/",
+            axum::routing::get(std::future::pending::<&'static str>),
+        );
+        let (addr, stop, task) = start(stuck, 10).await;
+        let _client = get(addr).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let begun = Instant::now();
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("drain must give up")
+            .unwrap()
+            .unwrap();
+        assert!(begun.elapsed() >= DRAIN_TIMEOUT);
+    }
 
     #[test]
     fn strip_port_variants() {
