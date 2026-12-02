@@ -80,6 +80,8 @@ impl From<NotifyError> for ApiError {
     fn from(e: NotifyError) -> Self {
         match e {
             NotifyError::InvalidConfig(m) => ApiError::InvalidInput(m),
+            // The user can fix this one (other URL, or allow private targets).
+            NotifyError::Blocked(m) => ApiError::InvalidInput(m),
             other => ApiError::Upstream(other.to_string()),
         }
     }

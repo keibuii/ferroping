@@ -48,7 +48,7 @@ async fn restart_marks_overdue_check_down_once() {
         .mount(&server)
         .await;
 
-    let a = TestApp::spawn(|_| {}).await;
+    let a = TestApp::spawn(|c| c.allow_private_targets = true).await;
     let ch = hook_channel(&a, &server.uri()).await;
     let id = create(&a, json!({"name": "job", "schedule": {"kind": "period", "period_secs": 1}, "grace_secs": 0, "channels": [ch]})).await;
     let key = a.ping_key(id.parse().unwrap());
@@ -65,7 +65,7 @@ async fn restart_marks_overdue_check_down_once() {
         "no alert while stopped"
     );
 
-    let b = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    let b = TestApp::spawn_in(dir, WriterMode::Normal, |c| c.allow_private_targets = true).await;
     eventually(Duration::from_secs(3), || async {
         server.received_requests().await.unwrap().len() == 1
     })
@@ -90,7 +90,7 @@ async fn restart_resends_pending_outbox_once() {
         .mount(&server)
         .await;
 
-    let a = TestApp::spawn(|_| {}).await;
+    let a = TestApp::spawn(|c| c.allow_private_targets = true).await;
     let ch = hook_channel(&a, &server.uri()).await;
     let id = create(&a, json!({"name": "job", "channels": [ch]})).await;
     let dir = a.shutdown().await;
@@ -119,7 +119,7 @@ async fn restart_resends_pending_outbox_once() {
         pool.close().await;
     }
 
-    let b = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    let b = TestApp::spawn_in(dir, WriterMode::Normal, |c| c.allow_private_targets = true).await;
     eventually(Duration::from_secs(3), || async {
         server.received_requests().await.unwrap().len() == 1
     })
@@ -132,7 +132,7 @@ async fn restart_resends_pending_outbox_once() {
     .await;
     let dir = b.shutdown().await;
 
-    let _c = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    let _c = TestApp::spawn_in(dir, WriterMode::Normal, |c| c.allow_private_targets = true).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

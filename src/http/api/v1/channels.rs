@@ -66,7 +66,7 @@ pub async fn create_channel(
     input: CreateChannel,
 ) -> Result<ChannelRow, ApiError> {
     let _config = state.config_lock.lock().await;
-    build_notifier(input.kind, &input.config)?;
+    build_notifier(input.kind, &input.config, state.cfg.target_policy())?;
     let row = ChannelRow {
         id: Uuid::new_v4(),
         name: validate_name(&input.name)?,
@@ -91,7 +91,7 @@ pub async fn update_channel(
         row.name = validate_name(&n)?;
     }
     if let Some(c) = input.config {
-        build_notifier(row.kind, &c)?;
+        build_notifier(row.kind, &c, state.cfg.target_policy())?;
         row.config = c;
     }
     db::channels::update(&state.pool, &row).await?;
@@ -120,7 +120,14 @@ pub async fn test_channel(state: &AppState, id: ChannelId) -> Result<(), ApiErro
     let row = db::channels::get(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
-    send_test(&state.http, row.kind, &row.config, &row.name).await?;
+    send_test(
+        &state.http,
+        row.kind,
+        &row.config,
+        &row.name,
+        state.cfg.target_policy(),
+    )
+    .await?;
     Ok(())
 }
 

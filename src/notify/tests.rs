@@ -28,9 +28,19 @@ fn down() -> Notification {
     }
 }
 
-fn client() -> reqwest::Client {
+/// wiremock listens on 127.0.0.1, so most tests must allow private targets.
+const ALLOW_PRIVATE: TargetPolicy = TargetPolicy {
+    allow_private: true,
+};
+
+/// A client guarded like the real one (resolver + redirect policy).
+fn guarded_client(policy: TargetPolicy) -> reqwest::Client {
     crate::install_crypto_provider();
-    reqwest::Client::new()
+    target::client_builder(policy).build().unwrap()
+}
+
+fn client() -> reqwest::Client {
+    guarded_client(ALLOW_PRIVATE)
 }
 
 #[test]
@@ -63,6 +73,7 @@ async fn webhook_posts_expected_json() {
     let n = build_notifier(
         ChannelKind::Webhook,
         &json!({"url": format!("{}/hook", server.uri())}),
+        ALLOW_PRIVATE,
     )
     .unwrap();
     n.send(&client(), &down()).await.unwrap();
@@ -79,7 +90,7 @@ async fn telegram_posts_send_message() {
         .mount(&server)
         .await;
     let cfg = json!({"bot_token": "TOKEN", "chat_id": "42", "api_base": server.uri()});
-    build_notifier(ChannelKind::Telegram, &cfg)
+    build_notifier(ChannelKind::Telegram, &cfg, ALLOW_PRIVATE)
         .unwrap()
         .send(&client(), &down())
         .await
@@ -105,12 +116,14 @@ async fn slack_and_discord_post_text() {
     let s = build_notifier(
         ChannelKind::Slack,
         &json!({"webhook_url": format!("{}/slack", server.uri())}),
+        ALLOW_PRIVATE,
     )
     .unwrap();
     s.send(&client(), &down()).await.unwrap();
     let d = build_notifier(
         ChannelKind::Discord,
         &json!({"webhook_url": format!("{}/discord", server.uri())}),
+        ALLOW_PRIVATE,
     )
     .unwrap();
     d.send(&client(), &down()).await.unwrap();
@@ -128,17 +141,123 @@ async fn non_2xx_is_error() {
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
-    let n = build_notifier(ChannelKind::Webhook, &json!({"url": server.uri()})).unwrap();
+    let n = build_notifier(
+        ChannelKind::Webhook,
+        &json!({"url": server.uri()}),
+        ALLOW_PRIVATE,
+    )
+    .unwrap();
     let err = n.send(&client(), &down()).await.unwrap_err();
-    assert!(matches!(err, NotifyError::Status(500, _)), "{err:?}");
+    assert!(matches!(err, NotifyError::Status(500)), "{err:?}");
+}
+
+/// The guard checks every redirect hop: an allowed endpoint that redirects
+/// to the cloud metadata address must not lead us there.
+#[tokio::test]
+async fn redirect_to_blocked_target_is_not_followed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("Location", "http://169.254.169.254/latest"),
+        )
+        .mount(&server)
+        .await;
+    let n = build_notifier(
+        ChannelKind::Webhook,
+        &json!({"url": server.uri()}),
+        ALLOW_PRIVATE,
+    )
+    .unwrap();
+    let err = n.send(&client(), &down()).await.unwrap_err();
+    assert!(matches!(err, NotifyError::Blocked(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn more_than_three_redirects_fail() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/again"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", "/again"))
+        .mount(&server)
+        .await;
+    let n = build_notifier(
+        ChannelKind::Webhook,
+        &json!({"url": server.uri()}),
+        ALLOW_PRIVATE,
+    )
+    .unwrap();
+    assert!(n.send(&client(), &down()).await.is_err());
+    // The first request and three redirects; the fourth is refused.
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+}
+
+/// A hostname (not an IP literal) passes `check_url`; the resolver is what
+/// refuses it once it resolves to a private address.
+#[tokio::test]
+async fn hostname_resolving_to_private_address_is_blocked() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let url = format!("http://localhost:{}/hook", server.address().port());
+    let deny = TargetPolicy::default();
+    let n = build_notifier(ChannelKind::Webhook, &json!({ "url": url }), deny).unwrap();
+    let err = n.send(&guarded_client(deny), &down()).await.unwrap_err();
+    assert!(matches!(err, NotifyError::Blocked(_)), "{err:?}");
+    assert!(err.to_string().contains("allow_private_targets"), "{err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A channel saved while private targets were allowed is refused at send
+/// time once they are not: `build_notifier` runs before every send. A blocked
+/// target is a normal failure: it spends an attempt and records why.
+#[tokio::test]
+async fn dispatcher_spends_an_attempt_on_a_blocked_target() {
+    let (pool, _d, id) = outbox_fixture("http://127.0.0.1:9/hook".into()).await;
+    let mut d = ctx(pool.clone());
+    d.target_policy = TargetPolicy::default();
+    assert_eq!(d.run_once(t0()).await.unwrap(), 1);
+    let (state, attempts, _) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("pending", 1));
+    let err: String = sqlx::query_scalar("SELECT last_error FROM outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(err.contains("allow_private_targets"), "{err}");
 }
 
 #[test]
 fn invalid_configs_are_rejected() {
-    assert!(build_notifier(ChannelKind::Webhook, &json!({})).is_err());
-    assert!(build_notifier(ChannelKind::Webhook, &json!({"url": "ftp://x"})).is_err());
-    assert!(build_notifier(ChannelKind::Telegram, &json!({"bot_token": "t"})).is_err());
-    assert!(build_notifier(ChannelKind::Slack, &json!({"webhook_url": "nope"})).is_err());
+    assert!(build_notifier(ChannelKind::Webhook, &json!({}), ALLOW_PRIVATE).is_err());
+    assert!(
+        build_notifier(
+            ChannelKind::Webhook,
+            &json!({"url": "ftp://x"}),
+            ALLOW_PRIVATE
+        )
+        .is_err()
+    );
+    assert!(
+        build_notifier(
+            ChannelKind::Telegram,
+            &json!({"bot_token": "t"}),
+            ALLOW_PRIVATE
+        )
+        .is_err()
+    );
+    assert!(
+        build_notifier(
+            ChannelKind::Slack,
+            &json!({"webhook_url": "nope"}),
+            ALLOW_PRIVATE
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -210,6 +329,7 @@ fn ctx_at(pool: db::SqlitePool, clock_now: DateTime<Utc>) -> dispatcher::Dispatc
         metrics: std::sync::Arc::new(crate::metrics::Metrics::default()),
         clock: std::sync::Arc::new(FixedClock(clock_now)),
         pauses: Default::default(),
+        target_policy: ALLOW_PRIVATE,
     }
 }
 
@@ -538,7 +658,7 @@ async fn telegram_retry_after_is_read_from_the_body() {
         .mount(&server)
         .await;
     let cfg = json!({"bot_token": "TOKEN", "chat_id": "42", "api_base": server.uri()});
-    let err = build_notifier(ChannelKind::Telegram, &cfg)
+    let err = build_notifier(ChannelKind::Telegram, &cfg, ALLOW_PRIVATE)
         .unwrap()
         .send(&client(), &down())
         .await

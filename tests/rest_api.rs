@@ -465,7 +465,7 @@ async fn channel_test_hits_webhook() {
         .expect(1)
         .mount(&server)
         .await;
-    let app = TestApp::spawn(|_| {}).await;
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
     let (_, v) = api(
         &app,
         reqwest::Method::POST,
@@ -485,6 +485,72 @@ async fn channel_test_hits_webhook() {
     let body: Value =
         serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
     assert_eq!(body["event"], "test");
+}
+
+/// The cloud metadata address is refused even with private targets allowed.
+#[tokio::test]
+async fn create_channel_rejects_blocked_ip_literal() {
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "meta", "kind": "webhook", "config": {"url": "http://169.254.169.254/x"}})),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("invalid_input")), "{v}");
+    assert!(
+        v["error"].as_str().unwrap().contains("never allowed"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn private_target_blocked_by_default() {
+    let server = MockServer::start().await;
+    let app = TestApp::spawn(|_| {}).await;
+    let url = format!("http://127.0.0.1:{}/hook", server.address().port());
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "hook", "kind": "webhook", "config": {"url": url}})),
+    )
+    .await;
+    assert_eq!((s, v["code"].as_str()), (400, Some("invalid_input")), "{v}");
+    let msg = v["error"].as_str().unwrap();
+    assert!(msg.contains("allow_private_targets"), "{msg}");
+    assert!(msg.contains("FERROPING_ALLOW_PRIVATE_TARGETS"), "{msg}");
+}
+
+/// The endpoint's error body may hold anything (an internal service's
+/// answer, if it is one); it must never be shown back to the user.
+#[tokio::test]
+async fn upstream_error_body_is_not_echoed() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("SECRET"))
+        .mount(&server)
+        .await;
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
+    let (_, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "hook", "kind": "webhook", "config": {"url": server.uri()}})),
+    )
+    .await;
+    let ch = v["id"].as_str().unwrap();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        &format!("/channels/{ch}/test"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 502, "{v}");
+    assert!(!v.to_string().contains("SECRET"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("500"), "{v}");
 }
 
 /// Pausing needs a writer slot. With the queue full (writer stuck or a disk

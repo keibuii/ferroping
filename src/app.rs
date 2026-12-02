@@ -220,7 +220,9 @@ pub async fn build_with(
         }
     }
 
-    let http_client = reqwest::Client::builder()
+    // Notification client: no proxy, a DNS resolver that drops blocked
+    // addresses and a redirect policy that checks every hop (`notify::target`).
+    let http_client = crate::notify::target::client_builder(cfg.target_policy())
         .user_agent(concat!("ferroping/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(10))
         .build()
@@ -248,6 +250,7 @@ pub async fn build_with(
             metrics: state.metrics.clone(),
             clock: state.clock.clone(),
             pauses: Default::default(),
+            target_policy: state.cfg.target_policy(),
         },
         state.outbox_wake.clone(),
         state.clock.clone(),

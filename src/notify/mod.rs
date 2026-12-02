@@ -8,6 +8,7 @@
 //! - `serde` to turn the stored JSON config into a typed struct per kind.
 
 pub mod dispatcher;
+pub mod target;
 
 /// Version of the webhook JSON payload, sent as its `"version"` field.
 ///
@@ -23,6 +24,7 @@ use serde_json::json;
 
 use crate::db::channels::ChannelKind;
 use crate::model::{CheckId, Status};
+pub use target::{TargetPolicy, check_url};
 
 /// What happened, in a form every channel can render.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,8 +107,14 @@ pub enum NotifyError {
     InvalidConfig(String),
     #[error("request failed: {0}")]
     Http(String),
-    #[error("endpoint answered HTTP {0}: {1}")]
-    Status(u16, String),
+    /// A non-2xx answer. The body is never read or shown: it could hold
+    /// whatever the endpoint (or an internal service a redirect led to) said,
+    /// and echoing it to users would turn ferroping into a way to read it.
+    #[error("endpoint answered HTTP {0}")]
+    Status(u16),
+    /// The target address is not allowed by the SSRF guard (see `target`).
+    #[error("{0}")]
+    Blocked(String),
     #[error("timed out")]
     Timeout,
     /// HTTP 429: the endpoint asks us to slow down, for `retry_after` if it said.
@@ -149,46 +157,67 @@ pub struct DiscordConfig {
     pub webhook_url: String,
 }
 
-fn check_url(u: &str) -> Result<(), NotifyError> {
-    if u.starts_with("http://") || u.starts_with("https://") {
-        Ok(())
-    } else {
-        Err(NotifyError::InvalidConfig(format!(
-            "not an http(s) URL: {u}"
-        )))
-    }
-}
-
 async fn post_json(
     http: &reqwest::Client,
     url: &str,
     body: &serde_json::Value,
 ) -> Result<(), NotifyError> {
-    let res = http
-        .post(url)
-        .json(body)
-        .send()
-        .await
-        // `without_url`: the URL may contain a secret (bot token, webhook key).
-        .map_err(|e| NotifyError::Http(e.without_url().to_string()))?;
+    let res = http.post(url).json(body).send().await.map_err(send_error)?;
     let status = res.status();
     if status.is_success() {
         return Ok(());
     }
-    // Read the header before `text()`, which consumes the response.
-    let header = res
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
-    let body = res.text().await.unwrap_or_default();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        // Read the header before the body, which consumes the response.
+        let header = res
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
         // Telegram sends the wait in its JSON body instead of the header.
-        let retry_after = header.or_else(|| telegram_retry_after(&body));
+        // That is the only body we ever read, and only its first few KiB.
+        let retry_after = match header {
+            Some(h) => Some(h),
+            None => telegram_retry_after(&read_capped(res, RATE_LIMIT_BODY_CAP).await),
+        };
         return Err(NotifyError::RateLimited { retry_after });
     }
-    let text: String = body.chars().take(200).collect();
-    Err(NotifyError::Status(status.as_u16(), text))
+    // Any other failure: drop the response unread (see `NotifyError::Status`).
+    Err(NotifyError::Status(status.as_u16()))
+}
+
+/// The most of a 429 body we read looking for Telegram's `retry_after`.
+const RATE_LIMIT_BODY_CAP: usize = 8 * 1024;
+
+/// Read at most `cap` bytes of a body, chunk by chunk, so a huge (or endless)
+/// body cannot make us buffer it all. A cut-off body just fails to parse.
+async fn read_capped(mut res: reqwest::Response, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = res.chunk().await {
+        let room = cap - buf.len();
+        buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if buf.len() >= cap {
+            break;
+        }
+    }
+    buf
+}
+
+/// Turn a failed `send()` into our error type.
+///
+/// The guard's refusals (from the DNS resolver or the redirect policy) come
+/// back wrapped inside reqwest's and hyper's own errors, so we walk the
+/// `source()` chain looking for a `BlockedTarget`.
+fn send_error(e: reqwest::Error) -> NotifyError {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+    while let Some(c) = cause {
+        if let Some(b) = c.downcast_ref::<target::BlockedTarget>() {
+            return NotifyError::Blocked(b.to_string());
+        }
+        cause = c.source();
+    }
+    // `without_url`: the URL may contain a secret (bot token, webhook key).
+    NotifyError::Http(e.without_url().to_string())
 }
 
 /// Parse a `Retry-After` value: either a number of seconds or an HTTP date
@@ -209,8 +238,8 @@ fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<std::tim
 }
 
 /// `parameters.retry_after` (seconds) from a Telegram Bot API error body.
-fn telegram_retry_after(body: &str) -> Option<std::time::Duration> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+fn telegram_retry_after(body: &[u8]) -> Option<std::time::Duration> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let secs = v.get("parameters")?.get("retry_after")?.as_u64()?;
     Some(std::time::Duration::from_secs(secs))
 }
@@ -262,14 +291,19 @@ fn parse<T: for<'de> Deserialize<'de>>(config: &serde_json::Value) -> Result<T, 
 }
 
 /// Build the notifier for a channel; also used to validate configs from the API.
+///
+/// `policy` decides which IP-literal targets are allowed (see `target`). This
+/// runs both when a channel is saved and before every send, so a channel saved
+/// under a looser policy is still refused after the policy is tightened.
 pub fn build_notifier(
     kind: ChannelKind,
     config: &serde_json::Value,
+    policy: TargetPolicy,
 ) -> Result<Box<dyn Notifier>, NotifyError> {
     Ok(match kind {
         ChannelKind::Webhook => {
             let c: WebhookConfig = parse(config)?;
-            check_url(&c.url)?;
+            check_url(&c.url, policy)?;
             Box::new(c)
         }
         ChannelKind::Telegram => {
@@ -280,18 +314,18 @@ pub fn build_notifier(
                 ));
             }
             if let Some(b) = &c.api_base {
-                check_url(b)?;
+                check_url(b, policy)?;
             }
             Box::new(c)
         }
         ChannelKind::Slack => {
             let c: SlackConfig = parse(config)?;
-            check_url(&c.webhook_url)?;
+            check_url(&c.webhook_url, policy)?;
             Box::new(c)
         }
         ChannelKind::Discord => {
             let c: DiscordConfig = parse(config)?;
-            check_url(&c.webhook_url)?;
+            check_url(&c.webhook_url, policy)?;
             Box::new(c)
         }
     })
@@ -303,8 +337,9 @@ pub async fn send_test(
     kind: ChannelKind,
     config: &serde_json::Value,
     name: &str,
+    policy: TargetPolicy,
 ) -> Result<(), NotifyError> {
-    let notifier = build_notifier(kind, config)?;
+    let notifier = build_notifier(kind, config, policy)?;
     tokio::time::timeout(
         dispatcher::SEND_TIMEOUT,
         notifier.send(http, &Notification::test(name)),

@@ -44,7 +44,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use super::{Notification, NotifyError, build_notifier};
+use super::{Notification, NotifyError, TargetPolicy, build_notifier};
 use crate::clock::Clock;
 use crate::db::{DbResult, outbox};
 use crate::metrics::{Metrics, add};
@@ -155,6 +155,8 @@ pub struct Dispatcher {
     pub clock: Arc<dyn Clock>,
     /// Stalled channels and when they may be tried again.
     pub pauses: Pauses,
+    /// Which targets may be sent to; checked again before every send.
+    pub target_policy: TargetPolicy,
 }
 
 impl Dispatcher {
@@ -283,14 +285,15 @@ impl Dispatcher {
             )),
             is_test: false,
         };
-        let result = match build_notifier(item.channel.kind, &item.channel.config) {
-            Ok(notifier) => {
-                tokio::time::timeout(SEND_TIMEOUT, notifier.send(&self.http, &notification))
-                    .await
-                    .unwrap_or(Err(NotifyError::Timeout))
-            }
-            Err(e) => Err(e),
-        };
+        let result =
+            match build_notifier(item.channel.kind, &item.channel.config, self.target_policy) {
+                Ok(notifier) => {
+                    tokio::time::timeout(SEND_TIMEOUT, notifier.send(&self.http, &notification))
+                        .await
+                        .unwrap_or(Err(NotifyError::Timeout))
+                }
+                Err(e) => Err(e),
+            };
         // Stamp the result with when the send finished, not when the batch
         // started: a batch can take a while (16 sends at a time, each up to
         // SEND_TIMEOUT), and a backoff counted from the start would make late
@@ -305,6 +308,10 @@ impl Dispatcher {
                 Some(rate_limit_wait(*retry_after, item.attempts))
             }
             Err(NotifyError::Timeout | NotifyError::Http(_)) => Some(backoff(1)),
+            // A blocked target is a configuration problem of this channel,
+            // not an endpoint that is struggling: no pause, and the row
+            // spends an attempt like any other failure, so it ends up
+            // `failed` with the guard's message instead of retrying forever.
             _ => None,
         };
         if let Some(pause) = pause {

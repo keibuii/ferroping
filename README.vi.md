@@ -164,6 +164,7 @@ bằng dấu phẩy.
 | `FERROPING_MAX_CONNECTIONS` | `10000` | Số kết nối client mở cùng lúc tối đa; kết nối vượt quá sẽ chờ trong hàng đợi accept của hệ điều hành. Nên đặt thấp hơn giới hạn file descriptor của process |
 | `FERROPING_METRICS_ENABLED` | `true` | Bật `/metrics` |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` hoặc `json` |
+| `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Cho phép gửi thông báo tới địa chỉ nội bộ (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). Xem [Đích gửi webhook](#đích-gửi-webhook) |
 
 Mức chi tiết của log đặt bằng `RUST_LOG` (ví dụ `RUST_LOG=ferroping=debug`).
 
@@ -265,6 +266,20 @@ dashboard. Cách gửi cảnh báo:
   để một loạt cảnh báo dồn dập không chạm giới hạn tốc độ của kênh. Các kênh
   khác nhau được gửi song song, và một kênh hỏng hay chậm không làm chậm các
   kênh còn lại.
+
+### Đích gửi webhook
+
+Ai tạo được kênh thì chọn được nơi ferroping gửi request tới, nên địa chỉ đích
+được kiểm tra (chống SSRF). Địa chỉ metadata của cloud (`169.254.0.0/16`,
+`fd00:ec2::254`), `0.0.0.0`/`::`, multicast và broadcast không bao giờ được
+phép. Địa chỉ nội bộ (loopback, `10/8`, `172.16/12`, `192.168/16`,
+`100.64/10`, `fc00::/7`, `fe80::/10`) bị từ chối trừ khi đặt
+`allow_private_targets = true` (`FERROPING_ALLOW_PRIVATE_TARGETS`), ví dụ khi
+nơi nhận webhook chạy trong cùng mạng nội bộ. Việc kiểm tra áp dụng cho các
+địa chỉ mà tên miền phân giải ra ngay lúc gửi, và cho mỗi lần chuyển hướng
+(theo tối đa 3 lần). Biến môi trường proxy không được dùng khi gửi thông báo.
+Khi đích trả lỗi, chỉ mã trạng thái HTTP được hiển thị và ghi log, không bao
+giờ là nội dung phản hồi.
 
 Kênh `webhook` nhận JSON dưới đây (`event` là `"test"` khi bấm nút **Test**):
 

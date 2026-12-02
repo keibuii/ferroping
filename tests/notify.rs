@@ -17,7 +17,7 @@ async fn end_to_end_fail_ping_triggers_webhook() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
-    let app = TestApp::spawn(|_| {}).await;
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
 
     let ch = ChannelRow {
         id: Uuid::new_v4(),
@@ -62,7 +62,7 @@ async fn notification_never_contains_the_ping_key() {
         .respond_with(ResponseTemplate::new(200))
         .mount(&server)
         .await;
-    let app = TestApp::spawn(|_| {}).await;
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
     let ch = ChannelRow {
         id: Uuid::new_v4(),
         name: "hook".into(),

@@ -75,6 +75,9 @@ pub struct Config {
     pub max_connections: usize,
     pub metrics_enabled: bool,
     pub log_format: LogFormat,
+    /// Let notifications go to private, loopback, link-local and CGNAT
+    /// addresses. Off by default (SSRF guard); see `notify::target`.
+    pub allow_private_targets: bool,
 }
 
 impl Default for Config {
@@ -104,6 +107,7 @@ impl Default for Config {
             max_connections: 10_000,
             metrics_enabled: true,
             log_format: LogFormat::Pretty,
+            allow_private_targets: false,
         }
     }
 }
@@ -177,6 +181,13 @@ impl Config {
         self.base_url.starts_with("https://")
     }
 
+    /// Which notification targets are allowed (see `notify::target`).
+    pub fn target_policy(&self) -> crate::notify::TargetPolicy {
+        crate::notify::TargetPolicy {
+            allow_private: self.allow_private_targets,
+        }
+    }
+
     /// `base_url` without a trailing slash.
     pub fn base(&self) -> &str {
         self.base_url.trim_end_matches('/')
@@ -214,6 +225,7 @@ impl fmt::Debug for Config {
             .field("max_connections", &self.max_connections)
             .field("metrics_enabled", &self.metrics_enabled)
             .field("log_format", &self.log_format)
+            .field("allow_private_targets", &self.allow_private_targets)
             .finish()
     }
 }
@@ -257,6 +269,18 @@ mod tests {
         assert_eq!(c.writer_queue_capacity, 100_000);
         assert_eq!(c.pings_kept_per_check, 100);
         assert!(c.trusted_proxies.is_empty());
+        assert!(!c.allow_private_targets);
+    }
+
+    #[test]
+    fn allow_private_targets_reads_env() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("FERROPING_ALLOW_PRIVATE_TARGETS", "true");
+            let c = Config::load(None).unwrap();
+            assert!(c.allow_private_targets);
+            assert!(c.target_policy().allow_private);
+            Ok(())
+        });
     }
 
     #[test]

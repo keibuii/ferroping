@@ -164,6 +164,7 @@ variables.
 | `FERROPING_MAX_CONNECTIONS` | `10000` | Most client connections open at once; more wait in the OS accept queue. Keep it below the process's file-descriptor limit |
 | `FERROPING_METRICS_ENABLED` | `true` | Serve `/metrics` |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` or `json` |
+| `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Let notifications go to private addresses (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). See [Webhook targets](#webhook-targets) |
 
 Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
@@ -266,6 +267,20 @@ link to the dashboard. Delivery works like this:
   another, so a burst does not trip its rate limit. Different channels are
   sent in parallel, and a channel that is down or slow does not hold up the
   others.
+
+### Webhook targets
+
+Whoever can create a channel chooses where ferroping sends requests, so the
+targets are checked (a guard against SSRF). The cloud metadata address
+(`169.254.0.0/16`, `fd00:ec2::254`), `0.0.0.0`/`::`, multicast and broadcast
+addresses are never allowed. Private addresses (loopback, `10/8`,
+`172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`) are refused
+unless `allow_private_targets = true` (`FERROPING_ALLOW_PRIVATE_TARGETS`),
+for example when your webhook receiver runs on the same network. The check
+applies to the addresses a hostname resolves to at the moment of sending, and
+to every redirect (at most 3 are followed). Proxy environment variables are
+not used for notifications. When an endpoint answers with an error, only the
+HTTP status is shown and logged, never the response body.
 
 A `webhook` channel receives this JSON (`event` is `"test"` for the **Test**
 button):
