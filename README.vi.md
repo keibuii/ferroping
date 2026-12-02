@@ -203,7 +203,8 @@ Thư mục [`examples/`](examples/) có:
   10 lần nhập sai mật khẩu dashboard hoặc API key trong 15 phút, IP đó bị khóa 15
   phút (HTTP 429, kể cả khi gửi đúng bí mật). Nếu không đặt `trusted_proxies`,
   mọi client dùng chung IP của proxy, nên một kẻ tấn công có thể khóa tất cả mọi
-  người. `/ping/` không bị giới hạn kiểu này.
+  người. Qua Unix socket, proxy cũng phải gửi `X-Forwarded-For`, nếu không mọi client
+  dùng chung một bucket. `/ping/` không bị giới hạn kiểu này.
 - **Tắt hoặc lọc access log của proxy cho `/ping/`.** Khóa ping trong URL ping
   là bí mật: ai có nó đều gửi ping được. ferroping che khóa ping trong log của
   mình, nhưng proxy thì ghi lại đầy đủ mọi URL. `examples/nginx.conf` có sẵn

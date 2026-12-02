@@ -187,13 +187,12 @@ async fn login(
     // Before comparing: a locked IP is refused even with the right password.
     if let Err(wait) = state.auth_failures.check(ip, Instant::now()) {
         let minutes = wait.as_secs().div_ceil(60).max(1);
+        let unit = if minutes == 1 { "minute" } else { "minutes" };
         let mut res = render_status(
             StatusCode::TOO_MANY_REQUESTS,
             &LoginPage {
                 enabled: state.cfg.admin_password.is_some(),
-                error: Some(format!(
-                    "Too many attempts, try again in {minutes} minutes."
-                )),
+                error: Some(format!("Too many attempts, try again in {minutes} {unit}.")),
             },
         );
         res.headers_mut()

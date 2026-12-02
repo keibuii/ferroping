@@ -204,7 +204,8 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
   wrong dashboard passwords or API keys within 15 minutes, an IP is locked out
   for 15 minutes (HTTP 429, the right secret is refused too). Without
   `trusted_proxies`, every client shares the proxy's IP, so one attacker would
-  lock everyone out. `/ping/` is never rate limited this way.
+  lock everyone out. Over a Unix socket the proxy must send `X-Forwarded-For` too, or all clients share
+  one bucket. `/ping/` is never rate limited this way.
 - **Turn off or filter the proxy's access log for `/ping/`.** The ping key in a
   ping URL is its secret: anyone who has it can send pings. ferroping masks ping
   keys in its own logs, but your proxy logs every full URL. `examples/nginx.conf` shows
