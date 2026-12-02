@@ -146,6 +146,13 @@ pub async fn render(state: &AppState) -> String {
         "# HELP ferroping_writer_batch_seconds_sum Time spent committing batches.\n# TYPE ferroping_writer_batch_seconds_sum counter\nferroping_writer_batch_seconds_sum {:.6}",
         load(&m.writer_batch_micros_sum) as f64 / 1e6
     );
+    // Every batch is one observation, so the count equals the batch counter.
+    // Together with `_sum` it gives the mean commit time: sum / count.
+    let _ = writeln!(
+        out,
+        "# HELP ferroping_writer_batch_seconds_count Committed batches (the count for _sum).\n# TYPE ferroping_writer_batch_seconds_count counter\nferroping_writer_batch_seconds_count {}",
+        load(&m.writer_batches_total)
+    );
     counter(
         &mut out,
         "ferroping_schedule_errors_total",
@@ -208,26 +215,61 @@ pub async fn render(state: &AppState) -> String {
         "ferroping_writer_queued_bytes {}",
         m.queued_bytes.load(std::sync::atomic::Ordering::Relaxed)
     );
-    let pending = crate::db::outbox::pending_count(&state.pool)
-        .await
-        .unwrap_or(-1);
-    gauge_header(
-        &mut out,
-        "ferroping_outbox_pending",
-        "Notifications waiting to be sent.",
-    );
-    let _ = writeln!(out, "ferroping_outbox_pending {pending}");
+    match crate::db::outbox::pending_count(&state.pool).await {
+        Ok(pending) => {
+            gauge_header(
+                &mut out,
+                "ferroping_outbox_pending",
+                "Notifications waiting to be sent.",
+            );
+            let _ = writeln!(out, "ferroping_outbox_pending {pending}");
+        }
+        Err(_) => scrape_error(m),
+    }
     // Rows waiting in `pings_new`: grows if merges keep failing. Omitted (never -1)
     // when the count errors or takes over a second, so a busy DB cannot stall a scrape.
     let staged =
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pings_new").fetch_one(&state.pool);
-    if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(1), staged).await {
-        gauge_header(
-            &mut out,
-            "ferroping_pings_staged",
-            "Pings waiting in the staging table to be merged.",
-        );
-        let _ = writeln!(out, "ferroping_pings_staged {n}");
+    match tokio::time::timeout(Duration::from_secs(1), staged).await {
+        Ok(Ok(n)) => {
+            gauge_header(
+                &mut out,
+                "ferroping_pings_staged",
+                "Pings waiting in the staging table to be merged.",
+            );
+            let _ = writeln!(out, "ferroping_pings_staged {n}");
+        }
+        _ => scrape_error(m),
+    }
+    // Age of the oldest alert still waiting: the flip's time of the oldest pending
+    // outbox row. Uses the injected clock (not `Utc::now`) so tests can control it.
+    let oldest = sqlx::query_scalar::<_, String>(
+        "SELECT f.at FROM flips f \
+         WHERE f.id = (SELECT MIN(flip_id) FROM outbox WHERE state = 'pending')",
+    )
+    .fetch_optional(&state.pool);
+    match tokio::time::timeout(Duration::from_secs(1), oldest).await {
+        Ok(Ok(at)) => {
+            // No pending row means age 0. A timestamp that fails to parse is an
+            // error like any other: omit the line and count it.
+            let age = match at.as_deref().map(crate::db::parse_ts).transpose() {
+                Ok(Some(t)) => Some((state.clock.now() - t).num_milliseconds().max(0) as f64 / 1e3),
+                Ok(None) => Some(0.0),
+                Err(_) => None,
+            };
+            match age {
+                Some(age) => {
+                    gauge_header(
+                        &mut out,
+                        "ferroping_outbox_oldest_pending_age_seconds",
+                        "Age of the oldest notification still waiting (0 if none).",
+                    );
+                    let _ = writeln!(out, "ferroping_outbox_oldest_pending_age_seconds {age:.3}");
+                }
+                None => scrape_error(m),
+            }
+        }
+        _ => scrape_error(m),
     }
     gauge_header(
         &mut out,
@@ -239,5 +281,106 @@ pub async fn render(state: &AppState) -> String {
         "ferroping_scheduled_checks {}",
         state.scheduler.queue_len()
     );
+    gauge_header(
+        &mut out,
+        "ferroping_writer_failing",
+        "1 while the last write batch failed.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_writer_failing {}",
+        m.writer_failing.load(Ordering::Relaxed) as u8
+    );
+    gauge_header(
+        &mut out,
+        "ferroping_merge_failing",
+        "1 while the last staged-ping merge failed.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_merge_failing {}",
+        m.merge_failing.load(Ordering::Relaxed) as u8
+    );
+    gauge_header(
+        &mut out,
+        "ferroping_writer_last_batch_timestamp_seconds",
+        "Unix time of the last committed write batch (0 if none yet).",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_writer_last_batch_timestamp_seconds {}",
+        m.writer_last_batch_secs.load(Ordering::Relaxed)
+    );
+    gauge_header(
+        &mut out,
+        "ferroping_build_info",
+        "Build information; the value is always 1.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_build_info{{version=\"{}\"}} 1",
+        env!("CARGO_PKG_VERSION")
+    );
+    // File sizes come from metadata, so they cost no DB query. A missing WAL file
+    // (no writes since a checkpoint) is a size of 0, not an error.
+    let db_path = state.cfg.database_path();
+    let mut wal_name = db_path.clone().into_os_string();
+    wal_name.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_name);
+    match std::fs::metadata(&db_path) {
+        Ok(md) => {
+            gauge_header(
+                &mut out,
+                "ferroping_db_size_bytes",
+                "Size of the database file.",
+            );
+            let _ = writeln!(out, "ferroping_db_size_bytes {}", md.len());
+        }
+        Err(_) => scrape_error(m),
+    }
+    let wal_len = match std::fs::metadata(&wal_path) {
+        Ok(md) => Some(md.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    };
+    match wal_len {
+        Some(len) => {
+            gauge_header(
+                &mut out,
+                "ferroping_db_wal_size_bytes",
+                "Size of the WAL file.",
+            );
+            let _ = writeln!(out, "ferroping_db_wal_size_bytes {len}");
+        }
+        None => scrape_error(m),
+    }
+    // Linux only: every open file or socket is one entry in /proc/self/fd (the
+    // directory listing itself holds one more, which we subtract).
+    if cfg!(target_os = "linux")
+        && let Ok(rd) = std::fs::read_dir("/proc/self/fd")
+    {
+        gauge_header(
+            &mut out,
+            "ferroping_process_open_fds",
+            "Open file descriptors.",
+        );
+        let _ = writeln!(
+            out,
+            "ferroping_process_open_fds {}",
+            rd.count().saturating_sub(1)
+        );
+    }
+    // Last, so this scrape's own failures are already counted.
+    counter(
+        &mut out,
+        "ferroping_metrics_scrape_errors_total",
+        "Scrape-time queries that failed; their series were left out.",
+        load(&m.scrape_errors_total),
+    );
     out
+}
+
+/// Note that a series was left out of this scrape because its query failed.
+fn scrape_error(m: &crate::metrics::Metrics) {
+    m.scrape_errors_total.fetch_add(1, Ordering::Relaxed);
 }

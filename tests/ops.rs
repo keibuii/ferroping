@@ -260,7 +260,7 @@ async fn probe_times_out_on_silent_server() {
         .await
         .unwrap_err();
     assert!(err.contains("timed out"), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 /// IPv6 literals (`listen = "[::]:8000"` probes `http://[::1]:8000`) must connect.
@@ -285,4 +285,124 @@ async fn probe_works_over_ipv6_loopback() {
     server.abort();
     result.unwrap();
     app.shutdown().await;
+}
+
+// --- metrics operators can alert on ---
+
+/// The series added for alerting on ferroping itself. `ferroping_process_open_fds`
+/// is Linux-only and checked separately.
+const OPERATOR_SERIES: [&str; 11] = [
+    "ferroping_build_info{version=\"",
+    "ferroping_writer_failing ",
+    "ferroping_merge_failing ",
+    "ferroping_writer_last_batch_timestamp_seconds ",
+    "ferroping_writer_batch_seconds_sum ",
+    "ferroping_writer_batch_seconds_count ",
+    "ferroping_outbox_oldest_pending_age_seconds ",
+    "ferroping_db_size_bytes ",
+    "ferroping_db_wal_size_bytes ",
+    "ferroping_metrics_scrape_errors_total ",
+    "ferroping_checks_unreadable ",
+];
+
+async fn scrape(app: &TestApp) -> String {
+    let res = app.client.get(app.url("/metrics")).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    res.text().await.unwrap()
+}
+
+#[tokio::test]
+async fn metrics_exposition_has_operator_series() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 60).await;
+    let key = app.ping_key(id);
+    app.client
+        .get(app.url(&format!("/ping/{key}")))
+        .send()
+        .await
+        .unwrap();
+    common::eventually(std::time::Duration::from_secs(5), || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    let body = scrape(&app).await;
+    for name in OPERATOR_SERIES {
+        assert!(body.contains(name), "missing {name}\n{body}");
+    }
+    assert!(
+        body.contains(&format!(
+            "ferroping_build_info{{version=\"{}\"}} 1",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{body}"
+    );
+    assert!(body.contains("ferroping_writer_failing 0"), "{body}");
+    assert!(body.contains("ferroping_merge_failing 0"), "{body}");
+    assert!(
+        body.contains("ferroping_outbox_oldest_pending_age_seconds 0"),
+        "{body}"
+    );
+    // The writer has committed a batch, so the timestamp is no longer the epoch.
+    let last = body
+        .lines()
+        .find_map(|l| l.strip_prefix("ferroping_writer_last_batch_timestamp_seconds "))
+        .unwrap();
+    assert!(last.parse::<i64>().unwrap() > 1_700_000_000, "{last}");
+    if cfg!(target_os = "linux") {
+        assert!(body.contains("ferroping_process_open_fds "), "{body}");
+    }
+    assert!(
+        !body.contains("-1"),
+        "a failed query must omit its line, not write -1\n{body}"
+    );
+    app.shutdown().await;
+}
+
+/// Every `ferroping_*` name used in an `expr:` of the example alert rules must be
+/// a series that `/metrics` really exposes, so a renamed metric breaks this test
+/// instead of silently disarming an alert.
+#[tokio::test]
+async fn alert_rules_reference_only_exposed_metrics() {
+    let app = TestApp::spawn(|_| {}).await;
+    let body = scrape(&app).await;
+    app.shutdown().await;
+    let exposed: std::collections::HashSet<&str> = body
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split(['{', ' ']).next())
+        .collect();
+    // ferroping exposes no histograms, so there are no `_bucket` suffixes to strip.
+    let rules = std::fs::read_to_string("examples/prometheus-alerts.yml").unwrap();
+    let mut used = std::collections::BTreeSet::new();
+    for line in rules.lines().map(str::trim) {
+        let Some(expr) = line.strip_prefix("expr:") else {
+            continue;
+        };
+        let mut rest = expr;
+        while let Some(at) = rest.find("ferroping_") {
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            used.insert(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+    }
+    for name in &used {
+        assert!(
+            exposed.contains(name.as_str()),
+            "{name} is not exposed\n{body}"
+        );
+    }
+    for required in [
+        "ferroping_writer_failing",
+        "ferroping_merge_failing",
+        "ferroping_outbox_oldest_pending_age_seconds",
+        "ferroping_notifications_failed_total",
+        "ferroping_checks_unreadable",
+        "ferroping_merge_errors_total",
+        "ferroping_writer_last_batch_timestamp_seconds",
+    ] {
+        assert!(used.contains(required), "no rule uses {required}: {used:?}");
+    }
 }

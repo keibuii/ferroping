@@ -1,0 +1,53 @@
+# Example Prometheus alert rules for ferroping itself. Load with `rule_files:`.
+# Thresholds are starting points; tune them to your scrape interval.
+groups:
+  - name: ferroping
+    rules:
+      - alert: FerropingWriterFailing
+        # The writer cannot save pings (disk full, DB locked). Pings get 503s.
+        expr: ferroping_writer_failing == 1
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "ferroping cannot write to its database"
+
+      - alert: FerropingMergeFailing
+        # Staged pings are not reaching the main table; ferroping_pings_staged grows.
+        expr: ferroping_merge_failing == 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "ferroping has failed to merge staged pings for 10 minutes"
+
+      - alert: FerropingAlertsStuck
+        # The oldest notification has waited more than 10 minutes.
+        expr: ferroping_outbox_oldest_pending_age_seconds > 600
+        labels: {severity: critical}
+        annotations:
+          summary: "ferroping notifications are not being delivered"
+
+      - alert: FerropingNotificationsFailing
+        expr: increase(ferroping_notifications_failed_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "ferroping notifications failed after all retries"
+
+      - alert: FerropingChecksUnreadable
+        expr: ferroping_checks_unreadable > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "some check rows could not be loaded at startup"
+
+      - alert: FerropingMergeErrors
+        expr: increase(ferroping_merge_errors_total[15m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "merging staged pings into the main table failed"
+
+      - alert: FerropingWriterStalled
+        # Pings arrive (or are refused) but no batch was committed for 10 minutes.
+        # (One line: tests/ops.rs reads each `expr:` line.)
+        expr: (time() - ferroping_writer_last_batch_timestamp_seconds > 600) and (sum(increase(ferroping_pings_total[10m])) + increase(ferroping_pings_rejected_total[10m]) > 0)
+        labels: {severity: critical}
+        annotations:
+          summary: "ferroping has not committed a write batch for 10 minutes"

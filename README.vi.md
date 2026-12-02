@@ -27,6 +27,13 @@ trên một CPU.
   Encrypt) **hoặc sau bất kỳ reverse proxy nào** (Caddy, nginx, Traefik,
   Cloudflare Tunnel…). Cũng có thể lắng nghe qua Unix socket.
 - **`/metrics`** theo định dạng Prometheus và **`/livez`** và **`/readyz`** cho việc khởi động lại và load balancer.
+  Ngoài bộ đếm ping và writer, nó còn có các metric để cảnh báo về chính ferroping:
+  `ferroping_build_info`, `ferroping_writer_failing`, `ferroping_merge_failing`,
+  `ferroping_writer_last_batch_timestamp_seconds`, `ferroping_writer_batch_seconds_sum`/`_count`,
+  `ferroping_outbox_oldest_pending_age_seconds`, `ferroping_db_size_bytes`, `ferroping_db_wal_size_bytes`,
+  `ferroping_process_open_fds` (chỉ Linux) và `ferroping_metrics_scrape_errors_total`.
+  Series nào có truy vấn lỗi trong lúc scrape sẽ bị bỏ qua (không bao giờ ghi `-1`) và được đếm ở metric cuối.
+  Rule mẫu: [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml).
 - **Gọn nhẹ**: image container 18.6 MB, khoảng 15 MB RAM với 10.000 check.
 
 ## Bắt đầu nhanh

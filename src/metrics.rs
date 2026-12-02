@@ -47,6 +47,9 @@ pub struct Metrics {
     pub writer_failing: std::sync::atomic::AtomicBool,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
+    /// Unix seconds of the last committed write batch (0 = none yet). Lets an
+    /// alert catch a writer that is alive but stuck.
+    pub writer_last_batch_secs: AtomicI64,
     pub notifications_sent_total: AtomicU64,
     /// Failed or rate-limited sends that were scheduled for another try.
     pub notifications_retried_total: AtomicU64,
@@ -58,6 +61,9 @@ pub struct Metrics {
     pub merge_errors_total: AtomicU64,
     /// True while the most recent merge failed; cleared by the next success.
     pub merge_failing: std::sync::atomic::AtomicBool,
+    /// Scrape-time queries that failed or timed out. Their series are left out
+    /// of the exposition (never written as -1), and this counter says so.
+    pub scrape_errors_total: AtomicU64,
     /// The latest moment (Unix milliseconds) at which ferroping itself could
     /// not observe pings: startup, a failing writer, a full ping queue, or a
     /// wall-clock jump. New DOWN flips are held around it (see

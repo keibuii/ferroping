@@ -27,6 +27,13 @@ on one CPU.
   certificates) **or behind any reverse proxy** (Caddy, nginx, Traefik,
   Cloudflare Tunnel…). It can also listen on a Unix socket.
 - **`/metrics`** in Prometheus format and **`/livez`** and **`/readyz`** for restarts and load balancers.
+  Besides ping and writer counters it exposes what you need to alert on ferroping itself:
+  `ferroping_build_info`, `ferroping_writer_failing`, `ferroping_merge_failing`,
+  `ferroping_writer_last_batch_timestamp_seconds`, `ferroping_writer_batch_seconds_sum`/`_count`,
+  `ferroping_outbox_oldest_pending_age_seconds`, `ferroping_db_size_bytes`, `ferroping_db_wal_size_bytes`,
+  `ferroping_process_open_fds` (Linux only) and `ferroping_metrics_scrape_errors_total`.
+  A series whose query fails during a scrape is left out (never `-1`) and counted in the last one.
+  Ready-made rules: [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml).
 - **Small**: an 18.6 MB container image and ~15 MB of RAM with 10 000 checks.
 
 ## Quick start

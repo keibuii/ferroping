@@ -424,6 +424,9 @@ async fn flush(
                 metrics.note_impaired(clock.now());
             }
             add(&metrics.writer_batches_total, 1);
+            metrics
+                .writer_last_batch_secs
+                .store(clock.now().timestamp(), Ordering::Relaxed);
             add(&metrics.writer_events_total, n);
             add(
                 &metrics.writer_batch_micros_sum,
