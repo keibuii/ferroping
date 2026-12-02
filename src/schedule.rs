@@ -229,6 +229,48 @@ mod tests {
         );
     }
 
+    /// Fall-back: on 2026-10-25 Berlin goes 03:00 CEST -> 02:00 CET, so 02:30
+    /// local happens twice (00:30Z and 01:30Z). Observed: croner picks the
+    /// FIRST occurrence (00:30Z, CEST). The job still fires once per day, not
+    /// twice: after the first occurrence the next one is the following day.
+    #[test]
+    fn cron_deadline_on_dst_fall_back() {
+        let s = parse_cron("30 2 * * *", "Europe/Berlin", t(0, 0, 0)).unwrap();
+        // The previous run was the day before: 2026-10-24 02:30 CEST = 00:30Z.
+        let last = Utc.with_ymd_and_hms(2026, 10, 24, 0, 30, 0).unwrap();
+        let first = next_expected(&s, last).unwrap();
+        assert_eq!(first, Utc.with_ymd_and_hms(2026, 10, 25, 0, 30, 0).unwrap());
+        // After the first occurrence the ambiguous 01:30Z (02:30 CET) is not
+        // used again; the next run is on the 26th at 02:30 CET = 01:30Z.
+        let second = next_expected(&s, first).unwrap();
+        assert_eq!(
+            second,
+            Utc.with_ymd_and_hms(2026, 10, 26, 1, 30, 0).unwrap()
+        );
+        // The deadline of a check pinged at the first occurrence is that
+        // second run plus grace.
+        let mut c = check(s, Status::Up);
+        c.last_ping_at = Some(first);
+        assert_eq!(
+            deadline(&c),
+            Some(Utc.with_ymd_and_hms(2026, 10, 26, 1, 31, 0).unwrap())
+        );
+    }
+
+    /// Spring-forward: on 2026-03-29 Berlin goes 02:00 CET -> 03:00 CEST, so
+    /// 02:30 local does not exist. Observed: croner shifts the run to the first
+    /// valid instant after the gap, 03:00 CEST = 01:00Z. The day is not skipped
+    /// (no false DOWN), but the expected time is 30 minutes earlier in UTC than
+    /// a normal day's 01:30Z, so a job that really runs at 01:30Z relies on grace.
+    #[test]
+    fn cron_deadline_on_dst_spring_forward() {
+        let s = parse_cron("30 2 * * *", "Europe/Berlin", t(0, 0, 0)).unwrap();
+        // Previous run: 2026-03-28 02:30 CET = 01:30Z.
+        let last = Utc.with_ymd_and_hms(2026, 3, 28, 1, 30, 0).unwrap();
+        let next = next_expected(&s, last).unwrap();
+        assert_eq!(next, Utc.with_ymd_and_hms(2026, 3, 29, 1, 0, 0).unwrap());
+    }
+
     #[test]
     fn next_expected_is_strictly_after() {
         let s = parse_cron("0 9 * * *", "UTC", t(0, 0, 0)).unwrap();

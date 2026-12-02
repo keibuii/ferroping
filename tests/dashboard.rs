@@ -299,6 +299,71 @@ async fn channel_form_creates_channel() {
     assert!(body.contains("telegram"));
 }
 
+/// The check form repeats `channels=` once per ticked box. Both links must be
+/// stored, in the DB and in the in-memory registry. The POST carries the
+/// same-origin `Origin` header, as a browser would send it.
+#[tokio::test]
+async fn dashboard_form_saves_multiple_channels() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    for name in ["one", "two"] {
+        let res = app
+            .client
+            .post(app.url("/channels"))
+            .header(COOKIE, &cookie)
+            .header("Origin", &app.base)
+            .form(&[
+                ("name", name),
+                ("kind", "telegram"),
+                ("bot_token", "123:abc"),
+                ("chat_id", "42"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 303);
+    }
+    let ids: Vec<String> = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id.to_string())
+        .collect();
+    assert_eq!(ids.len(), 2);
+
+    let res = app
+        .client
+        .post(app.url("/checks"))
+        .header(COOKIE, &cookie)
+        .header("Origin", &app.base)
+        .form(&[
+            ("name", "multi"),
+            ("schedule_kind", "period"),
+            ("period_secs", "3600"),
+            ("grace_secs", "60"),
+            ("channels", ids[0].as_str()),
+            ("channels", ids[1].as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let loc = res.headers()[LOCATION].to_str().unwrap().to_string();
+    let id: uuid::Uuid = loc.trim_start_matches("/checks/").parse().unwrap();
+    let mut linked = app.state.registry.get(&id).unwrap().channel_ids.clone();
+    linked.sort();
+    let mut want: Vec<uuid::Uuid> = ids.iter().map(|s| s.parse().unwrap()).collect();
+    want.sort();
+    assert_eq!(linked, want);
+    assert_eq!(
+        app.count(&format!(
+            "SELECT COUNT(*) FROM check_channels WHERE check_id = '{id}'"
+        ))
+        .await,
+        2
+    );
+}
+
 #[tokio::test]
 async fn static_htmx_served() {
     let app = TestApp::spawn(|_| {}).await;

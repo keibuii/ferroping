@@ -261,6 +261,49 @@ mod tests {
         assert_eq!(stats.outbox_deleted, 2);
     }
 
+    /// A flip whose alert has not been delivered yet must outlive trimming,
+    /// otherwise the dispatcher would find an outbox row pointing at nothing.
+    #[tokio::test]
+    async fn retention_keeps_flips_with_pending_outbox() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = Check::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "c",
+            period_secs(60),
+            CDuration::seconds(0),
+            t0(),
+        );
+        checks::insert(&pool, &c).await.unwrap();
+        let ch = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO channels (id, name, kind, config, created_at) VALUES (?, 'h', 'webhook', '{}', ?)")
+            .bind(&ch).bind(ts(t0())).execute(&pool).await.unwrap();
+        let mut flips = Vec::new();
+        for _ in 0..3 {
+            let id = sqlx::query("INSERT INTO flips (check_id, from_status, to_status, at, reason) VALUES (?, 'up', 'down', ?, 'x')")
+                .bind(c.id.to_string()).bind(ts(t0())).execute(&pool).await.unwrap().last_insert_rowid();
+            flips.push(id);
+        }
+        // Only the oldest flip still has an undelivered alert.
+        sqlx::query("INSERT INTO outbox (flip_id, channel_id, state, next_attempt_at, updated_at) VALUES (?, ?, 'pending', ?, ?)")
+            .bind(flips[0]).bind(&ch).bind(ts(t0())).bind(ts(t0())).execute(&pool).await.unwrap();
+        let cfg = RetentionConfig {
+            pings_kept: 100,
+            flips_kept: 1,
+            interval: std::time::Duration::from_secs(300),
+        };
+        let stats = run_once(&pool, &cfg, t0(), &[c.id], &Metrics::default())
+            .await
+            .unwrap();
+        assert_eq!(stats.flips_deleted, 1);
+        let left: Vec<i64> = sqlx::query_scalar("SELECT id FROM flips ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        // Oldest kept (pending alert), middle trimmed, newest kept (flips_kept = 1).
+        assert_eq!(left, vec![flips[0], flips[2]]);
+    }
+
     async fn check_with_pings(pool: &SqlitePool, n: i64) -> Uuid {
         let c = Check::new(
             Uuid::new_v4(),
