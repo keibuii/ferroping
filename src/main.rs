@@ -3,8 +3,9 @@
 //! the library crate so integration tests can start the app in-process.
 //!
 //! Subcommands: none (run the server), `check-config` (validate and print the
-//! configuration) and `healthcheck` (probe a running server, for container
-//! `HEALTHCHECK`s).
+//! configuration), `healthcheck` (probe a running server, for container
+//! `HEALTHCHECK`s) and `backup <DEST>` (copy the database, even while the
+//! server runs).
 //!
 //! Rust concepts shown here:
 //! - `#[tokio::main]`: a macro that turns `async fn main` into a normal `main`
@@ -41,6 +42,12 @@ enum Command {
         #[arg(long)]
         url: Option<String>,
     },
+    /// Write a consistent copy of the database to DEST (a file that must not exist).
+    /// Safe while the server runs. Also copy `secret.key` and `acme/` yourself.
+    Backup {
+        /// Where to write the copy; created with mode 0600.
+        dest: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -63,6 +70,25 @@ async fn main() -> anyhow::Result<()> {
                 Ok(()) => Ok(()),
                 Err(msg) => {
                     eprintln!("healthcheck failed: {msg}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some(Command::Backup { dest }) => {
+            // Never migrates, never creates the data dir or takes its lock:
+            // the server may be running, possibly an older version.
+            let result = async {
+                let pool = ferroping::db::open_existing(&cfg.database_path()).await?;
+                ferroping::db::backup_to(&pool, &dest).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    println!("backup written to {}", dest.display());
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("backup failed: {e}");
                     std::process::exit(1);
                 }
             }

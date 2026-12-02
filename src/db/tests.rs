@@ -641,3 +641,93 @@ fn migration_0001_is_frozen() {
          (actual hash: {actual}; before the v0.1.0 tag only, update MIGRATION_0001_SHA256 to it)"
     );
 }
+
+async fn count(pool: &SqlitePool, table: &str) -> i64 {
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn backup_creates_a_consistent_copy() {
+    let (pool, dir) = test_pool().await;
+    channels::insert(&pool, &webhook("hook")).await.unwrap();
+    channels::insert(&pool, &webhook("hook2")).await.unwrap();
+    let dest = dir.path().join("copy.db");
+
+    backup_to(&pool, &dest).await.unwrap();
+
+    // Open the copy the way `ferroping backup` opens the source: no migrations.
+    let copy = open_existing(&dest).await.unwrap();
+    for table in ["checks", "channels", "pings", "flips", "outbox", "settings"] {
+        assert_eq!(
+            count(&copy, table).await,
+            count(&pool, table).await,
+            "{table}"
+        );
+    }
+    assert_eq!(count(&copy, "channels").await, 2);
+    let verdict: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&copy)
+        .await
+        .unwrap();
+    assert_eq!(verdict, "ok");
+}
+
+#[tokio::test]
+async fn backup_refuses_existing_destination() {
+    let (pool, dir) = test_pool().await;
+    let dest = dir.path().join("copy.db");
+    std::fs::write(&dest, b"precious").unwrap();
+    assert!(backup_to(&pool, &dest).await.is_err());
+    // Even an empty file is refused, and nothing is overwritten.
+    assert_eq!(std::fs::read(&dest).unwrap(), b"precious");
+    let empty = dir.path().join("empty.db");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(backup_to(&pool, &empty).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_destination_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (pool, dir) = test_pool().await;
+    let dest = dir.path().join("copy.db");
+    backup_to(&pool, &dest).await.unwrap();
+    let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn open_existing_refuses_a_missing_file_and_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("sub").join("ferroping.db");
+    assert!(open_existing(&missing).await.is_err());
+    assert!(!dir.path().join("sub").exists());
+}
+
+#[tokio::test]
+async fn open_existing_does_not_migrate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    // A database file with no ferroping schema at all.
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let p = SqlitePool::connect_with(opts).await.unwrap();
+        sqlx::query("CREATE TABLE x (a INTEGER)")
+            .execute(&p)
+            .await
+            .unwrap();
+        p.close().await;
+    }
+    let pool = open_existing(&path).await.unwrap();
+    let tables: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'checks'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(tables, 0, "backup must never migrate the source");
+}

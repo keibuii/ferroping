@@ -399,6 +399,33 @@ Ping được nhận là áp dụng vào bộ nhớ ngay: trạng thái, hạn c
 - **Đĩa lỗi.** Nếu SQLite không ghi được, ferroping giữ lại lô và thử lại. Ping
   nhận `503` và `/readyz` báo lỗi cho đến khi đĩa hoạt động lại.
 
+## Sao lưu và khôi phục
+
+```sh
+ferroping backup /backups/ferroping-$(date +%F).db
+```
+
+Lệnh này ghi một bản sao nhất quán của database bằng `VACUUM INTO` của SQLite. Chạy
+được khi server đang hoạt động, không bao giờ chạy migration, từ chối DEST đã tồn tại
+và tạo DEST với quyền 0600 (trong đó có ping key bí mật). Hãy sao chép cả
+`<data_dir>/secret.key` và `<data_dir>/acme/`. Để khôi phục: dừng ferroping, thay
+`ferroping.db`, xóa `ferroping.db-wal` và `ferroping.db-shm`, rồi khởi động lại. Có thể
+dùng Litestream để sao lưu liên tục. Chi tiết và sổ tay xử lý sự cố (tiếng Anh):
+[`docs/operations.md`](docs/operations.md).
+
+## Dung lượng
+
+- **RAM** ≈ 600 B mỗi check + `sqlite_cache_mb` × 9 kết nối + `writer_queue_bytes`.
+- **Đĩa**, trường hợp tệ nhất: `pings_kept_per_check` × `ping_body_limit` × số check, cộng thêm index.
+
+Cách tính nằm ở [`docs/operations.md`](docs/operations.md#capacity).
+
+## Nâng cấp
+
+Migration chạy khi khởi động. Hãy sao lưu trước (`ferroping backup`). Không hỗ trợ quay
+lại bản cũ sau khi đã có migration mới: hãy khôi phục bản sao lưu trước khi nâng cấp
+và chạy bản cũ. Xem [`docs/operations.md`](docs/operations.md#upgrading-and-rolling-back).
+
 ## Hiệu năng
 
 Đo trong container Docker giới hạn **1 CPU**, với 100.000 check được ping lần

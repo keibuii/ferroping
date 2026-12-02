@@ -20,6 +20,11 @@ All notable changes to this project are documented here. The format follows
   Proxy-aware client IPs through `trusted_proxies`.
 - **Operations**: `/healthz` (fails while database writes are failing) and
   `/metrics` (Prometheus).
+- **Backup**: `ferroping backup <DEST>` writes a consistent copy of the database
+  (`VACUUM INTO`) while the server runs, without migrating or locking, with mode 0600.
+- **Operations guide** [`docs/operations.md`](docs/operations.md): what to back up,
+  restore steps, Litestream, a runbook for readiness/alert/startup failures, capacity
+  formulas, and upgrade and rollback.
 - **Retention**: keeps the last N pings and status changes per check.
 - **API versioning**: the REST API is mounted once under `/api/v1`, and webhook
   JSON carries `"version": 1`. The compatibility policy is in the README.

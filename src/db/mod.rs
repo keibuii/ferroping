@@ -33,6 +33,9 @@ pub enum DbError {
     /// A stored value could not be decoded (should never happen).
     #[error("corrupt row: {0}")]
     Corrupt(String),
+    /// A file-system problem around the database file (missing, exists, no permission).
+    #[error("{0}")]
+    File(String),
 }
 
 impl DbError {
@@ -70,9 +73,22 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
     }
     make_db_files_private(path)
         .map_err(|e| DbError::Corrupt(format!("{}: {e}", path.display())))?;
-    let opts = SqliteConnectOptions::new()
+    let opts = tuned_options(path, cache_mb).create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        // The writer keeps one connection for itself (`writer::run_writer`);
+        // everyone else shares the rest.
+        .max_connections(SHARED_CONNECTIONS + 1)
+        .connect_with(opts)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    Ok(pool)
+}
+
+/// The connection options shared by the server and `ferroping backup`: WAL,
+/// the pragmas, and a `busy_timeout`. Callers decide `create_if_missing`.
+fn tuned_options(path: &Path, cache_mb: u32) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
         .filename(path)
-        .create_if_missing(true)
         // Set before the first table exists (it can't change in WAL mode
         // afterwards). Bigger pages: fewer dirty pages per batch of pings.
         .page_size(16384)
@@ -89,15 +105,61 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
         .pragma("cache_size", format!("-{}", u64::from(cache_mb) * 1024))
         // After a checkpoint, shrink a WAL that a burst grew back to 64 MiB
         // instead of leaving it at its high-water mark forever.
-        .pragma("journal_size_limit", "67108864");
-    let pool = SqlitePoolOptions::new()
-        // The writer keeps one connection for itself (`writer::run_writer`);
-        // everyone else shares the rest.
-        .max_connections(SHARED_CONNECTIONS + 1)
+        .pragma("journal_size_limit", "67108864")
+}
+
+/// Open an existing database with ONE connection, without migrations.
+///
+/// For `ferroping backup`, which may run next to a live server that an older
+/// binary owns: a newer binary applying migrations to that file would break the
+/// running server. Refuses a missing file and creates nothing (no directory, no
+/// `-wal` of a new file).
+pub async fn open_existing(path: &Path) -> DbResult<SqlitePool> {
+    if !path.is_file() {
+        return Err(DbError::File(format!(
+            "{}: database file does not exist",
+            path.display()
+        )));
+    }
+    let opts = tuned_options(path, DEFAULT_CACHE_MB).create_if_missing(false);
+    Ok(SqlitePoolOptions::new()
+        .max_connections(1)
         .connect_with(opts)
-        .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
-    Ok(pool)
+        .await?)
+}
+
+/// Write a consistent, compacted copy of the database to `dest`.
+///
+/// Uses `VACUUM INTO`, which reads a snapshot inside one read transaction, so it
+/// is safe while the server writes (WAL). `dest` is created here with
+/// `create_new` (so an existing file, even an empty one, is refused and a race
+/// cannot overwrite) and with mode 0600 *before* SQLite writes into it: it holds
+/// secret ping keys and settings. SQLite accepts an empty target file. On
+/// failure the half-made `dest` is removed.
+pub async fn backup_to(pool: &SqlitePool, dest: &Path) -> DbResult<()> {
+    let fail = |e: std::io::Error| DbError::File(format!("{}: {e}", dest.display()));
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| DbError::File(format!("{}: path is not UTF-8", dest.display())))?;
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    drop(open.open(dest).map_err(fail)?);
+    match sqlx::query("VACUUM INTO ?")
+        .bind(dest_str)
+        .execute(pool)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(dest);
+            Err(e.into())
+        }
+    }
 }
 
 /// Create `dir` (and parents) with mode 0o700, or tighten it to 0o700 if it

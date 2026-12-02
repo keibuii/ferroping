@@ -409,6 +409,33 @@ is what makes ferroping fast, and it shapes what a crash can lose:
   retries it. Pings get `503` and `/readyz` reports the problem until it
   recovers.
 
+## Backup & restore
+
+```sh
+ferroping backup /backups/ferroping-$(date +%F).db
+```
+
+This writes a consistent copy of the database with SQLite's `VACUUM INTO`. It is safe
+while the server runs, never runs migrations, refuses a DEST that already exists, and
+creates DEST with mode 0600 (it holds the secret ping keys). Also copy
+`<data_dir>/secret.key` and `<data_dir>/acme/`. To restore: stop ferroping, replace
+`ferroping.db`, delete `ferroping.db-wal` and `ferroping.db-shm`, then start. Litestream
+works for continuous backups. Details and a runbook for failures:
+[`docs/operations.md`](docs/operations.md).
+
+## Capacity
+
+- **RAM** ≈ 600 B per check + `sqlite_cache_mb` × 9 connections + `writer_queue_bytes`.
+- **Disk**, worst case: `pings_kept_per_check` × `ping_body_limit` × checks, plus indexes.
+
+The derivation is in [`docs/operations.md`](docs/operations.md#capacity).
+
+## Upgrading
+
+Migrations run at start. Take a backup first (`ferroping backup`). Rolling back after a
+new migration is not supported: restore the pre-upgrade backup with the old binary
+instead. See [`docs/operations.md`](docs/operations.md#upgrading-and-rolling-back).
+
 ## Performance
 
 Measured in a Docker container limited to **1 CPU**, with 100 000 checks pinged
