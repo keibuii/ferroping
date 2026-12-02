@@ -158,6 +158,22 @@ impl Config {
                 "writer_queue_bytes must be > 0".into(),
             ));
         }
+        if self.writer_flush_ms == 0 {
+            // A zero interval would make the writer's timer fire in a busy loop.
+            return Err(ConfigError::Invalid("writer_flush_ms must be > 0".into()));
+        }
+        if self.sqlite_cache_mb > MAX_SQLITE_CACHE_MB {
+            return Err(ConfigError::Invalid(format!(
+                "sqlite_cache_mb must be at most {MAX_SQLITE_CACHE_MB}"
+            )));
+        }
+        if self.writer_queue_bytes < self.ping_body_limit {
+            // The byte budget is reserved per ping; a budget smaller than one
+            // body means even a single full-size ping could never be queued.
+            return Err(ConfigError::Invalid(
+                "writer_queue_bytes must be at least ping_body_limit".into(),
+            ));
+        }
         if self.max_connections == 0 {
             return Err(ConfigError::Invalid("max_connections must be > 0".into()));
         }
@@ -184,6 +200,40 @@ impl Config {
         Ok(())
     }
 
+    /// Settings that are valid but probably not what the operator meant. Each
+    /// entry is one sentence. Logged at `warn` by `app::run` and printed by
+    /// `check-config`; this is the only place these are decided, so a warning
+    /// is never logged twice.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let listen_local = listen_is_local(&self.listen);
+        if base_url_host(&self.base_url).is_some_and(is_loopback_host) && !listen_local {
+            out.push(format!(
+                "base_url ({}) points at this machine but listen ({}) is reachable from elsewhere, so the ping URLs and links ferroping shows will not work for other hosts.",
+                self.base_url, self.listen
+            ));
+        }
+        if self.admin_password.is_none() && self.api_key.is_none() {
+            out.push(
+                "Neither admin_password nor api_key is set, so there is no way to create checks."
+                    .into(),
+            );
+        }
+        if self.ping_body_limit > MAX_PING_BODY_LIMIT {
+            out.push(format!(
+                "ping_body_limit ({}) is above 1 MiB; ping bodies are cut to 1 MiB anyway.",
+                self.ping_body_limit
+            ));
+        }
+        if !self.is_https() && !listen_local {
+            out.push(format!(
+                "base_url ({}) is http:// but listen ({}) is reachable beyond this machine, so session cookies will not be marked Secure; put ferroping behind HTTPS and set an https:// base_url.",
+                self.base_url, self.listen
+            ));
+        }
+        out
+    }
+
     /// Path of the SQLite database file.
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("ferroping.db")
@@ -205,6 +255,42 @@ impl Config {
     pub fn base(&self) -> &str {
         self.base_url.trim_end_matches('/')
     }
+}
+
+/// Largest `sqlite_cache_mb` accepted (4 GiB per connection is already far
+/// beyond the 1 CPU / 4 GB target).
+const MAX_SQLITE_CACHE_MB: u32 = 4096;
+/// Ping bodies are cut to this many bytes whatever `ping_body_limit` says.
+const MAX_PING_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Host part of an `http(s)://` URL, without userinfo, port or IPv6 brackets.
+fn base_url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    Some(host_of(authority))
+}
+
+/// Strip userinfo, `:port` and `[ ]` from a `host:port` authority.
+fn host_of(authority: &str) -> &str {
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(inner) = hostport.strip_prefix('[') {
+        return inner.split(']').next().unwrap_or(inner);
+    }
+    hostport.split(':').next().unwrap_or(hostport)
+}
+
+/// `localhost`, `127.0.0.0/8` and `::1`.
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A unix socket is local (a proxy on this machine fronts it), and so is a
+/// loopback TCP address.
+fn listen_is_local(listen: &str) -> bool {
+    listen.starts_with("unix:") || is_loopback_host(host_of(listen))
 }
 
 fn redact(v: &Option<String>) -> &'static str {
@@ -333,8 +419,8 @@ mod tests {
         figment::Jail::expect_with(|jail| {
             jail.set_env("FERROPING_WRITER_QUEUE_BYTES", "0");
             assert!(Config::load(None).is_err());
-            jail.set_env("FERROPING_WRITER_QUEUE_BYTES", "1024");
-            assert_eq!(Config::load(None).unwrap().writer_queue_bytes, 1024);
+            jail.set_env("FERROPING_WRITER_QUEUE_BYTES", "20480");
+            assert_eq!(Config::load(None).unwrap().writer_queue_bytes, 20480);
             Ok(())
         });
     }
@@ -375,5 +461,150 @@ mod tests {
         assert!(!c.is_https());
         c.base_url = "https://ping.example.com".into();
         assert!(c.is_https());
+    }
+
+    fn cfg(f: impl FnOnce(&mut Config)) -> Config {
+        let mut c = Config {
+            admin_password: Some("pw".into()),
+            ..Config::default()
+        };
+        f(&mut c);
+        c
+    }
+
+    fn has(c: &Config, needle: &str) -> bool {
+        c.warnings().iter().any(|w| w.contains(needle))
+    }
+
+    #[test]
+    fn default_config_with_a_password_has_no_warnings() {
+        assert!(cfg(|_| {}).warnings().is_empty());
+    }
+
+    #[test]
+    fn warns_when_base_url_is_loopback_but_listen_is_public() {
+        let c = cfg(|c| c.listen = "0.0.0.0:8000".into());
+        assert!(has(&c, "points at this machine"));
+        // Loopback listener, unix socket, and a real hostname are all fine.
+        assert!(!has(&cfg(|_| {}), "points at this machine"));
+        let c = cfg(|c| c.listen = "unix:/run/f.sock".into());
+        assert!(!has(&c, "points at this machine"));
+        let c = cfg(|c| {
+            c.listen = "0.0.0.0:8000".into();
+            c.base_url = "https://ping.example.com".into();
+        });
+        assert!(!has(&c, "points at this machine"));
+    }
+
+    #[test]
+    fn loopback_detection_covers_localhost_127_and_ipv6() {
+        for base in [
+            "http://localhost:8000",
+            "http://LOCALHOST",
+            "http://127.0.0.1",
+            "http://127.1.2.3:80/x",
+            "http://[::1]:8000",
+        ] {
+            let c = cfg(|c| {
+                c.base_url = base.into();
+                c.listen = "0.0.0.0:8000".into();
+            });
+            assert!(has(&c, "points at this machine"), "{base}");
+        }
+        for listen in ["localhost:8000", "127.9.9.9:1", "[::1]:8000"] {
+            let c = cfg(|c| c.listen = listen.into());
+            assert!(c.warnings().is_empty(), "{listen}: {:?}", c.warnings());
+        }
+    }
+
+    #[test]
+    fn warns_when_nothing_can_create_checks() {
+        let c = Config::default();
+        assert!(has(&c, "no way to create checks"));
+        assert!(!has(&cfg(|_| {}), "no way to create checks"));
+        let c = cfg(|c| {
+            c.admin_password = None;
+            c.api_key = Some("k".into());
+        });
+        assert!(!has(&c, "no way to create checks"));
+    }
+
+    #[test]
+    fn warns_when_ping_body_limit_exceeds_1_mib() {
+        let c = cfg(|c| {
+            c.ping_body_limit = 1024 * 1024 + 1;
+            c.writer_queue_bytes = 8 * 1024 * 1024;
+        });
+        assert!(has(&c, "ping_body_limit"));
+        let c = cfg(|c| c.ping_body_limit = 1024 * 1024);
+        assert!(!has(&c, "ping_body_limit"));
+    }
+
+    #[test]
+    fn warns_about_insecure_cookies_only_for_plain_http_on_a_public_listener() {
+        let w = |base: &str, listen: &str| {
+            has(
+                &cfg(|c| {
+                    c.base_url = base.into();
+                    c.listen = listen.into();
+                }),
+                "not be marked Secure",
+            )
+        };
+        assert!(w("http://example.com", "0.0.0.0:8000"));
+        assert!(!w("https://example.com", "0.0.0.0:8000"));
+        assert!(!w("http://127.0.0.1:8000", "127.0.0.1:8000"));
+        assert!(!w("http://example.com", "unix:/run/ferroping.sock"));
+    }
+
+    #[test]
+    fn flush_ms_zero_is_rejected() {
+        let c = cfg(|c| c.writer_flush_ms = 0);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("writer_flush_ms")
+        );
+    }
+
+    #[test]
+    fn oversized_sqlite_cache_is_rejected() {
+        assert!(cfg(|c| c.sqlite_cache_mb = 4096).validate().is_ok());
+        let c = cfg(|c| c.sqlite_cache_mb = 4097);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("sqlite_cache_mb")
+        );
+    }
+
+    #[test]
+    fn queue_bytes_smaller_than_one_ping_body_is_rejected() {
+        let c = cfg(|c| {
+            c.ping_body_limit = 10_240;
+            c.writer_queue_bytes = 10_239;
+        });
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("writer_queue_bytes")
+        );
+        assert!(cfg(|c| c.writer_queue_bytes = 10_240).validate().is_ok());
+    }
+
+    #[test]
+    fn debug_output_never_contains_any_secret() {
+        let c = cfg(|c| {
+            c.admin_password = Some("s3cret-pw".into());
+            c.api_key = Some("s3cret-api".into());
+            c.metrics_token = Some("s3cret-met".into());
+            c.secret_key = Some("s3cret-key".into());
+        });
+        for form in [format!("{c:?}"), format!("{c:#?}")] {
+            assert!(!form.contains("s3cret"), "{form}");
+        }
     }
 }

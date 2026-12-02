@@ -60,7 +60,7 @@ cargo install --git https://github.com/KeiBuii/ferroping
 FERROPING_ADMIN_PASSWORD=change-me ferroping
 ```
 
-`ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi thoát.
+`ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi in mỗi cảnh báo trên một dòng `warning:` cho các thiết lập hợp lệ nhưng có thể sai (ví dụ chưa đặt `admin_password` hay `api_key`, hoặc `base_url` là loopback trong khi `listen` mở ra ngoài). Lệnh thoát với mã 1 nếu cấu hình không hợp lệ.
 
 ### Gửi ping
 

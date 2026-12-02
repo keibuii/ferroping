@@ -61,7 +61,9 @@ FERROPING_ADMIN_PASSWORD=change-me ferroping
 ```
 
 `ferroping check-config` prints the effective configuration (secrets redacted)
-and exits.
+and one `warning:` line for each setting that is valid but probably wrong
+(for example no `admin_password` or `api_key`, or a loopback `base_url` with a
+public `listen`). It exits 1 if the configuration is invalid.
 
 ### Send a ping
 

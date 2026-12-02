@@ -646,8 +646,11 @@ const RETRY_MIN: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// Once shutdown has started (drain set or channel closed), give up on a
 /// failing database after this long in total, so shutdown cannot hang forever
-/// on a broken disk.
-const SHUTDOWN_RETRY_BUDGET: Duration = Duration::from_secs(10);
+/// on a broken disk. It must stay below `app::WRITER_JOIN_TIMEOUT` (10 s, a
+/// compile-time assertion there checks it): the writer's own give-up path
+/// has to win, so it can close its connection and let the pool shut down
+/// cleanly instead of `shutdown` timing out first.
+pub(crate) const SHUTDOWN_RETRY_BUDGET: Duration = Duration::from_secs(8);
 
 #[cfg(test)]
 mod tests {
@@ -901,7 +904,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        // Paused (auto-advancing) time from here: the 10 s budget passes at
+        // Paused (auto-advancing) time from here: the 8 s budget passes at
         // once. Not from the start: pool setup must not see time jump.
         tokio::time::pause();
         let started = tokio::time::Instant::now();

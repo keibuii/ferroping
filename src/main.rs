@@ -17,7 +17,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Validate the configuration and print it (secrets redacted).
+    /// Validate the configuration, print it (secrets redacted) and any warnings.
     CheckConfig,
     /// Probe a running server and exit 0 (healthy) or 1. For container HEALTHCHECKs.
     Healthcheck {
@@ -34,6 +34,11 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Command::CheckConfig) => {
             println!("{cfg:#?}");
+            // One line per warning; exit 0 because the config is valid
+            // (an invalid one already failed in `Config::load`, exit 1).
+            for w in cfg.warnings() {
+                println!("warning: {w}");
+            }
             Ok(())
         }
         Some(Command::Healthcheck { url }) => {

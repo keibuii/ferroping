@@ -127,7 +127,7 @@ impl Background {
         //    and closes its own connection (step 3) before it returns.
         let _ = self.drain.send(true);
         if let Some(writer) = self.writer {
-            match tokio::time::timeout(Duration::from_secs(10), writer).await {
+            match tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer).await {
                 Ok(Ok(())) => tracing::info!("writer flushed"),
                 // Panicked (or was cancelled): whatever it still held is
                 // lost. Its connection went back with the unwinding, so
@@ -139,7 +139,9 @@ impl Background {
                     // It still holds its connection, so `pool.close()` would
                     // wait for it forever. SQLite replays the WAL on the next
                     // start; nothing committed is lost.
-                    tracing::warn!("writer did not finish within 10s; database left open");
+                    tracing::warn!(
+                        "writer did not finish within its join timeout; database left open"
+                    );
                     return;
                 }
             }
@@ -363,19 +365,26 @@ pub async fn shutdown_signal() {
     tracing::info!("shutdown requested");
 }
 
+/// How long `shutdown` waits for the writer thread. The writer's own
+/// give-up budget (`writer::SHUTDOWN_RETRY_BUDGET`) must stay below this,
+/// or this timeout would fire first and leave the database open.
+pub(crate) const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+const _: () = assert!(
+    crate::writer::SHUTDOWN_RETRY_BUDGET.as_millis() < WRITER_JOIN_TIMEOUT.as_millis(),
+    "the writer's shutdown retry budget must be below the join timeout"
+);
+
 /// Run ferroping until Ctrl-C / SIGTERM.
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     crate::init_tracing(cfg.log_format);
     crate::install_crypto_provider();
     // Validate the listen settings before touching the database.
     let mode = crate::server::ListenMode::from_config(&cfg)?;
-    if cookies_not_secure(&cfg, &mode) {
-        tracing::warn!(
-            base_url = %cfg.base_url,
-            listen = %cfg.listen,
-            "base_url is http:// but ferroping is reachable beyond this machine: \
-             session cookies will not be marked Secure. Put it behind HTTPS and set an https:// base_url"
-        );
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting ferroping");
+    // `Config`'s Debug impl redacts every secret, so this is safe to log.
+    tracing::debug!(config = ?cfg, "effective configuration");
+    for w in cfg.warnings() {
+        tracing::warn!("{w}");
     }
     let redirect = cfg
         .http_redirect_listen
@@ -387,20 +396,6 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         .transpose()?;
     let (router, state, background) = build(cfg, Arc::new(SystemClock)).await?;
     run_until(router, state, background, mode, redirect, shutdown_signal()).await
-}
-
-/// True when the dashboard is likely exposed over plain HTTP: an `http://` base_url
-/// with a listener that is neither loopback nor a unix socket (which a local proxy
-/// usually fronts). Pure, so it is unit-tested without starting a server.
-fn cookies_not_secure(cfg: &Config, mode: &crate::server::ListenMode) -> bool {
-    use crate::server::ListenMode;
-    let local = match mode {
-        ListenMode::Unix(_) => true,
-        ListenMode::Tcp(a)
-        | ListenMode::TlsFiles { addr: a, .. }
-        | ListenMode::Acme { addr: a, .. } => a.ip().is_loopback(),
-    };
-    !cfg.is_https() && !local
 }
 
 /// Serve until `stop` resolves or a background task ends, then shut down in
@@ -453,23 +448,6 @@ pub async fn run_until(
 mod tests {
     use super::*;
     use crate::server::ListenMode;
-
-    #[test]
-    fn warns_only_for_plain_http_on_a_public_listener() {
-        let cfg = |base: &str, listen: &str| Config {
-            base_url: base.into(),
-            listen: listen.into(),
-            ..Config::default()
-        };
-        let check = |base: &str, listen: &str| {
-            let c = cfg(base, listen);
-            cookies_not_secure(&c, &ListenMode::from_config(&c).unwrap())
-        };
-        assert!(check("http://example.com", "0.0.0.0:8000"));
-        assert!(!check("https://example.com", "0.0.0.0:8000"));
-        assert!(!check("http://127.0.0.1:8000", "127.0.0.1:8000"));
-        assert!(!check("http://example.com", "unix:/run/ferroping.sock"));
-    }
 
     async fn test_app(dir: &tempfile::TempDir) -> (Router, AppState, Background) {
         test_app_with(dir, |_| {}).await
