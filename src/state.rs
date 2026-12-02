@@ -315,13 +315,21 @@ impl Registry {
     }
 
     /// Up to `limit` checks matching `filter` whose key comes after `after`,
-    /// in `ListKey` order. Reading every check is O(n), but only small keys
-    /// are kept while scanning, and only the returned page is cloned.
+    /// in `ListKey` order, each with the key it was selected by. Reading
+    /// every check is O(n), but only small keys are kept while scanning, and
+    /// only the returned page is cloned.
     ///
-    /// The page is read in two steps (keys, then copies), so a check renamed
-    /// or deleted in between may appear slightly out of order or be missing
-    /// from this page. A listing is a snapshot; that is acceptable.
-    pub fn page(&self, filter: &ListFilter, after: Option<ListKey>, limit: usize) -> Vec<Check> {
+    /// The page is read in two steps (keys, then copies). A check renamed in
+    /// between is returned with its new name but under its old key, and a
+    /// check deleted in between is left out. Callers build the next cursor
+    /// from the returned key, never from the copy, so a rename cannot make
+    /// the next page skip or repeat rows.
+    pub fn page(
+        &self,
+        filter: &ListFilter,
+        after: Option<ListKey>,
+        limit: usize,
+    ) -> Vec<(ListKey, Check)> {
         if limit == 0 {
             return Vec::new();
         }
@@ -348,8 +356,23 @@ impl Registry {
         // rebuilt during this sort.
         best.into_sorted_vec()
             .into_iter()
-            .filter_map(|(_, id)| self.get(&id))
+            .filter_map(|key| {
+                let check = self.get(&key.1)?;
+                Some((key, check))
+            })
             .collect()
+    }
+
+    /// How many checks match `filter`, without cloning any.
+    pub fn count(&self, filter: &ListFilter) -> usize {
+        let q_lower = filter.q.as_deref().map(str::to_lowercase);
+        let mut n = 0;
+        self.for_each(|c| {
+            if filter.matches(c, q_lower.as_deref()) {
+                n += 1;
+            }
+        });
+        n
     }
 
     // State changes come in two forms. The `_then` form runs a closure while
@@ -792,8 +815,12 @@ mod tests {
                 break;
             }
             sizes.push(page.len());
-            after = page.last().map(key);
-            seen.extend(page.iter().map(key));
+            // The cursor is the selection key returned with each row.
+            after = page.last().map(|(k, _)| k.clone());
+            for (k, c) in &page {
+                assert_eq!(*k, key(c));
+            }
+            seen.extend(page.iter().map(|(k, _)| k.clone()));
         }
         assert_eq!(sizes, [100, 100, 50]);
         let mut sorted = seen.clone();
@@ -804,6 +831,27 @@ mod tests {
         assert!(r.page(&all, None, 0).is_empty());
     }
 
+    /// The cursor comes from the key used to select the row: renaming the
+    /// last row of a page afterwards does not make the next page skip rows.
+    #[test]
+    fn cursor_is_the_selection_key() {
+        let r = Registry::new();
+        for n in ["a", "b", "c", "d"] {
+            r.insert(named(n, Status::New, &[]));
+        }
+        let all = ListFilter::default();
+        let first = r.page(&all, None, 2);
+        let (last_key, last) = first.last().unwrap().clone();
+        assert_eq!(last.name, "b");
+        r.update_config(&last.id, |c| c.name = "zz".into());
+        let next: Vec<String> = r
+            .page(&all, Some(last_key), 2)
+            .into_iter()
+            .map(|(_, c)| c.name)
+            .collect();
+        assert_eq!(next, ["c", "d"]);
+    }
+
     #[test]
     fn filter_by_status_and_tag() {
         let r = Registry::new();
@@ -812,7 +860,10 @@ mod tests {
         r.insert(named("Staging DB", Status::Down, &["staging"]));
         r.insert(named("logs", Status::Paused, &["Ops"]));
         let names = |f: ListFilter| -> Vec<String> {
-            r.page(&f, None, 10).into_iter().map(|c| c.name).collect()
+            r.page(&f, None, 10)
+                .into_iter()
+                .map(|(_, c)| c.name)
+                .collect()
         };
 
         let down = ListFilter {
@@ -851,6 +902,12 @@ mod tests {
         names.sort();
         assert_eq!(names, ["a", "b"]);
         assert!(r.count_by_status().contains(&(Status::Down, 1)));
+        let down = ListFilter {
+            status: Some(Status::Down),
+            ..Default::default()
+        };
+        assert_eq!(r.count(&down), 1);
+        assert_eq!(r.count(&ListFilter::default()), 2);
     }
 
     #[test]

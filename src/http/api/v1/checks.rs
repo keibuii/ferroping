@@ -366,16 +366,16 @@ pub fn list_page(
     limit: usize,
 ) -> Result<(Vec<Check>, Option<String>), ApiError> {
     let after = after.map(decode_cursor).transpose()?;
-    let mut checks = state.registry.page(filter, after, limit + 1);
-    let next = if checks.len() > limit {
-        checks.truncate(limit);
-        checks
-            .last()
-            .map(|c| encode_cursor(&(c.name.to_lowercase(), c.id)))
+    let mut page = state.registry.page(filter, after, limit + 1);
+    // The cursor is the key the last row was selected by, not one rebuilt
+    // from its copy: the check may have been renamed in between.
+    let next = if page.len() > limit {
+        page.truncate(limit);
+        page.last().map(|(key, _)| encode_cursor(key))
     } else {
         None
     };
-    Ok((checks, next))
+    Ok((page.into_iter().map(|(_, c)| c).collect(), next))
 }
 
 /// How long pausing waits for a slot in the writer queue before giving up.

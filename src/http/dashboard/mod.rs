@@ -220,6 +220,12 @@ pub struct ListView {
     /// Link back to the first page, when not on it. A cursor only points
     /// forward, so "first page" replaces a "previous" link.
     pub first_url: Option<String>,
+    /// Down checks matching `q`, shown above the table on the first page
+    /// (no cursor, no status filter). The table is in name order, so on a
+    /// large install a Down check could otherwise be many pages deep.
+    pub down: Vec<CheckRow>,
+    /// When `down` is truncated: how many there are, and the link to see all.
+    pub down_more: Option<(usize, String)>,
     /// What the 5 s HTMX refresh requests: the same page and filter.
     pub partial_url: String,
     pub q: String,
@@ -241,6 +247,26 @@ fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ApiError>
     };
     let (checks, next) = list_page(state, &filter, p.after.as_deref(), DASHBOARD_PAGE)?;
     let now = state.clock.now();
+    let (mut down, mut down_more) = (Vec::new(), None);
+    if p.after.is_none() && p.status.is_none() {
+        let down_filter = ListFilter {
+            status: Some(Status::Down),
+            ..filter.clone()
+        };
+        let (checks, more) = list_page(state, &down_filter, None, DASHBOARD_PAGE)?;
+        down = checks.iter().map(|c| CheckRow::new(c, now)).collect();
+        if more.is_some() {
+            let all_down = ListParams {
+                q: p.q.clone(),
+                status: Some(Status::Down.as_str().to_string()),
+                after: None,
+            };
+            down_more = Some((
+                state.registry.count(&down_filter),
+                with_query("/", &all_down.filter_query()),
+            ));
+        }
+    }
     let filter_qs = p.filter_query();
     let cursor_qs = |c: &str| {
         form_urlencoded::Serializer::new(String::new())
@@ -256,6 +282,8 @@ fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ApiError>
         filtered: p.q.is_some() || p.status.is_some(),
         next_url: next.map(|c| with_query("/", &join_query(&filter_qs, &cursor_qs(&c)))),
         first_url: p.after.is_some().then(|| with_query("/", &filter_qs)),
+        down,
+        down_more,
         partial_url: with_query("/partials/checks", &here),
         q: p.q.unwrap_or_default(),
         status: p.status.unwrap_or_default(),

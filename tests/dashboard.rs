@@ -555,3 +555,45 @@ async fn dashboard_partial_respects_page_and_filter() {
     let (s, _) = get(&app, "/partials/checks?after=%21%21", &cookie).await;
     assert_eq!(s, 400);
 }
+
+/// Down checks are shown above the table on the first page, whatever their
+/// name, so the 5 s refresh of page 1 never hides an outage on a later page.
+#[tokio::test]
+async fn down_checks_are_shown_first_on_page_one() {
+    let app = TestApp::spawn(|_| {}).await;
+    for i in 0..105 {
+        api_create(&app, &format!("job-{i:03}")).await;
+    }
+    let zzz = api_create(&app, "zzz").await;
+    let key = app.ping_key(zzz.parse().unwrap());
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{key}/fail")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let cookie = login(&app).await;
+
+    for path in ["/", "/partials/checks"] {
+        let (s, body) = get(&app, path, &cookie).await;
+        assert_eq!(s, 200);
+        assert!(
+            body.contains("class=\"down-first\""),
+            "{path}: no Down block"
+        );
+        assert!(body.contains(">zzz</a>"), "{path}: zzz is not on page 1");
+        assert!(!body.contains("job-100"), "{path}");
+    }
+    // Same search: the block follows `q`.
+    let (_, other) = get(&app, "/partials/checks?q=job", &cookie).await;
+    assert!(!other.contains(">zzz</a>"));
+    // Not on later pages, nor when a status filter is chosen.
+    let (_, page1) = get(&app, "/partials/checks", &cookie).await;
+    let start = page1.find("after=").unwrap() + 6;
+    let after = &page1[start..start + page1[start..].find(['"', '&']).unwrap()];
+    let (_, page2) = get(&app, &format!("/partials/checks?after={after}"), &cookie).await;
+    assert!(!page2.contains("class=\"down-first\""));
+    let (_, up) = get(&app, "/partials/checks?status=new", &cookie).await;
+    assert!(!up.contains("class=\"down-first\""));
+}

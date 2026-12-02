@@ -25,6 +25,8 @@ a.badge { text-decoration:none; }
 .filters { display:flex; gap:.5rem; margin-bottom:1rem; }
 .filters input { flex:1; }
 .filters select { width:auto; }
+.down-first { margin-bottom:1.25rem; }
+.down-first h2 { font-size:1rem; color:var(--down); margin:0 0 .4rem; }
 .pager { display:flex; gap:1rem; justify-content:flex-end; margin-top:.75rem; }
 .tags { color:var(--muted); font-size:.85rem; }
 .muted { color:var(--muted); }
