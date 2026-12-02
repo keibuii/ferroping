@@ -6,6 +6,9 @@
 *.toml    text
 *.md      text diff=markdown
 *.sql     text
+# The migration checksum (sqlx) and the freeze test hash the exact bytes. `eol=lf`
+# (not `-text`) keeps them LF on a Windows checkout while still normalising on commit.
+migrations/*.sql  text eol=lf
 *.html    text diff=html
 *.css     text diff=css
 *.yml     text

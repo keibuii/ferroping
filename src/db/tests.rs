@@ -620,3 +620,24 @@ async fn load_all_skips_unreadable_rows() {
     assert_eq!(loaded.unreadable.len(), 1);
     assert_eq!(loaded.unreadable[0].0, bad_id);
 }
+
+/// SHA-256 of `migrations/0001_init.sql` as released. Update only before v0.1.0 is
+/// tagged; after that, never.
+const MIGRATION_0001_SHA256: &str =
+    "e1f0b018d44262a9063b56d775ade5da3b55e23e60c7b1e31351c3f4b64228eb";
+
+/// sqlx stores a checksum of every applied migration and refuses to start when it no
+/// longer matches, so editing a released migration breaks every existing database.
+/// This test turns that into a failure at review time instead of at upgrade time.
+#[test]
+fn migration_0001_is_frozen() {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(include_bytes!("../../migrations/0001_init.sql"));
+    // Hex-encode by hand: one `{:02x}` per byte, so no extra dependency is needed.
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        actual, MIGRATION_0001_SHA256,
+        "0001 is released and frozen; add migrations/0002_<name>.sql instead \
+         (actual hash: {actual}; before the v0.1.0 tag only, update MIGRATION_0001_SHA256 to it)"
+    );
+}

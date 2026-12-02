@@ -29,9 +29,11 @@ when you need the full output (panics, assertion messages).
   `DATABASE_URL=sqlite://dev.db`). Without it, the build uses `.sqlx/`.
 - **After changing any `query!` SQL:** run `cargo sqlx prepare -- --all-targets` and
   commit `.sqlx/`. CI and Docker build with `SQLX_OFFLINE=true`.
-- **Schema changes.** The schema has not been released yet, so changes are edited
-  directly into `migrations/0001_init.sql`. After such an edit, recreate the dev DB
-  before preparing:
+- **Schema changes.** `migrations/0001_init.sql` is **frozen** from v0.1.0 on: never
+  edit it. Add `migrations/0002_<name>.sql` (then 0003, ...) instead.
+  `db::tests::migration_0001_is_frozen` checks the file's SHA-256. Before the v0.1.0
+  tag only, an edit to 0001 is allowed together with the new hash in that test.
+  To test a migration locally, recreate the dev DB before preparing:
   `rm -f dev.db dev.db-wal dev.db-shm && sqlx database create && sqlx migrate run`
   (in zsh, use explicit file names: a glob that matches nothing aborts the command).
 - **Dynamic SQL** (`sqlx::query(String)`) must be wrapped in `sqlx::AssertSqlSafe(...)`.

@@ -29,6 +29,14 @@ rm -f dev.db dev.db-wal dev.db-shm && sqlx database create && sqlx migrate run
 cargo sqlx prepare -- --all-targets   # refresh .sqlx/, and commit it
 ```
 
+## Database migrations
+
+`migrations/0001_init.sql` is frozen from v0.1.0 on: sqlx checksums every applied
+migration, so editing a released one breaks existing databases. Never edit it; add
+`migrations/0002_<name>.sql` (then 0003, ...) instead. A test
+(`migration_0001_is_frozen`) fails if 0001 changes. Recreate `dev.db` as shown above
+to try a new migration locally.
+
 ## Before you open a pull request
 
 CI runs the same commands:

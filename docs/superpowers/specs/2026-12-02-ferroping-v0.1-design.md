@@ -89,7 +89,7 @@ Retention task           periodically trims old pings, flips and finished outbox
 
 *(Updated pre-release; `migrations/0001_init.sql` is the exact schema.)*
 
-- `checks`: `seq` (integer, AUTOINCREMENT, never reused; the key that `pings` uses), `id` (UUID, public: API, dashboard URLs, alerts), `ping_key` (UUID, secret: the only thing in `/ping/{key}`), `name`, `description`, `tags`, `schedule_kind` (`period` | `cron`), `period_secs`, `cron_expr`, `timezone`, `grace_secs`, `status` (`new` | `up` | `down` | `paused`), `last_ping_at`, `last_start_at`, `last_duration_ms`, `n_pings`, `created_at`, `updated_at`.
+- `checks`: `seq` (integer, AUTOINCREMENT, never reused; the key that `pings` uses), `id` (UUID, public: API, dashboard URLs, alerts), `ping_key` (UUID, secret: the only thing in `/ping/{key}`), `name`, `description`, `tags`, `schedule_kind` (`period` | `cron`), `period_secs`, `cron_expr`, `timezone`, `grace_secs`, `status` (`new` | `up` | `down` | `paused`), `last_ping_at`, `last_start_at`, `last_start_rid`, `last_duration_ms`, `n_pings`, `created_at`, `updated_at`.
 - `pings`: stored in two tables, `pings_new` (where the writer appends) and `pings_main` (everything older; the writer merges staged rows into it in sorted bulk), both indexed on `(check_seq, id)` and read through the `pings` view. Columns: `id`, `check_seq`, `kind` (`success` | `start` | `fail` | `log` | `exit_code`), `exit_code`, `rid`, `received_at`, `method`, `remote_addr`, `user_agent`, `body` (truncated, default limit 10 KB), `duration_ms`.
 - `flips`: `id`, `check_id`, `from_status`, `to_status`, `at`, `reason` — the history of state transitions.
 - `channels`: `id`, `name`, `kind` (`webhook` | `telegram` | `slack` | `discord`), `config` (JSON), `created_at`.
