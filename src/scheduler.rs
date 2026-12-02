@@ -7,7 +7,8 @@
 //! check was pinged meanwhile, the deadline is later, so the entry is simply
 //! pushed back with the new time. Callers only send `schedule()` when a deadline
 //! is created or may have moved *earlier* (first ping, recovery, start ping,
-//! config change).
+//! config change). After expiring a check, the scheduler re-reads its deadline
+//! itself, because a ping may have arrived while it waited for a writer slot.
 //!
 //! Rust concepts shown here:
 //! - `BinaryHeap` is a max-heap; wrapping entries in `std::cmp::Reverse` turns it
@@ -130,10 +131,18 @@ pub fn spawn_scheduler(
                 match registry.deadline_of(&id) {
                     None => {}                               // deleted, paused, already down…
                     Some(d) if d > now => queue.push(id, d), // pinged meanwhile
-                    Some(_) if !expire_due(&registry, &writer_tx, &id, now).await => {
-                        return; // writer gone: shutting down
+                    Some(_) => {
+                        if !expire_due(&registry, &writer_tx, &id, now).await {
+                            return; // writer gone: shutting down
+                        }
+                        // `expire_due` may have waited for a writer slot, and a
+                        // ping can land meanwhile: the check then stays Up with
+                        // a later deadline, and nobody else would reschedule
+                        // it. Ask again; a check that went down has no deadline.
+                        if let Some(d) = registry.deadline_of(&id) {
+                            queue.push(id, d);
+                        }
                     }
-                    Some(_) => {}
                 }
             }
             len_task.store(queue.len(), Ordering::Relaxed);
@@ -301,6 +310,54 @@ mod tests {
         assert!(task.await.unwrap());
         assert_eq!(registry.get(&id).unwrap().status, Status::Down);
         expect_down(rx.recv().await.unwrap());
+    }
+
+    /// The scheduler waits for a writer slot with no lock held. A success ping
+    /// on an Up check that lands in that gap moves the deadline later but does
+    /// not call `schedule()` (it only does so when a deadline moves earlier).
+    /// The scheduler must then put the check back in its queue itself;
+    /// otherwise the check is never watched again and a dead job never alerts.
+    #[tokio::test(start_paused = true)]
+    async fn ping_during_expire_keeps_check_scheduled() {
+        let registry = Arc::new(Registry::new());
+        let (tx, mut rx) = mpsc::channel(1);
+        let clock = Arc::new(TokioClock::new(t0()));
+        let (handle, _join) = spawn_scheduler(registry.clone(), tx.clone(), clock.clone());
+
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
+        c.last_ping_at = Some(t0());
+        let id = c.id;
+        let snap = crate::state::RuntimeSnapshot::from(&c);
+        registry.insert(c);
+        handle.schedule(id, registry.deadline_of(&id).unwrap());
+        // Fill the only writer slot so the scheduler has to wait.
+        let filler = crate::model::Flip {
+            check_id: id,
+            from: Status::New,
+            to: Status::Up,
+            at: t0(),
+            reason: "filler".into(),
+        };
+        tx.send(WriteEvent::Flip {
+            flip: filler,
+            snapshot: snap,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::advance(Duration::from_secs(71)).await; // past t0+70
+        settle().await; // scheduler is now parked in reserve()
+        let o = registry
+            .apply_ping(&id, ping(PingKind::Success, clock.now()))
+            .unwrap();
+        assert!(o.reschedule.is_none(), "Up → Up does not reschedule");
+        rx.recv().await.unwrap(); // free the slot
+        settle().await;
+        assert!(rx.try_recv().is_err(), "the ping postponed the deadline");
+
+        tokio::time::advance(Duration::from_secs(71)).await; // past the new deadline
+        settle().await;
+        expect_down(rx.try_recv().expect("check must still be scheduled"));
     }
 
     #[tokio::test(start_paused = true)]
