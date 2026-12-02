@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO check_channels (check_id, channel_id) VALUES (?, ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "2b2f4e6250d8e28033eecc10de8597f16b8dfc6ca87188dcfbe0ad57e513448e"
+}

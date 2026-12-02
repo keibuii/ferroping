@@ -1,0 +1,122 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms\n           FROM pings WHERE check_id = ? ORDER BY id DESC LIMIT ?",
+  "describe": {
+    "columns": [
+      {
+        "name": "kind",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "exit_code",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "exit_code"
+          }
+        }
+      },
+      {
+        "name": "rid",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "rid"
+          }
+        }
+      },
+      {
+        "name": "received_at",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "received_at"
+          }
+        }
+      },
+      {
+        "name": "method",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "method"
+          }
+        }
+      },
+      {
+        "name": "remote_addr",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "remote_addr"
+          }
+        }
+      },
+      {
+        "name": "user_agent",
+        "ordinal": 6,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "user_agent"
+          }
+        }
+      },
+      {
+        "name": "body",
+        "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "name": "duration_ms",
+        "ordinal": 8,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "pings",
+            "name": "duration_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true
+    ]
+  },
+  "hash": "b77ef898a11a5d123b961d50bf1072d74b32b22a618b461af60730224d7c3202"
+}

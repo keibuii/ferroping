@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT MIN(next_attempt_at) AS \"t?: String\" FROM outbox WHERE state = 'pending'",
+  "describe": {
+    "columns": [
+      {
+        "name": "t?: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "3a2c09a3d05efa32d7b046baa3d7f1ed1916685d9a43cea55038fb631a7d7bfe"
+}

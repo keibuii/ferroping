@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM check_channels WHERE check_id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "73162306b98b79315ba6715e263a42820be7ec4d8d272f6dab1a52f5ffc46b8b"
+}

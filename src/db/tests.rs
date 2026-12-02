@@ -1,0 +1,299 @@
+//! Tests for the repository functions against a real temporary SQLite file.
+
+use chrono::{Duration, TimeZone, Utc};
+use uuid::Uuid;
+
+use super::*;
+use crate::model::{Check, Flip, Status};
+use crate::schedule::{parse_cron, period_secs};
+
+pub(crate) async fn test_pool() -> (SqlitePool, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = connect(&dir.path().join("t.db")).await.unwrap();
+    (pool, dir)
+}
+
+fn t0() -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
+}
+
+fn webhook(name: &str) -> channels::ChannelRow {
+    channels::ChannelRow {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        kind: channels::ChannelKind::Webhook,
+        config: serde_json::json!({"url": "http://example.invalid/hook"}),
+        created_at: t0(),
+    }
+}
+
+async fn insert_flip(pool: &SqlitePool, check_id: Uuid) -> i64 {
+    let id = check_id.to_string();
+    let at = ts(t0());
+    sqlx::query("INSERT INTO flips (check_id, from_status, to_status, at, reason) VALUES (?, 'up', 'down', ?, 'deadline missed')")
+        .bind(&id)
+        .bind(&at)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+}
+
+async fn insert_outbox(
+    pool: &SqlitePool,
+    flip_id: i64,
+    channel: Uuid,
+    state: &str,
+    next: chrono::DateTime<Utc>,
+) -> i64 {
+    sqlx::query("INSERT INTO outbox (flip_id, channel_id, state, next_attempt_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(flip_id)
+        .bind(channel.to_string())
+        .bind(state)
+        .bind(ts(next))
+        .bind(ts(t0()))
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid()
+}
+
+#[test]
+fn timestamps_are_fixed_width_and_roundtrip() {
+    let a = t0();
+    let b = t0() + Duration::milliseconds(5);
+    assert_eq!(ts(a), "2026-12-02T12:00:00.000Z");
+    assert!(ts(a) < ts(b));
+    assert_eq!(parse_ts(&ts(b)).unwrap(), b);
+}
+
+#[tokio::test]
+async fn checks_roundtrip_period_and_cron() {
+    let (pool, _d) = test_pool().await;
+    let ch = webhook("hook");
+    channels::insert(&pool, &ch).await.unwrap();
+
+    let mut a = Check::new(
+        Uuid::new_v4(),
+        "backup",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    a.description = "nightly backup".into();
+    a.tags = vec!["db".into(), "prod".into()];
+    a.channel_ids = vec![ch.id];
+    let (expr, tz) = parse_cron("0 9 * * *", "Asia/Ho_Chi_Minh").unwrap();
+    let b = Check::new(
+        Uuid::new_v4(),
+        "report",
+        crate::model::Schedule::Cron { expr, tz },
+        Duration::seconds(0),
+        t0(),
+    );
+    checks::insert(&pool, &a).await.unwrap();
+    checks::insert(&pool, &b).await.unwrap();
+
+    let mut all = checks::load_all(&pool).await.unwrap();
+    all.sort_by(|x, y| x.name.cmp(&y.name));
+    assert_eq!(all, vec![a.clone(), b]);
+    assert_eq!(checks::get(&pool, a.id).await.unwrap(), Some(a));
+}
+
+#[tokio::test]
+async fn update_config_does_not_touch_runtime_columns() {
+    let (pool, _d) = test_pool().await;
+    let mut c = Check::new(
+        Uuid::new_v4(),
+        "x",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    sqlx::query("UPDATE checks SET status = 'down', n_pings = 5 WHERE id = ?")
+        .bind(c.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    c.name = "renamed".into();
+    c.schedule = period_secs(600);
+    checks::update_config(&pool, &c).await.unwrap();
+    let got = checks::get(&pool, c.id).await.unwrap().unwrap();
+    assert_eq!(got.name, "renamed");
+    assert_eq!(got.schedule, period_secs(600));
+    assert_eq!(got.status, Status::Down);
+    assert_eq!(got.n_pings, 5);
+}
+
+#[tokio::test]
+async fn delete_cascades_pings_flips_links() {
+    let (pool, _d) = test_pool().await;
+    let ch = webhook("hook");
+    channels::insert(&pool, &ch).await.unwrap();
+    let mut c = Check::new(
+        Uuid::new_v4(),
+        "x",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    c.channel_ids = vec![ch.id];
+    checks::insert(&pool, &c).await.unwrap();
+    insert_flip(&pool, c.id).await;
+    sqlx::query(
+        "INSERT INTO pings (check_id, kind, received_at, method) VALUES (?, 'success', ?, 'GET')",
+    )
+    .bind(c.id.to_string())
+    .bind(ts(t0()))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(checks::delete(&pool, c.id).await.unwrap());
+    assert!(!checks::delete(&pool, c.id).await.unwrap());
+    for table in ["pings", "flips", "check_channels"] {
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn channels_crud() {
+    let (pool, _d) = test_pool().await;
+    let mut ch = webhook("a");
+    channels::insert(&pool, &ch).await.unwrap();
+    assert_eq!(channels::list(&pool).await.unwrap(), vec![ch.clone()]);
+    ch.name = "b".into();
+    ch.config = serde_json::json!({"url": "http://other.invalid"});
+    assert!(channels::update(&pool, &ch).await.unwrap());
+    assert_eq!(channels::get(&pool, ch.id).await.unwrap(), Some(ch.clone()));
+    assert!(channels::delete(&pool, ch.id).await.unwrap());
+    assert_eq!(channels::get(&pool, ch.id).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn pings_and_flips_list_newest_first() {
+    let (pool, _d) = test_pool().await;
+    let c = Check::new(
+        Uuid::new_v4(),
+        "x",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    for (i, kind) in ["start", "success"].iter().enumerate() {
+        sqlx::query("INSERT INTO pings (check_id, kind, received_at, method, body) VALUES (?, ?, ?, 'POST', 'hi')")
+            .bind(c.id.to_string())
+            .bind(kind)
+            .bind(ts(t0() + Duration::seconds(i as i64)))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let p = pings::list_for_check(&pool, c.id, 10).await.unwrap();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].kind, crate::model::PingKind::Success);
+    assert_eq!(p[0].body, "hi");
+    assert_eq!(
+        pings::list_for_check(&pool, c.id, 1).await.unwrap().len(),
+        1
+    );
+
+    insert_flip(&pool, c.id).await;
+    let f = pings::list_flips(&pool, c.id, 10).await.unwrap();
+    assert_eq!(
+        f,
+        vec![Flip {
+            check_id: c.id,
+            from: Status::Up,
+            to: Status::Down,
+            at: t0(),
+            reason: "deadline missed".into()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn outbox_due_respects_state_and_time() {
+    let (pool, _d) = test_pool().await;
+    let ch = webhook("hook");
+    channels::insert(&pool, &ch).await.unwrap();
+    let c = Check::new(
+        Uuid::new_v4(),
+        "backup",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    let flip = insert_flip(&pool, c.id).await;
+    let due = insert_outbox(&pool, flip, ch.id, "pending", t0() - Duration::seconds(1)).await;
+    insert_outbox(&pool, flip, ch.id, "pending", t0() + Duration::seconds(30)).await;
+    insert_outbox(&pool, flip, ch.id, "sent", t0() - Duration::seconds(1)).await;
+
+    let items = outbox::due(&pool, t0(), 100).await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, due);
+    assert_eq!(items[0].check_name, "backup");
+    assert_eq!(items[0].flip.to, Status::Down);
+    assert_eq!(items[0].channel, ch);
+    assert_eq!(outbox::pending_count(&pool).await.unwrap(), 2);
+    assert_eq!(
+        outbox::next_due_at(&pool).await.unwrap(),
+        Some(t0() - Duration::seconds(1))
+    );
+}
+
+#[tokio::test]
+async fn mark_retry_then_failed() {
+    let (pool, _d) = test_pool().await;
+    let ch = webhook("hook");
+    channels::insert(&pool, &ch).await.unwrap();
+    let c = Check::new(
+        Uuid::new_v4(),
+        "x",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    let flip = insert_flip(&pool, c.id).await;
+    let id = insert_outbox(&pool, flip, ch.id, "pending", t0()).await;
+
+    outbox::mark_retry(&pool, id, 1, t0() + Duration::seconds(10), "boom", t0())
+        .await
+        .unwrap();
+    assert!(outbox::due(&pool, t0(), 10).await.unwrap().is_empty());
+    let again = outbox::due(&pool, t0() + Duration::seconds(10), 10)
+        .await
+        .unwrap();
+    assert_eq!(again[0].attempts, 1);
+
+    outbox::mark_failed(&pool, id, 5, "still boom", t0())
+        .await
+        .unwrap();
+    assert!(
+        outbox::due(&pool, t0() + Duration::days(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (state, err): (String, Option<String>) =
+        sqlx::query_as("SELECT state, last_error FROM outbox WHERE id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(err.as_deref(), Some("still boom"));
+
+    let id2 = insert_outbox(&pool, flip, ch.id, "pending", t0()).await;
+    outbox::mark_sent(&pool, id2, t0()).await.unwrap();
+    assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
+}

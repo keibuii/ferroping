@@ -25,6 +25,7 @@ pub fn init_tracing(format: LogFormat) {
 pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
+pub mod db;
 pub mod model;
 pub mod schedule;
 pub mod state;

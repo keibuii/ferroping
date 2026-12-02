@@ -3,6 +3,7 @@ name = "ferroping"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
+authors = ["KeiBuii"]
 description = "Lightweight, high-throughput heartbeat (dead man's switch) monitor"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/KeiBuii/ferroping"

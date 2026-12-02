@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE checks SET name = ?, description = ?, tags = ?, schedule_kind = ?, period_secs = ?,\n             cron_expr = ?, timezone = ?, grace_secs = ?, updated_at = ?\n           WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "ed9260c99f54f034477ec36fa967242999351a9c4471ff104fac48da692c4da3"
+}

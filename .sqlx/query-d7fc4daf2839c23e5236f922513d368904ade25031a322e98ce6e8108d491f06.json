@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT check_id, channel_id FROM check_channels ORDER BY channel_id",
+  "describe": {
+    "columns": [
+      {
+        "name": "check_id",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "check_channels",
+            "name": "check_id"
+          }
+        }
+      },
+      {
+        "name": "channel_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "check_channels",
+            "name": "channel_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "d7fc4daf2839c23e5236f922513d368904ade25031a322e98ce6e8108d491f06"
+}
