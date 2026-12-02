@@ -50,6 +50,12 @@ docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
 
 Open <http://localhost:8000>, log in, create a check, and copy its ping URL.
 
+For this local trial, ferroping logs two warnings at startup, and both are expected:
+`base_url` points at this machine (loopback) while the container listens on all
+addresses, and the session cookies are not marked `Secure` because `base_url` is
+plain `http://`. They go away once `FERROPING_BASE_URL` is a real `https://` URL, as in
+a real deployment (see [Deployment](#deployment)).
+
 ### Binary
 
 Download a release for Linux (x86_64 / arm64, static musl) from

@@ -1,4 +1,15 @@
-//! Notification channel persistence.
+//! Notification channel persistence: the `channels` table and `ChannelKind`.
+//!
+//! A channel's `config` is a JSON value whose shape depends on its kind; it is
+//! stored as text and checked when it is read back or used (the table has no
+//! SQL `CHECK` on `kind`, so a new kind needs no migration).
+//!
+//! Rust concepts shown here:
+//! - An `enum` with `Display` and `FromStr` impls, so the same kind converts to
+//!   and from its stored text, and `?` can use the parse error.
+//! - `serde` derives (`Serialize`, `Deserialize`, `rename_all`) for the JSON shape.
+//! - `Option<T>` as the result of a lookup that may find nothing (`get`), and a
+//!   `bool` result ("did a row change?") for update and delete.
 
 use std::fmt;
 use std::str::FromStr;

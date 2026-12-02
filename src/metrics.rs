@@ -43,7 +43,7 @@ pub struct Metrics {
     /// Body bytes of pings that were accepted but not yet taken off the
     /// writer queue. The ping handler adds, the writer subtracts.
     pub queued_bytes: AtomicUsize,
-    /// True while the most recent write batch failed; drives `/healthz`.
+    /// True while the most recent write batch failed; drives `/readyz`.
     pub writer_failing: std::sync::atomic::AtomicBool,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,

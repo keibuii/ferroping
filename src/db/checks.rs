@@ -1,4 +1,17 @@
-//! Check configuration persistence.
+//! Check configuration persistence: the `checks` and `check_channels` tables.
+//!
+//! It writes configuration (create, update, delete) and loads every check at
+//! startup. The runtime columns (status, last ping, ...) are written only by
+//! the writer; `load_all` reads them back so the registry starts where it
+//! stopped. A row that cannot be decoded is returned in `unreadable` instead of
+//! failing the whole load.
+//!
+//! Rust concepts shown here:
+//! - A private `Row` struct filled by `query_as!`, converted into the domain
+//!   `Check` by a fallible method (`into_check`, with `?` on every parse).
+//! - A `match` over the `Schedule` enum to map each variant to its columns.
+//! - Transactions: replacing a check's channel links is delete-then-insert in
+//!   one `begin()`/`commit()`, so readers never see half of it.
 
 use chrono::Duration;
 use std::collections::HashMap;

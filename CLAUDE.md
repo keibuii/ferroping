@@ -63,9 +63,12 @@ path, the writer or the schema.
 1. looks the ping key up in the in-memory `Registry` (`state.rs`: a `DashMap` holding
    every check, plus a `ping_key → id` index; an unknown key gets a 404 without
    touching the DB). Everything after this step uses the check's public `id`;
-2. reserves a slot in the writer's bounded channel with `try_reserve`, or answers
-   `503 Retry-After: 1`;
-3. applies the ping in memory (status, deadline, duration);
+2. reserves a slot in the writer's bounded channel with `try_reserve` and charges the
+   body's bytes against `writer_queue_bytes`, or answers `503 Retry-After: 1` when
+   either is full;
+3. applies the ping in memory (status, deadline, duration); the ping's time is read
+   under the check's lock (`Registry::apply_ping_then`), so `last_ping_at` never
+   goes backwards;
 4. sends a `WriteEvent`.
 
 Status is authoritative in memory. The DB is the durable copy, reloaded at startup
@@ -75,18 +78,30 @@ Status is authoritative in memory. The DB is the durable copy, reloaded at start
 state.
 - It runs on its own thread: under a multi-thread runtime, `spawn_blocking` starts a
   `current_thread` runtime; under a `current_thread` runtime (tests) it runs inline.
+- It keeps one dedicated pool connection for its whole life (the pool has
+  `SHARED_CONNECTIONS + 1`), and replaces it after repeated failures or a connection
+  error.
 - It batches up to `writer_batch_max` events or `writer_flush_ms`.
-- Any flip forces an immediate commit.
+- A flip forces a commit of the current batch (no waiting for the flush timer). It may
+  wait for a merge that is already running (about 0.5 s at full load). A batch with a
+  flip commits with `synchronous = FULL`; ping-only batches use `NORMAL`.
 - Invariant: a flip row and its `outbox` rows are inserted in the **same transaction**,
-  so an alert is never lost after commit.
-- A failed batch is kept and retried with backoff, never dropped. Meanwhile
-  `metrics.writer_failing` makes `/healthz` return 503.
+  so a committed flip always has its alerts queued.
+- A failed batch is kept and retried with backoff, not dropped. Meanwhile
+  `metrics.writer_failing` makes `/readyz` (and its alias `/healthz`) return 503, and
+  a recovery starts an impairment hold (see the scheduler below). The one exception
+  is shutdown: after `SHUTDOWN_RETRY_BUDGET` (8 s) of failures the remaining events
+  are dropped and logged.
+- Shutdown: setting the `drain` flag stops the loop, then the writer closes the
+  channel and calls `recv` until it returns `None`, so a handler that had already
+  reserved a slot still gets its event written.
 - Events for checks deleted while queued are skipped row by row (`WHERE EXISTS` or a
   NULL `seq`), never failing the batch.
 
 **Ping storage is split.**
 - The writer appends to `pings_new`.
-- Every 10 batches (and on shutdown, and before retention) `merge_staged` moves the
+- Every 10 batches (and on shutdown, and before a retention pass that has checks to
+  trim) `merge_staged` moves the
   rows into `pings_main` with one `INSERT … ORDER BY check_seq, id`.
 - `pings` is a **VIEW** (UNION ALL of both), with an `INSTEAD OF INSERT` trigger that
   routes inserts to `pings_new`. Read through `pings`; write only `pings_new`.
@@ -99,14 +114,21 @@ state.
 
 **Other background tasks**, all spawned in `app.rs`:
 - **`scheduler.rs`**: a min-heap of deadlines with lazy invalidation (an entry whose
-  time no longer matches the check's current deadline is skipped). It emits `down`
-  flips through the same writer channel.
-- **`notify/dispatcher.rs`**: delivers due `outbox` rows with exponential backoff, up
-  to `MAX_ATTEMPTS`. The writer wakes it through a `Notify` after commits that created
-  outbox rows.
+  time no longer matches the check's current deadline is skipped), fed through an
+  unbounded mailbox channel. It emits `down` flips through the same writer channel.
+  After an impairment (a failing writer, a 503 burst, a restart, a wall-clock jump it
+  detects itself) it holds due checks for up to one grace period before flipping them.
+- **`notify/dispatcher.rs`**: delivers due `outbox` rows, per channel (a slow or
+  rate-limiting channel is paused without holding up the others). Failures back off
+  exponentially, 10 s up to 1 h; a row is marked `failed` after `MAX_ATTEMPTS` (30,
+  about 25 h). A 429 waits for `Retry-After` and spends no attempt. For one (check,
+  channel) only the oldest pending row is sent. The writer wakes it through a `Notify`
+  after commits that created outbox rows. Targets are checked against SSRF rules in
+  `notify/target.rs`.
 - **`retention.rs`**: every `retention_interval_secs`, trims history only for checks
   whose `(n_pings, status)` changed since the last pass. It works per check through
-  the `(check_seq, id)` index, 200 checks per transaction.
+  the `(check_seq, id)` index, 200 checks per transaction. It also deletes `sent` and
+  `failed` outbox rows older than 7 days.
 
 **Shared logic.** `service/checks.rs` and `service/channels.rs` hold the operations
 used by both the REST API (`http/api/v1/`, which keeps only JSON shapes, handlers and
@@ -116,6 +138,14 @@ take `&AppState`, hold `config_lock`, update both the DB and the `Registry`/sche
 and return `service::ServiceError`. `http/error.rs` maps it to `ApiError` (JSON) or
 `DashboardError` (HTML page, `templates/error.html`; 500s show a generic message).
 The service layer knows nothing about HTTP.
+
+**Settings.** The `settings` table (`db/settings.rs`) holds small server-wide values.
+The dashboard's session epoch lives there: logout bumps it, which revokes every
+session, and it survives restarts.
+
+**Operational endpoints.** `/livez` says the process is up. `/readyz` (alias `/healthz`)
+says the writer runs and saves and the database answers; unreadable check rows
+(`checks_unreadable`) are deliberately not part of it.
 
 **Listeners.** `server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. TLS uses a
 hand-written accept loop (tokio-rustls + hyper-util), gated by the default `tls` Cargo

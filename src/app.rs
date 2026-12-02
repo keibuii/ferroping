@@ -51,11 +51,11 @@ pub struct AppState {
     pub config_lock: Arc<tokio::sync::Mutex<()>>,
     /// Wrong dashboard passwords and API keys, per client IP.
     pub auth_failures: Arc<crate::http::rate_limit::FailureLimiter>,
-    /// Bumped at logout; a session cookie is valid only for the epoch it was
-    /// issued in. Persisted in `settings` so a restart does not revive sessions.
     /// `base_url` reduced to `scheme://host:port`, computed once for the
     /// same-origin check.
     pub base_origin: Arc<str>,
+    /// Bumped at logout; a session cookie is valid only for the epoch it was
+    /// issued in. Persisted in `settings` so a restart does not revive sessions.
     pub session_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 

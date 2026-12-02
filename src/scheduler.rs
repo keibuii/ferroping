@@ -12,8 +12,9 @@
 //!
 //! After ferroping itself was impaired (see `Metrics::impairment`), a due
 //! check is not flipped until the hold ends (at most one grace late, see
-//! `state::on_deadline`); the scheduler pushes it back at that time instead. It also notices wall-clock jumps by comparing
-//! wall time with tokio's monotonic `Instant`, and counts them as impairments.
+//! `state::on_deadline`); the scheduler pushes it back at that time instead.
+//! It also notices wall-clock jumps by comparing wall time with tokio's
+//! monotonic `Instant`, and counts them as impairments.
 //!
 //! Rust concepts shown here:
 //! - `BinaryHeap` is a max-heap; wrapping entries in `std::cmp::Reverse` turns it

@@ -281,8 +281,10 @@ pub type ListKey = (String, CheckId);
 pub struct Registry {
     checks: DashMap<CheckId, Check>,
     /// Ping key -> public id. Pings arrive with the key; every other code path
-    /// (writer, scheduler, API) works with the id. One extra map lookup per
-    /// ping keeps the rest of the code unaware of the secret.
+    /// (writer, scheduler, API) works with the id. This lookup
+    /// replaces the old "does the check exist" test on the hot path, so a ping
+    /// does the same number of map lookups as before, and the rest of the code
+    /// stays unaware of the secret.
     ping_index: DashMap<PingKey, CheckId>,
 }
 
@@ -455,6 +457,10 @@ impl Registry {
     }
 
     /// Run `f` on the check while holding its lock; returns the updated copy.
+    ///
+    /// `f` must not change `id` or `ping_key`: the map and the `ping_index` are
+    /// keyed by them and would silently disagree with the check. To change
+    /// either, `insert` a replacement check (it fixes the index up).
     pub fn update_config(&self, id: &CheckId, f: impl FnOnce(&mut Check)) -> Option<Check> {
         let mut entry = self.checks.get_mut(id)?;
         f(entry.value_mut());

@@ -1,4 +1,17 @@
 //! HTTP layer: routes and handlers.
+//!
+//! `router` merges one `Router` per area: `ping` (the hot path), `api` (REST,
+//! under `/api/v1`), `dashboard` (HTML) and `ops` (`/livez`, `/readyz`,
+//! `/healthz`, `/metrics`). The outermost layer adds the security headers to
+//! every response, including 404s and errors. The shared helpers are
+//! `client_ip` (trusted-proxy handling), `rate_limit` and `error`.
+//!
+//! Rust concepts shown here:
+//! - Modules as folders: `pub mod` lines declare the children, and each child is
+//!   a file or a directory with its own `mod.rs`.
+//! - Composing a `Router` from parts with `merge`, and a shared `State` set once
+//!   with `with_state`.
+//! - Middleware as a function (`map_response`) layered over the whole router.
 
 pub mod api;
 pub mod client_ip;

@@ -1,3 +1,19 @@
+//! The `ferroping` binary: parses the command line, loads the configuration
+//! and hands over to the library (`ferroping::app::run`). All real work lives in
+//! the library crate so integration tests can start the app in-process.
+//!
+//! Subcommands: none (run the server), `check-config` (validate and print the
+//! configuration) and `healthcheck` (probe a running server, for container
+//! `HEALTHCHECK`s).
+//!
+//! Rust concepts shown here:
+//! - `#[tokio::main]`: a macro that turns `async fn main` into a normal `main`
+//!   that builds the multi-thread runtime and blocks on the future.
+//! - `clap`'s derive macros: a struct and an enum describe the command line, and
+//!   the parser is generated from them.
+//! - `anyhow::Result` and `.context(..)`: an error type for the binary edge,
+//!   where all we do with an error is print it.
+
 use std::path::PathBuf;
 
 use anyhow::Context;

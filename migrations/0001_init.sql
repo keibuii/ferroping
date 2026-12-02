@@ -29,8 +29,8 @@ CREATE TABLE checks (
 );
 
 -- Pings live in two tables, read together through the `pings` view:
---   pings_new:  where the writer appends. Its only index is on check_seq; it
---               stays small, so its pages stay in cache.
+--   pings_new:  where the writer appends. Its only index is (check_seq, id), the same
+--               key as pings_main; it stays small, so its pages stay in cache.
 --   pings_main: everything older, indexed by (check_seq, id). Rows move here in
 --               bulk, sorted by check, so each index page is written about once
 --               per merge instead of once per ping. (100k checks pinged in turn

@@ -90,6 +90,13 @@ write queue adds ~40 MB. The Docker image is 18.6 MB.
 | Idle RSS < 30 MB | **Met with 10k checks** (14.9 MB). Not met with 100k checks (~66 MB): the registry keeps every check in RAM. |
 | 100k checks in memory | **Met**: 100k checks load, work, and survive restarts. |
 
+**What these numbers leave out.** Retention (trimming old pings, flips and outbox rows) did not
+run during a measured window: a run lasts 30 s and `retention_interval_secs` defaults to 300,
+so no trim pass competed with the writer. In a long-running deployment a pass does work
+every interval (short transactions of 200 checks each), and the sustained rates above
+are not measured with it. The same goes for notification delivery: no check has channels
+in the benchmark, so the outbox stays empty.
+
 ## What changed while benchmarking
 
 The first run (per-row SQL) gave about 15k 2xx/s with 100k checks in Docker. Profiling
@@ -125,8 +132,9 @@ said "ok". Three fixes followed:
 ### Pending re-measurement (pre-release hardening)
 
 - **Ping key lookup.** A ping now arrives with the check's secret `ping_key`, not its
-  public `id`, so the hot path does one extra in-memory `DashMap` lookup (`ping_key → id`)
-  before the existing one. No database work was added. The numbers above predate this;
+  public `id`, so the hot path looks up `ping_key → id` in an in-memory `DashMap` first. That lookup
+  replaces the old "does the check exist" test, so the number of map lookups per ping is
+  unchanged. No database work was added. The numbers above predate this;
   the final pre-release run re-measures. `loadgen setup` now writes ping keys to
   `ids.txt`, so an `ids.txt` from an older run must be regenerated.
 - **503 path stores one atomic (2026-12-03).** When the writer queue is full, the ping
@@ -176,7 +184,7 @@ The script needs Docker with at least 2 CPUs. `CONCURRENCY`, `DURATION`, `MEMORY
 ## 2026-12-03: writer queue bounded by bytes (not yet benchmarked)
 
 The accepted ping path gained one relaxed atomic `fetch_add` (body bytes against
-`writer_queue_bytes`), and the writer one saturating `fetch_update` per event taken off the
+`writer_queue_bytes`), and the writer one saturating compare-exchange loop per event taken off the
 channel. Not benchmarked yet; the final run is a later task of the hardening plan.
 
 ## 2026-12-03: ping time read under the check lock (not yet benchmarked)

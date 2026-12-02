@@ -1,6 +1,21 @@
 //! The notification outbox: one row per (state change × channel) to notify.
 //! Rows are written by the writer in the same transaction as the flip, so a
-//! notification can never be lost between "status changed" and "message sent".
+//! committed status change always has its notifications queued: there is no
+//! gap between "status changed" and "message queued".
+//!
+//! After that, a row is lost only if its check or channel is deleted (the rows
+//! cascade), if it is given up after the retry budget (`MAX_ATTEMPTS` tries,
+//! about 25 hours, see `notify::dispatcher`), or if retention removes it
+//! once it is `sent` or `failed` and 7 days old. A hard crash before the flip's
+//! commit can still lose the flip itself (see the design spec, 7.5.1).
+//!
+//! Rust concepts shown here:
+//! - Decoding each row on its own into a `Result` (`BadRow`), so one corrupt row
+//!   is reported without hiding the rows behind it.
+//! - Closures as parameters (`skip: impl Fn(..)`) so the caller's in-memory state
+//!   (paused channels) can filter a query's results.
+//! - `sqlx::query!` for compile-time checked SQL, even where the query planner
+//!   needs hints (`INDEXED BY`, `CROSS JOIN`).
 
 use chrono::{DateTime, Utc};
 

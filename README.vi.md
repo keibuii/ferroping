@@ -50,6 +50,8 @@ docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
 
 Mở <http://localhost:8000>, đăng nhập, tạo một check và sao chép URL ping của nó.
 
+Khi chạy thử cục bộ như vậy, ferroping ghi hai cảnh báo lúc khởi động và cả hai đều bình thường: `base_url` trỏ về chính máy này (loopback) trong khi container lắng nghe trên mọi địa chỉ, và cookie phiên không được đặt cờ `Secure` vì `base_url` là `http://` thuần. Cả hai biến mất khi `FERROPING_BASE_URL` là một URL `https://` thật, như trong triển khai thực tế (xem [Triển khai](#triển-khai)).
+
 ### File chạy
 
 Tải bản phát hành cho Linux (x86_64 / arm64, musl tĩnh) ở

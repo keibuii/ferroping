@@ -5,6 +5,13 @@
 //! Unix socket, which only local processes can reach). Then we walk the list
 //! from the right, skipping our own trusted proxies; the first address that is
 //! not trusted is the client.
+//!
+//! Rust concepts shown here:
+//! - `Option<SocketAddr>` for "no peer address" (a Unix socket), handled with
+//!   `?` and `map` instead of a sentinel value.
+//! - Iterator adaptors (`flat_map`, `filter_map`) that parse a header leniently:
+//!   an entry that is not an IP address is skipped, not an error.
+//! - `ipnet::IpNet::contains` for CIDR matching.
 
 use std::net::{IpAddr, SocketAddr};
 

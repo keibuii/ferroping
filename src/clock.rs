@@ -138,4 +138,41 @@ mod tests {
             found.join("\n")
         );
     }
+
+    /// Docs rule from CLAUDE.md: every module starts with a `//!` doc that lists
+    /// its "Rust concepts shown here". `tests.rs` files are exempt (they are
+    /// test code, not modules a reader studies). Lives beside the scanner above
+    /// because both walk `src/` the same way.
+    #[test]
+    fn every_module_lists_rust_concepts() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+        let mut bad = Vec::new();
+        for f in files {
+            if f.file_name().unwrap() == "tests.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&f).unwrap();
+            if !text.starts_with("//!") || !text.contains("Rust concepts shown here") {
+                bad.push(f.display().to_string());
+            }
+        }
+        bad.sort();
+        assert!(
+            bad.is_empty(),
+            "modules without a `//!` doc listing \"Rust concepts shown here\":\n{}",
+            bad.join("\n")
+        );
+    }
 }

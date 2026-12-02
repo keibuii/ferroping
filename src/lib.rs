@@ -1,6 +1,18 @@
 //! ferroping — a lightweight, high-throughput heartbeat monitor.
 //!
 //! Suggested reading order for learning the code base: see `docs/architecture.md`.
+//!
+//! This file only declares the modules (one per concern: `http` for the
+//! routes, `state` for the in-memory registry, `writer` for the only code that
+//! writes to SQLite, `scheduler`, `notify`, `retention`, `db`, `service` for
+//! logic shared by the API and the dashboard, ...) and two process-wide
+//! set-up helpers. The binary in `main.rs` and the integration tests both use it.
+//!
+//! Rust concepts shown here:
+//! - A library crate next to a binary crate: `pub mod` makes a module part of
+//!   the public API, which is also what `tests/*.rs` can reach.
+//! - `Result` ignored on purpose with `let _ =` where a second call is harmless
+//!   (`init_tracing`, `install_crypto_provider`).
 
 pub mod app;
 pub mod clock;

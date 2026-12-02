@@ -4,6 +4,15 @@
 //! Use `/livez` to decide on restarts and `/readyz` for load balancers. Do not
 //! restart on a failing `/readyz` caused by a full disk: the pings queued in memory
 //! would be lost. Bodies are fixed short strings and reveal nothing sensitive.
+//! Unreadable check rows are deliberately not part of readiness; they show in
+//! the `ferroping_checks_unreadable` metric.
+//!
+//! Rust concepts shown here:
+//! - Handlers as plain `async fn`s whose return type implements `IntoResponse`
+//!   (a `&'static str`, or a `(StatusCode, body)` tuple).
+//! - `tokio::time::timeout` around a database call, so a stuck database makes
+//!   the probe fail fast instead of hanging.
+//! - `std::fmt::Write` and `writeln!` to build the Prometheus text in a `String`.
 
 use std::fmt::Write;
 use std::sync::atomic::Ordering;

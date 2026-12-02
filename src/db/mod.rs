@@ -45,7 +45,6 @@ impl DbError {
 
 pub type DbResult<T> = Result<T, DbError>;
 
-/// Open (creating if needed) the database, apply tuning pragmas and migrations.
 /// SQLite page cache per connection, in MiB, when the caller does not choose.
 pub const DEFAULT_CACHE_MB: u32 = 16;
 
@@ -53,15 +52,17 @@ pub const DEFAULT_CACHE_MB: u32 = 16;
 /// The pool holds one more, which the writer keeps for itself.
 pub const SHARED_CONNECTIONS: u32 = 8;
 
-/// [`connect_tuned`] with the default page cache.
+/// Open (creating if needed) the database, apply tuning pragmas and migrations,
+/// with the default page cache. See [`connect_tuned`].
 pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     connect_tuned(path, DEFAULT_CACHE_MB).await
 }
 
 /// Open the database with a page cache of `cache_mb` MiB per connection.
 ///
-/// The cache matters for writes: the per-check pings index takes random
-/// inserts, and pages that stay cached are not re-read for every batch.
+/// The cache matters for writes: the writer appends to the small `pings_new`
+/// table, and the periodic merge writes sorted runs into the big per-check
+/// index of `pings_main`. Pages that stay cached are not re-read every batch.
 pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)

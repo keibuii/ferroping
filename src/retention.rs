@@ -5,7 +5,18 @@
 //!
 //! A pass only visits checks that received pings or changed status since the
 //! previous pass, and trims each through its own index in short transactions,
-//! so the writer is never blocked behind a whole-table scan.
+//! so the writer is never blocked behind a whole-table scan. A pass first merges
+//! the staged pings (`pings_new`) into `pings_main`, because only `pings_main` is
+//! trimmed. The same task also prunes the login-failure limiter, which is cheap
+//! housekeeping that needs a periodic tick too.
+//!
+//! Rust concepts shown here:
+//! - `tokio::time::interval` with `MissedTickBehavior::Delay`: a periodic loop
+//!   that does not "catch up" with a burst of passes after a slow one.
+//! - `chunks(n)`: processing a slice in fixed-size groups, one transaction
+//!   each, to keep every write-lock hold short.
+//! - `HashMap` as "what I saw last time", compared with the current state to
+//!   find what changed (`changed_checks`).
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -5,9 +5,11 @@
 //! one transaction ("group commit"), which is what makes tens of thousands of
 //! pings per second possible on one CPU.
 //!
-//! Flips (status changes) are urgent: they force an immediate commit, and their
-//! outbox rows are written in the same transaction, so a notification can't be
-//! lost between "status changed" and "message queued".
+//! Flips (status changes) are urgent: a flip makes the batch being built commit
+//! now instead of waiting for the flush timer (if a merge of staged pings is in
+//! progress, about half a second at full load, the commit waits for it). Their
+//! outbox rows are written in the same transaction, so a committed flip always
+//! has its notifications queued.
 //!
 //! Rust concepts shown here:
 //! - `tokio::sync::mpsc`: a multi-producer, single-consumer channel. Many request
@@ -787,7 +789,7 @@ mod tests {
         }
     }
 
-    /// A failing batch marks the writer unhealthy (so /healthz can say so);
+    /// A failing batch marks the writer unhealthy (so /readyz can say so);
     /// the next successful batch clears it.
     #[tokio::test]
     async fn flush_failure_keeps_batch_and_success_clears_writer_failing() {

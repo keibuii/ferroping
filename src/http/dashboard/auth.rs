@@ -5,7 +5,8 @@
 //!
 //! Rust concepts shown here: an `AtomicU64` shared through an `Arc` (a lock-free
 //! counter read on every request), middleware as a plain `async fn`, and
-//! implementing an axum extractor (`FromRequestParts`) so a handler that takes `Session` simply cannot run for logged-out users.
+//! implementing an axum extractor (`FromRequestParts`) so a handler that takes
+//! `Session` simply cannot run for logged-out users.
 
 use std::path::Path;
 

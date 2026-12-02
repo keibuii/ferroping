@@ -1,5 +1,16 @@
 //! Reading ping logs and flips (writing happens in `writer.rs`), plus the
 //! staged-ping merge that both the writer and retention run.
+//!
+//! Pings are stored in two tables (`pings_new`, `pings_main`) and read through
+//! the `pings` view, so every read here goes through the view and only
+//! `merge_staged` touches the two tables directly.
+//!
+//! Rust concepts shown here:
+//! - `impl Acquire<'c>`: one function that accepts either a pool or a single
+//!   connection, so the writer can merge on its own connection and retention on
+//!   the pool.
+//! - Iterator chains (`into_iter().map(..).collect::<Result<_, _>>()`) that turn
+//!   rows into domain values and stop at the first decode error.
 
 use super::{DbResult, SqlitePool, parse_enum, parse_ts};
 use crate::model::{CheckId, Flip, PingKind};
