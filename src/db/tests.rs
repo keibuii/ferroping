@@ -457,3 +457,50 @@ async fn outbox_lookup_by_flip_uses_an_index() {
     let plan = plan.join(" | ");
     assert!(!plan.contains("SCAN outbox"), "{plan}");
 }
+
+/// Joins column 4 (`detail`) of `EXPLAIN QUERY PLAN` into one string.
+async fn plan_of(pool: &sqlx::SqlitePool, sql: String) -> String {
+    let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind("x")
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    rows.into_iter()
+        .map(|r| r.3)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Deleting a channel cascades to `check_channels` and `outbox`, and SQLite
+/// finds those child rows by `channel_id`. Both tables need an index on it,
+/// otherwise every channel delete scans them under the write lock.
+#[tokio::test]
+async fn deleting_a_channel_uses_indexes() {
+    let (pool, _d) = test_pool().await;
+    for table in ["check_channels", "outbox"] {
+        let plan = plan_of(
+            &pool,
+            format!("EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE channel_id = ?"),
+        )
+        .await;
+        assert!(
+            plan.contains("USING COVERING INDEX") || plan.contains("USING INDEX"),
+            "{table}: {plan}"
+        );
+        assert!(!plan.contains("SCAN"), "{table}: {plan}");
+    }
+}
+
+/// The retention pass deletes finished outbox rows by `(state, updated_at)`.
+/// The SQL here is copied from `retention.rs`, so the test covers the real query.
+#[tokio::test]
+async fn outbox_cleanup_uses_index() {
+    let (pool, _d) = test_pool().await;
+    let plan = plan_of(
+        &pool,
+        "EXPLAIN QUERY PLAN DELETE FROM outbox WHERE state IN ('sent', 'failed') AND updated_at < ?"
+            .to_string(),
+    )
+    .await;
+    assert!(plan.contains("outbox_done"), "{plan}");
+}

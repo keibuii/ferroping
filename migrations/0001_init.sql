@@ -2,8 +2,9 @@
 -- Timestamps: RFC 3339 UTC text with millisecond precision ("2026-12-02T12:00:00.000Z"),
 -- fixed width so text comparison equals time comparison.
 -- Ids: hyphenated UUID text. A check's public `id` and its secret `ping_key`
--- are separate, so sharing a dashboard link or an alert never leaks the key. Checks also have a small integer `seq` that the
--- high-volume pings table uses as its key (a much smaller, faster index).
+-- are separate, so sharing a dashboard link or an alert never leaks the key.
+-- Checks also have a small integer `seq` that the high-volume pings table uses
+-- as its key (a much smaller, faster index).
 
 CREATE TABLE checks (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,   -- never reused after a delete
@@ -90,7 +91,9 @@ CREATE INDEX flips_check_id ON flips(check_id, id);
 CREATE TABLE channels (
   id TEXT PRIMARY KEY NOT NULL,
   name TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('webhook', 'telegram', 'slack', 'discord')),
+  -- No CHECK on purpose: `ChannelKind::from_str` validates the kind in code, so a
+  -- new kind needs no table rebuild (SQLite cannot alter a CHECK in place).
+  kind TEXT NOT NULL,
   config TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -100,6 +103,9 @@ CREATE TABLE check_channels (
   channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
   PRIMARY KEY (check_id, channel_id)
 );
+-- For the foreign key: deleting a channel looks up its links by channel_id, which
+-- the primary key (check_id first) cannot serve.
+CREATE INDEX check_channels_channel ON check_channels(channel_id);
 
 CREATE TABLE outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,3 +120,7 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_due ON outbox(state, next_attempt_at);
 -- For the foreign key: deleting a flip looks up its outbox rows.
 CREATE INDEX outbox_flip ON outbox(flip_id);
+-- For the foreign key: deleting a channel looks up its outbox rows.
+CREATE INDEX outbox_channel ON outbox(channel_id);
+-- For retention: finished rows are deleted by (state, updated_at).
+CREATE INDEX outbox_done ON outbox(state, updated_at);
