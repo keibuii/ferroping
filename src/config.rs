@@ -57,6 +57,9 @@ pub struct Config {
     pub writer_batch_max: usize,
     pub writer_flush_ms: u64,
     pub writer_queue_capacity: usize,
+    /// Most body bytes that may wait in the writer queue at once. The event
+    /// count alone would allow `writer_queue_capacity × ping_body_limit` bytes.
+    pub writer_queue_bytes: usize,
     pub pings_kept_per_check: u32,
     pub flips_kept_per_check: u32,
     pub retention_interval_secs: u64,
@@ -93,6 +96,7 @@ impl Default for Config {
             writer_batch_max: 5_000,
             writer_flush_ms: 150,
             writer_queue_capacity: 100_000,
+            writer_queue_bytes: 64 * 1024 * 1024,
             pings_kept_per_check: 100,
             flips_kept_per_check: 100,
             retention_interval_secs: 300,
@@ -144,6 +148,11 @@ impl Config {
         if self.writer_queue_capacity == 0 || self.writer_batch_max == 0 {
             return Err(ConfigError::Invalid(
                 "writer_queue_capacity and writer_batch_max must be > 0".into(),
+            ));
+        }
+        if self.writer_queue_bytes == 0 {
+            return Err(ConfigError::Invalid(
+                "writer_queue_bytes must be > 0".into(),
             ));
         }
         if self.max_connections == 0 {
@@ -211,6 +220,7 @@ impl fmt::Debug for Config {
             .field("writer_batch_max", &self.writer_batch_max)
             .field("writer_flush_ms", &self.writer_flush_ms)
             .field("writer_queue_capacity", &self.writer_queue_capacity)
+            .field("writer_queue_bytes", &self.writer_queue_bytes)
             .field("pings_kept_per_check", &self.pings_kept_per_check)
             .field("flips_kept_per_check", &self.flips_kept_per_check)
             .field("retention_interval_secs", &self.retention_interval_secs)
@@ -267,6 +277,7 @@ mod tests {
         assert_eq!(c.writer_flush_ms, 150);
         assert_eq!(c.writer_batch_max, 5_000);
         assert_eq!(c.writer_queue_capacity, 100_000);
+        assert_eq!(c.writer_queue_bytes, 67_108_864);
         assert_eq!(c.pings_kept_per_check, 100);
         assert!(c.trusted_proxies.is_empty());
         assert!(!c.allow_private_targets);
@@ -308,6 +319,17 @@ mod tests {
             let c = Config::load(Some(std::path::Path::new("f.toml"))).unwrap();
             assert_eq!(c.listen, "0.0.0.0:9000");
             assert_eq!(c.ping_body_limit, 7);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn zero_queue_bytes_is_rejected_and_env_sets_it() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("FERROPING_WRITER_QUEUE_BYTES", "0");
+            assert!(Config::load(None).is_err());
+            jail.set_env("FERROPING_WRITER_QUEUE_BYTES", "1024");
+            assert_eq!(Config::load(None).unwrap().writer_queue_bytes, 1024);
             Ok(())
         });
     }

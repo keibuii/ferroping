@@ -161,6 +161,16 @@ pub async fn render(state: &AppState) -> String {
         "Events waiting for the writer.",
     );
     let _ = writeln!(out, "ferroping_writer_queue_depth {depth}");
+    gauge_header(
+        &mut out,
+        "ferroping_writer_queued_bytes",
+        "Ping body bytes waiting for the writer.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_writer_queued_bytes {}",
+        m.queued_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    );
     let pending = crate::db::outbox::pending_count(&state.pool)
         .await
         .unwrap_or(-1);

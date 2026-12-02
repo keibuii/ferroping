@@ -50,8 +50,11 @@ an in-memory registry of checks and one SQLite file.
    `Registry`'s `ping_key → id` index. An unknown key is answered `404` without
    touching the database. From here on the check is addressed by its public id.
 2. **Reserve a slot.** The handler reserves a slot in the writer's bounded
-   channel. If the channel is full, it answers `503 Retry-After: 1`. Load is
-   shed instead of using unbounded memory.
+   channel and charges the ping body's bytes against `writer_queue_bytes`
+   (`Metrics::queued_bytes`, one atomic add; the writer subtracts them when it
+   takes the event off the channel). If the channel is full or the byte budget
+   is exceeded, it answers `503 Retry-After: 1`. Load is shed instead of using
+   unbounded memory.
 3. **Apply in memory.** The handler applies the ping to the check in memory
    (`state.rs`): status, last ping, run duration, next deadline. From this
    moment the status is correct, even before anything is on disk.

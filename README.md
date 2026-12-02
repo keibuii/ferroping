@@ -90,8 +90,9 @@ in the API, dashboard links and alerts, and cannot be used to ping it.
   (10 KiB by default). Requests over 1 MiB are rejected.
 - **Responses**: `200 OK`. An unknown ping key returns `404 not found`. When the
   write queue is full, ferroping returns `503` with `Retry-After: 1` instead of
-  using unbounded memory (the queue holds at most `writer_queue_capacity`
-  pings, each with a body of at most `ping_body_limit` bytes).
+  using unbounded memory. The queue is bounded twice: at most
+  `writer_queue_capacity` pings, and at most `writer_queue_bytes` bytes of ping
+  bodies (64 MiB by default).
 - **Paused checks** resume on their next ping.
 
 ### Status rules
@@ -151,6 +152,7 @@ variables.
 | `FERROPING_WRITER_BATCH_MAX` | `5000` | Events per database transaction |
 | `FERROPING_WRITER_FLUSH_MS` | `150` | Longest time a ping waits before it is written |
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Pings that may wait for the database; beyond that, `503` |
+| `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Body bytes that may wait for the database (64 MiB); beyond that, `503` |
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check |
 | `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old history is trimmed |

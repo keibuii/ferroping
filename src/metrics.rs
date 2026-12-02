@@ -10,7 +10,7 @@
 //!   on cold paths, after a lock-free check filters out the common case.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 
@@ -40,6 +40,9 @@ pub struct Metrics {
     pub writer_batches_total: AtomicU64,
     pub writer_events_total: AtomicU64,
     pub writer_errors_total: AtomicU64,
+    /// Body bytes of pings that were accepted but not yet taken off the
+    /// writer queue. The ping handler adds, the writer subtracts.
+    pub queued_bytes: AtomicUsize,
     /// True while the most recent write batch failed; drives `/healthz`.
     pub writer_failing: std::sync::atomic::AtomicBool,
     /// Sum of batch commit durations, in microseconds.
@@ -68,6 +71,25 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Give back `n` bytes of the queue budget. Saturates at 0 so a caller that
+    /// never reserved (a test feeding the writer directly) cannot wrap the gauge.
+    pub fn release_queued_bytes(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        // A compare-exchange loop (not `fetch_update`, which newer toolchains
+        // deprecate in favour of an API past our MSRV).
+        let mut cur = self.queued_bytes.load(Ordering::Relaxed);
+        while let Err(seen) = self.queued_bytes.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(n),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = seen;
+        }
+    }
+
     /// Record that ferroping was impaired at `at`. Keeps the latest time, so a
     /// late caller with an older timestamp cannot shorten a hold. Starts a new
     /// episode if the previous impairment is more than `EPISODE_GAP` ago.

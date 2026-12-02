@@ -172,3 +172,9 @@ The script needs Docker with at least 2 CPUs. `CONCURRENCY`, `DURATION`, `MEMORY
   An LSM engine such as fjall removes the random-page-write limit. It would come at the cost of a second
   store whose writes are not atomic with SQLite's, losing one-transaction flips and alerts.
   It is the candidate if real deployments ever need more than ~15k pings/s sustained.
+
+## 2026-12-03: writer queue bounded by bytes (not yet benchmarked)
+
+The accepted ping path gained one relaxed atomic `fetch_add` (body bytes against
+`writer_queue_bytes`), and the writer one saturating `fetch_update` per event taken off the
+channel. Not benchmarked yet; the final run is a later task of the hardening plan.

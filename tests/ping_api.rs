@@ -211,6 +211,37 @@ async fn full_queue_returns_503_and_does_not_mutate_state() {
     assert_eq!(app.state.registry.get(&id).unwrap().n_pings, 1);
 }
 
+/// The queue is bounded by bytes as well as events: a few big bodies must not
+/// fill memory while the event count is still far below its limit.
+#[tokio::test]
+async fn byte_budget_sheds_large_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::spawn_in(dir, WriterMode::Paused, |c| {
+        c.writer_queue_bytes = 4096;
+        c.ping_body_limit = 4096;
+    })
+    .await;
+    let id = app.create_check(60, 10).await;
+    let key = app.ping_key(id);
+    let url = app.url(&format!("/ping/{key}"));
+    let post = |len: usize| app.client.post(&url).body(vec![b'a'; len]).send();
+    assert_eq!(post(3000).await.unwrap().status(), 200);
+    let res = post(3000).await.unwrap();
+    assert_eq!(res.status(), 503);
+    assert_eq!(res.headers()["retry-after"], "1");
+    // The refused ping left no trace, and the budget did not leak.
+    assert_eq!(app.state.registry.get(&id).unwrap().n_pings, 1);
+    assert_eq!(
+        app.state
+            .metrics
+            .queued_bytes
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3000
+    );
+    // An empty body costs no bytes, so it still fits.
+    assert_eq!(post(0).await.unwrap().status(), 200);
+}
+
 /// A 503 means a client's ping was not recorded, so ferroping was impaired:
 /// the moment is stored to hold back DOWN flips for one grace period.
 #[tokio::test]

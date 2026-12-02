@@ -3,7 +3,8 @@
 //! A request here must never wait for the database. The URL carries the
 //! check's secret ping key, not its public id. The handler:
 //! 0. finds the check's id from the key (in memory; an unknown key is a 404),
-//! 1. reserves a slot in the writer queue (or answers `503` if it is full),
+//! 1. reserves a slot in the writer queue and charges the body bytes against
+//!    the queue's byte budget (or answers `503` if either is full),
 //! 2. updates the check in the in-memory registry,
 //! 3. hands the write event to the reserved slot and answers `OK`.
 //!
@@ -15,6 +16,7 @@
 //! backpressure without blocking.
 
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -150,6 +152,29 @@ async fn handle(
         }
     };
 
+    // 1b. Byte budget: the slot count alone would let 100 000 big bodies fill
+    //     memory. One atomic add on the accepted path; a refusal rolls it back.
+    //     Charging before any state change means a refused ping leaves no trace
+    //     (dropping the permit frees its slot).
+    let body = truncate_body(&bytes, state.cfg.ping_body_limit);
+    let body_len = body.len();
+    let prev = state
+        .metrics
+        .queued_bytes
+        .fetch_add(body_len, Ordering::Relaxed);
+    if prev.saturating_add(body_len) > state.cfg.writer_queue_bytes {
+        state.metrics.release_queued_bytes(body_len);
+        drop(permit);
+        add(&state.metrics.pings_rejected_total, 1);
+        state.metrics.note_impaired(state.clock.now());
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+            "busy, retry later",
+        )
+            .into_response();
+    }
+
     let input = PingInput {
         kind,
         rid: rid.map(|r| r.chars().take(100).collect()),
@@ -157,7 +182,7 @@ async fn handle(
         method: parts.method.to_string(),
         remote_addr: client_ip(peer, &parts.headers, &state.cfg.trusted_proxies),
         user_agent: header_string(&parts.headers, header::USER_AGENT),
-        body: truncate_body(&bytes, state.cfg.ping_body_limit),
+        body,
     };
 
     // 2. Update in-memory state (the check may have been deleted meanwhile),
@@ -173,6 +198,8 @@ async fn handle(
         });
         summary
     }) else {
+        // The check vanished: nothing was queued, so return the bytes.
+        state.metrics.release_queued_bytes(body_len);
         add(&state.metrics.pings_unknown_total, 1);
         return not_found();
     };

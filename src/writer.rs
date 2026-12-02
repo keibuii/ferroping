@@ -47,6 +47,14 @@ pub enum WriteEvent {
 }
 
 impl WriteEvent {
+    /// Body bytes this event holds in the queue, as charged by the ping handler.
+    fn body_len(&self) -> usize {
+        match self {
+            WriteEvent::Ping { record, .. } => record.body.len(),
+            WriteEvent::Flip { .. } => 0,
+        }
+    }
+
     fn has_flip(&self) -> bool {
         matches!(
             self,
@@ -340,7 +348,10 @@ async fn run_writer(
     while !closed {
         // Wait (without a timer) for the first event of the next batch.
         match rx.recv().await {
-            Some(ev) => buf.push(ev),
+            Some(ev) => {
+                metrics.release_queued_bytes(ev.body_len());
+                buf.push(ev);
+            }
             None => break,
         }
         let mut urgent = buf[0].has_flip();
@@ -349,6 +360,7 @@ async fn run_writer(
             // Take whatever is already queued without waiting.
             match rx.try_recv() {
                 Ok(ev) => {
+                    metrics.release_queued_bytes(ev.body_len());
                     urgent |= ev.has_flip();
                     buf.push(ev);
                     continue;
@@ -363,6 +375,7 @@ async fn run_writer(
             tokio::select! {
                 ev = rx.recv() => match ev {
                     Some(ev) => {
+                        metrics.release_queued_bytes(ev.body_len());
                         urgent |= ev.has_flip();
                         buf.push(ev);
                     }

@@ -88,9 +88,9 @@ gọi tên check trong API, link dashboard và thông báo, và không ping đư
 - **Body của request** (POST) được lưu cùng ping, cắt còn `ping_body_limit`
   (mặc định 10 KiB). Request lớn hơn 1 MiB bị từ chối.
 - **Phản hồi**: `200 OK`. Khóa ping không tồn tại trả `404 not found`. Khi hàng đợi
-  ghi đã đầy, ferroping trả `503` kèm `Retry-After: 1` thay vì dùng bộ nhớ vô hạn
-  (hàng đợi chứa tối đa `writer_queue_capacity` ping, mỗi ping có body tối đa
-  `ping_body_limit` byte).
+  ghi đã đầy, ferroping trả `503` kèm `Retry-After: 1` thay vì dùng bộ nhớ vô hạn.
+  Hàng đợi bị giới hạn hai lần: tối đa `writer_queue_capacity` ping, và tối đa
+  `writer_queue_bytes` byte body (mặc định 64 MiB).
 - **Check đang tạm dừng** sẽ chạy lại khi nhận ping kế tiếp.
 
 ### Quy tắc trạng thái
@@ -151,6 +151,7 @@ bằng dấu phẩy.
 | `FERROPING_WRITER_BATCH_MAX` | `5000` | Số sự kiện trong một transaction |
 | `FERROPING_WRITER_FLUSH_MS` | `150` | Thời gian tối đa một ping chờ trước khi được ghi |
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Số ping được phép chờ ghi; vượt quá thì trả `503` |
+| `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Số byte body được phép chờ ghi (64 MiB); vượt quá thì trả `503` |
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check |
 | `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn lịch sử cũ một lần |

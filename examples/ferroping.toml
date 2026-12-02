@@ -30,6 +30,9 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # Redirect plain HTTP to HTTPS:
 # http_redirect_listen = "0.0.0.0:80"
 
+# Body bytes that may wait in the write queue (beyond that: 503).
+writer_queue_bytes = 67108864
+
 # History kept per check.
 pings_kept_per_check = 100
 flips_kept_per_check = 100
