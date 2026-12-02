@@ -5,5 +5,6 @@ data
 .env
 .git
 .superpowers
-bench/target
+bench/loadgen/target
+bench/out
 rust-toolchain.toml

@@ -206,7 +206,7 @@ pub async fn load_all(pool: &SqlitePool) -> DbResult<Vec<Check>> {
             .or_default()
             .push(parse_uuid(&l.channel_id)?);
     }
-    let rows = sqlx::query_as!(Row, "SELECT * FROM checks")
+    let rows = sqlx::query_as!(Row, "SELECT id, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks")
         .fetch_all(pool)
         .await?;
     rows.into_iter()
@@ -219,7 +219,7 @@ pub async fn load_all(pool: &SqlitePool) -> DbResult<Vec<Check>> {
 
 pub async fn get(pool: &SqlitePool, id: CheckId) -> DbResult<Option<Check>> {
     let id = id.to_string();
-    let Some(row) = sqlx::query_as!(Row, "SELECT * FROM checks WHERE id = ?", id)
+    let Some(row) = sqlx::query_as!(Row, "SELECT id, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks WHERE id = ?", id)
         .fetch_optional(pool)
         .await?
     else {

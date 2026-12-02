@@ -40,7 +40,7 @@ pub async fn run_once(
     let pings_deleted = sqlx::query!(
         r#"DELETE FROM pings WHERE id IN (
              SELECT id FROM (
-               SELECT id, ROW_NUMBER() OVER (PARTITION BY check_id ORDER BY id DESC) AS rn FROM pings
+               SELECT id, ROW_NUMBER() OVER (PARTITION BY check_seq ORDER BY id DESC) AS rn FROM pings
              ) WHERE rn > ?)"#,
         pings_kept
     )
@@ -118,7 +118,7 @@ mod tests {
             );
             checks::insert(&pool, &c).await.unwrap();
             for i in 0..150 {
-                sqlx::query("INSERT INTO pings (check_id, kind, received_at, method, body) VALUES (?, 'success', ?, 'GET', ?)")
+                sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET', ?)")
                     .bind(c.id.to_string())
                     .bind(ts(t0() + CDuration::seconds(i)))
                     .bind(i.to_string())
@@ -145,14 +145,14 @@ mod tests {
         assert_eq!(stats.pings_deleted, 100);
         assert_eq!(stats.flips_deleted, 4);
         for id in ids {
-            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings WHERE check_id = ?")
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?)")
                 .bind(id.to_string())
                 .fetch_one(&pool)
                 .await
                 .unwrap();
             assert_eq!(n, 100);
             let oldest: String =
-                sqlx::query_scalar("SELECT body FROM pings WHERE check_id = ? ORDER BY id LIMIT 1")
+                sqlx::query_scalar("SELECT body FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id LIMIT 1")
                     .bind(id.to_string())
                     .fetch_one(&pool)
                     .await

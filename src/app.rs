@@ -85,7 +85,7 @@ pub async fn build_with(
     clock: Arc<dyn Clock>,
     mode: WriterMode,
 ) -> anyhow::Result<(Router, AppState, Background)> {
-    let pool = db::connect(&cfg.database_path())
+    let pool = db::connect_tuned(&cfg.database_path(), cfg.sqlite_cache_mb)
         .await
         .with_context(|| format!("opening database {}", cfg.database_path().display()))?;
 

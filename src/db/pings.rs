@@ -14,7 +14,7 @@ pub async fn list_for_check(
     let limit = i64::from(limit);
     sqlx::query!(
         r#"SELECT kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
-           FROM pings WHERE check_id = ? ORDER BY id DESC LIMIT ?"#,
+           FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?"#,
         id_s,
         limit
     )

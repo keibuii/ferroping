@@ -1,0 +1,27 @@
+[package]
+name = "ferroping-loadgen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Load generator for ferroping benchmarks (not part of the release)."
+license = "MIT OR Apache-2.0"
+authors = ["KeiBuii"]
+
+# Its own workspace: never built with, or shipped in, the main binary.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+url = "2"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

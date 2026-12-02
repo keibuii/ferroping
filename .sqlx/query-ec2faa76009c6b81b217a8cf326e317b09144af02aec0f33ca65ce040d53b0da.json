@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM pings WHERE id IN (\n             SELECT id FROM (\n               SELECT id, ROW_NUMBER() OVER (PARTITION BY check_seq ORDER BY id DESC) AS rn FROM pings\n             ) WHERE rn > ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "ec2faa76009c6b81b217a8cf326e317b09144af02aec0f33ca65ce040d53b0da"
+}

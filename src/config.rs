@@ -60,6 +60,8 @@ pub struct Config {
     pub pings_kept_per_check: u32,
     pub flips_kept_per_check: u32,
     pub retention_interval_secs: u64,
+    /// SQLite page cache per connection, in MiB. Bigger = faster writes with many checks.
+    pub sqlite_cache_mb: u32,
     #[serde(deserialize_with = "list_or_csv")]
     pub trusted_proxies: Vec<IpNet>,
     pub tls_cert: Option<PathBuf>,
@@ -89,6 +91,7 @@ impl Default for Config {
             pings_kept_per_check: 100,
             flips_kept_per_check: 100,
             retention_interval_secs: 300,
+            sqlite_cache_mb: crate::db::DEFAULT_CACHE_MB,
             trusted_proxies: Vec::new(),
             tls_cert: None,
             tls_key: None,
@@ -180,6 +183,7 @@ impl fmt::Debug for Config {
             .field("pings_kept_per_check", &self.pings_kept_per_check)
             .field("flips_kept_per_check", &self.flips_kept_per_check)
             .field("retention_interval_secs", &self.retention_interval_secs)
+            .field("sqlite_cache_mb", &self.sqlite_cache_mb)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms\n           FROM pings WHERE check_id = ? ORDER BY id DESC LIMIT ?",
+  "query": "SELECT kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms\n           FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -118,5 +118,5 @@
       true
     ]
   },
-  "hash": "b77ef898a11a5d123b961d50bf1072d74b32b22a618b461af60730224d7c3202"
+  "hash": "e0170b8dd533f5965bacee03f66f030ba6cf5c2c8dbf3091919407a9eb39853a"
 }

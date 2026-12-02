@@ -142,7 +142,7 @@ async fn delete_cascades_pings_flips_links() {
     checks::insert(&pool, &c).await.unwrap();
     insert_flip(&pool, c.id).await;
     sqlx::query(
-        "INSERT INTO pings (check_id, kind, received_at, method) VALUES (?, 'success', ?, 'GET')",
+        "INSERT INTO pings (check_seq, kind, received_at, method) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET')",
     )
     .bind(c.id.to_string())
     .bind(ts(t0()))
@@ -188,7 +188,7 @@ async fn pings_and_flips_list_newest_first() {
     );
     checks::insert(&pool, &c).await.unwrap();
     for (i, kind) in ["start", "success"].iter().enumerate() {
-        sqlx::query("INSERT INTO pings (check_id, kind, received_at, method, body) VALUES (?, ?, ?, 'POST', 'hi')")
+        sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), ?, ?, 'POST', 'hi')")
             .bind(c.id.to_string())
             .bind(kind)
             .bind(ts(t0() + Duration::seconds(i as i64)))
@@ -296,4 +296,37 @@ async fn mark_retry_then_failed() {
     let id2 = insert_outbox(&pool, flip, ch.id, "pending", t0()).await;
     outbox::mark_sent(&pool, id2, t0()).await.unwrap();
     assert_eq!(outbox::pending_count(&pool).await.unwrap(), 0);
+}
+
+/// Pings are keyed by the check's small integer `seq`, not its 36-byte UUID:
+/// the per-check index is the hottest structure under load, and a TEXT key
+/// made it several times larger (writer throughput 6k → 20k events/s).
+#[tokio::test]
+async fn pings_index_uses_integer_check_key() {
+    let (pool, _d) = test_pool().await;
+    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_index_info('pings_check')")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cols, vec!["check_seq", "id"]);
+    let ty: String =
+        sqlx::query_scalar("SELECT type FROM pragma_table_info('pings') WHERE name = 'check_seq'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ty, "INTEGER");
+}
+
+#[tokio::test]
+async fn connect_applies_page_cache_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = super::connect_tuned(&dir.path().join("c.db"), 32)
+        .await
+        .unwrap();
+    let kib: i64 = sqlx::query_scalar("PRAGMA cache_size")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kib, -32 * 1024, "negative = KiB");
+    assert_eq!(crate::config::Config::default().sqlite_cache_mb, 16);
 }

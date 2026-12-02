@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT * FROM checks WHERE id = ?",
+  "query": "SELECT id, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks WHERE id = ?",
   "describe": {
     "columns": [
       {
@@ -214,5 +214,5 @@
       false
     ]
   },
-  "hash": "a5de9e4fa166c9681471758cc80463919fa8b4d80e4aa5e37ed8e8eef87f1294"
+  "hash": "d0c095561c2ec0e614a4acd4db04f5f3717dc8a2006043496f5b729559fec9dc"
 }

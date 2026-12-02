@@ -34,5 +34,8 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 pings_kept_per_check = 100
 flips_kept_per_check = 100
 
+# SQLite page cache in MiB (per connection). Raise it if you run many checks.
+sqlite_cache_mb = 16
+
 metrics_enabled = true
 log_format = "pretty"   # or "json"

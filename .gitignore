@@ -5,3 +5,5 @@
 *.db-wal
 .env
 .superpowers/
+bench/loadgen/target/
+bench/out/

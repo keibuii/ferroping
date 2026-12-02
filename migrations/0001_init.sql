@@ -1,10 +1,12 @@
 -- ferroping initial schema.
 -- Timestamps: RFC 3339 UTC text with millisecond precision ("2026-12-02T12:00:00.000Z"),
 -- fixed width so text comparison equals time comparison.
--- Ids: hyphenated UUID text.
+-- Ids: hyphenated UUID text. Checks also have a small integer `seq` that the
+-- high-volume pings table uses as its key (a much smaller, faster index).
 
 CREATE TABLE checks (
-  id TEXT PRIMARY KEY NOT NULL,
+  seq INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   tags TEXT NOT NULL DEFAULT '',                -- space-separated
@@ -25,7 +27,7 @@ CREATE TABLE checks (
 
 CREATE TABLE pings (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  check_id TEXT NOT NULL REFERENCES checks(id) ON DELETE CASCADE,
+  check_seq INTEGER NOT NULL REFERENCES checks(seq) ON DELETE CASCADE,
   kind TEXT NOT NULL,
   exit_code INTEGER,
   rid TEXT,
@@ -36,7 +38,7 @@ CREATE TABLE pings (
   body TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER
 );
-CREATE INDEX pings_check_id ON pings(check_id, id);
+CREATE INDEX pings_check ON pings(check_seq, id);
 
 CREATE TABLE flips (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

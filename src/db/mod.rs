@@ -37,7 +37,19 @@ pub enum DbError {
 pub type DbResult<T> = Result<T, DbError>;
 
 /// Open (creating if needed) the database, apply tuning pragmas and migrations.
+/// SQLite page cache per connection, in MiB, when the caller does not choose.
+pub const DEFAULT_CACHE_MB: u32 = 16;
+
+/// [`connect_tuned`] with the default page cache.
 pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
+    connect_tuned(path, DEFAULT_CACHE_MB).await
+}
+
+/// Open the database with a page cache of `cache_mb` MiB per connection.
+///
+/// The cache matters for writes: the per-check pings index takes random
+/// inserts, and pages that stay cached are not re-read for every batch.
+pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| DbError::Corrupt(format!("{}: {e}", dir.display())))?;
@@ -50,7 +62,9 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
         // NORMAL is safe with WAL and much faster than FULL.
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5))
-        .foreign_keys(true);
+        .foreign_keys(true)
+        // Negative cache_size means KiB rather than pages.
+        .pragma("cache_size", format!("-{}", u64::from(cache_mb) * 1024));
     let pool = SqlitePoolOptions::new()
         .max_connections(8)
         .connect_with(opts)

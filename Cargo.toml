@@ -62,3 +62,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+
+# `cargo build --profile profiling`: release speed with symbols, for profilers.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"

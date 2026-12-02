@@ -115,53 +115,68 @@ async fn insert_flip(
     Ok(())
 }
 
-async fn insert_ping(tx: &mut sqlx::SqliteConnection, r: &PingRecord) -> Result<u64, sqlx::Error> {
-    let check_id = r.check_id.to_string();
-    let kind = r.kind.as_str();
-    let exit_code = r.kind.exit_code().map(i64::from);
-    let at = ts(r.at);
-    Ok(sqlx::query!(
-        r#"INSERT INTO pings (check_id, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
-           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM checks WHERE id = ?)"#,
-        check_id,
-        kind,
-        exit_code,
-        r.rid,
-        at,
-        r.method,
-        r.remote_addr,
-        r.user_agent,
-        r.body,
-        r.duration_ms,
-        check_id
-    )
-    .execute(&mut *tx)
-    .await?
-    .rows_affected())
+/// Rows per multi-row statement. 500 rows × 10 columns stays far below
+/// SQLite's limit of 32 766 bound parameters.
+const CHUNK_ROWS: usize = 500;
+
+/// Insert many pings with one statement per chunk instead of one per ping.
+///
+/// sqlx runs SQLite on its own thread, so every statement is a round trip
+/// between threads; per-ping statements made those round trips — not SQLite —
+/// the writer's bottleneck. Rows for deleted checks are skipped.
+async fn insert_pings(
+    tx: &mut sqlx::SqliteConnection,
+    records: &[PingRecord],
+) -> Result<u64, sqlx::Error> {
+    let mut inserted = 0;
+    for chunk in records.chunks(CHUNK_ROWS) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO pings (check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
+             SELECT * FROM (SELECT (SELECT seq FROM checks WHERE id = v.column1) AS seq, \
+             column2, column3, column4, column5, column6, column7, column8, column9, column10 FROM (",
+        );
+        qb.push_values(chunk, |mut row, r| {
+            row.push_bind(r.check_id.to_string())
+                .push_bind(r.kind.as_str())
+                .push_bind(r.kind.exit_code().map(i64::from))
+                .push_bind(r.rid.clone())
+                .push_bind(ts(r.at))
+                .push_bind(r.method.clone())
+                .push_bind(r.remote_addr.clone())
+                .push_bind(r.user_agent.clone())
+                .push_bind(r.body.clone())
+                .push_bind(r.duration_ms);
+        });
+        // A NULL seq means the check was deleted while the event waited.
+        qb.push(") AS v) WHERE seq IS NOT NULL");
+        inserted += qb.build().execute(&mut *tx).await?.rows_affected();
+    }
+    Ok(inserted)
 }
 
-async fn update_runtime(
+/// Write the latest runtime snapshot of many checks with one
+/// `UPDATE … FROM (VALUES …)` per chunk.
+async fn update_runtimes(
     tx: &mut sqlx::SqliteConnection,
-    s: &RuntimeSnapshot,
+    snaps: &[&RuntimeSnapshot],
 ) -> Result<(), sqlx::Error> {
-    let id = s.check_id.to_string();
-    let status = s.status.as_str();
-    let last_ping = s.last_ping_at.map(ts);
-    let last_start = s.last_start_at.map(ts);
-    sqlx::query!(
-        r#"UPDATE checks SET status = ?, last_ping_at = ?, last_start_at = ?, last_start_rid = ?,
-             last_duration_ms = ?, n_pings = ?
-           WHERE id = ?"#,
-        status,
-        last_ping,
-        last_start,
-        s.last_start_rid,
-        s.last_duration_ms,
-        s.n_pings,
-        id
-    )
-    .execute(&mut *tx)
-    .await?;
+    for chunk in snaps.chunks(CHUNK_ROWS) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE checks SET status = v.column2, last_ping_at = v.column3, last_start_at = v.column4, \
+             last_start_rid = v.column5, last_duration_ms = v.column6, n_pings = v.column7 FROM (",
+        );
+        qb.push_values(chunk, |mut row, s| {
+            row.push_bind(s.check_id.to_string())
+                .push_bind(s.status.as_str())
+                .push_bind(s.last_ping_at.map(ts))
+                .push_bind(s.last_start_at.map(ts))
+                .push_bind(s.last_start_rid.clone())
+                .push_bind(s.last_duration_ms)
+                .push_bind(s.n_pings);
+        });
+        qb.push(") AS v WHERE checks.id = v.column1");
+        qb.build().execute(&mut *tx).await?;
+    }
     Ok(())
 }
 
@@ -178,6 +193,9 @@ pub async fn write_batch(
     // Only the latest snapshot per check matters.
     let mut latest: HashMap<CheckId, RuntimeSnapshot> = HashMap::new();
     let mut tx = pool.begin().await?;
+    // Pings are buffered and written in bulk; a flip first flushes the buffer
+    // so row order (and therefore ids) still follows event order.
+    let mut pending: Vec<PingRecord> = Vec::with_capacity(events.len());
     for ev in events {
         match ev {
             WriteEvent::Ping {
@@ -185,81 +203,116 @@ pub async fn write_batch(
                 snapshot,
                 flip,
             } => {
-                stats.pings += insert_ping(&mut tx, &record).await? as usize;
+                pending.push(record);
                 if let Some(f) = &flip {
+                    stats.pings += insert_pings(&mut tx, &pending).await? as usize;
+                    pending.clear();
                     insert_flip(&mut tx, f, &mut stats).await?;
                 }
                 latest.insert(snapshot.check_id, snapshot);
             }
             WriteEvent::Flip { flip, snapshot } => {
+                stats.pings += insert_pings(&mut tx, &pending).await? as usize;
+                pending.clear();
                 insert_flip(&mut tx, &flip, &mut stats).await?;
                 latest.insert(snapshot.check_id, snapshot);
             }
         }
     }
-    for snap in latest.values() {
-        update_runtime(&mut tx, snap).await?;
-    }
+    stats.pings += insert_pings(&mut tx, &pending).await? as usize;
+    let snaps: Vec<&RuntimeSnapshot> = latest.values().collect();
+    update_runtimes(&mut tx, &snaps).await?;
     tx.commit().await?;
     stats.elapsed = started.elapsed();
     Ok(stats)
 }
 
+#[cfg(test)]
+pub(crate) static WRITER_THREAD_STARTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Spawn the writer loop. It ends after the channel is closed and drained.
+///
+/// On a multi-thread runtime (production) the loop gets its own OS thread with
+/// a single-threaded runtime: it awaits SQLite ~20 times per batch, and on the
+/// shared runtime every wake-up queued behind thousands of HTTP tasks, which
+/// starved the writer under load. Its own thread gets a fair share of CPU from
+/// the OS. On a current-thread runtime (tests, paused time) it stays inline.
 pub fn spawn_writer(
+    pool: SqlitePool,
+    rx: mpsc::Receiver<WriteEvent>,
+    cfg: WriterConfig,
+    outbox_wake: Arc<Notify>,
+    metrics: Arc<Metrics>,
+) -> JoinHandle<()> {
+    let run = run_writer(pool, rx, cfg, outbox_wake, metrics);
+    match tokio::runtime::Handle::current().runtime_flavor() {
+        tokio::runtime::RuntimeFlavor::CurrentThread => tokio::spawn(run),
+        _ => tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            WRITER_THREAD_STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .thread_name("ferroping-writer")
+                .build()
+                .expect("building the writer runtime");
+            rt.block_on(run);
+        }),
+    }
+}
+
+async fn run_writer(
     pool: SqlitePool,
     mut rx: mpsc::Receiver<WriteEvent>,
     cfg: WriterConfig,
     outbox_wake: Arc<Notify>,
     metrics: Arc<Metrics>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
-        let mut closed = false;
-        while !closed {
-            // Wait (without a timer) for the first event of the next batch.
-            match rx.recv().await {
-                Some(ev) => buf.push(ev),
-                None => break,
+) {
+    let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
+    let mut closed = false;
+    while !closed {
+        // Wait (without a timer) for the first event of the next batch.
+        match rx.recv().await {
+            Some(ev) => buf.push(ev),
+            None => break,
+        }
+        let mut urgent = buf[0].has_flip();
+        let flush_at = tokio::time::Instant::now() + cfg.flush_interval;
+        while buf.len() < cfg.batch_max {
+            // Take whatever is already queued without waiting.
+            match rx.try_recv() {
+                Ok(ev) => {
+                    urgent |= ev.has_flip();
+                    buf.push(ev);
+                    continue;
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+                Err(mpsc::error::TryRecvError::Empty) if urgent => break,
+                Err(mpsc::error::TryRecvError::Empty) => {}
             }
-            let mut urgent = buf[0].has_flip();
-            let flush_at = tokio::time::Instant::now() + cfg.flush_interval;
-            while buf.len() < cfg.batch_max {
-                // Take whatever is already queued without waiting.
-                match rx.try_recv() {
-                    Ok(ev) => {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Some(ev) => {
                         urgent |= ev.has_flip();
                         buf.push(ev);
-                        continue;
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                    None => {
                         closed = true;
                         break;
                     }
-                    Err(mpsc::error::TryRecvError::Empty) if urgent => break,
-                    Err(mpsc::error::TryRecvError::Empty) => {}
-                }
-                tokio::select! {
-                    ev = rx.recv() => match ev {
-                        Some(ev) => {
-                            urgent |= ev.has_flip();
-                            buf.push(ev);
-                        }
-                        None => {
-                            closed = true;
-                            break;
-                        }
-                    },
-                    _ = tokio::time::sleep_until(flush_at) => break,
-                }
+                },
+                _ = tokio::time::sleep_until(flush_at) => break,
             }
-            flush(&pool, &mut buf, &outbox_wake, &metrics).await;
         }
-        if !buf.is_empty() {
-            flush(&pool, &mut buf, &outbox_wake, &metrics).await;
-        }
-        tracing::debug!("writer stopped");
-    })
+        flush(&pool, &mut buf, &outbox_wake, &metrics).await;
+    }
+    if !buf.is_empty() {
+        flush(&pool, &mut buf, &outbox_wake, &metrics).await;
+    }
+    tracing::debug!("writer stopped");
 }
 
 async fn flush(pool: &SqlitePool, buf: &mut Vec<WriteEvent>, wake: &Notify, metrics: &Metrics) {
@@ -365,6 +418,117 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    /// Timing probe, not a correctness test:
+    /// `cargo test --release --lib writer::tests::probe -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn probe_write_batch_speed_with_100k_checks() {
+        // FP_PROBE_DB: an existing database (e.g. a copy of a benchmark one).
+        let path = std::path::PathBuf::from(std::env::var("FP_PROBE_DB").expect("set FP_PROBE_DB"));
+        let cache_mb =
+            std::env::var("FP_PROBE_CACHE_MB").map_or(db::DEFAULT_CACHE_MB, |v| v.parse().unwrap());
+        let pool = db::connect_tuned(&path, cache_mb).await.unwrap();
+        if let Ok(sql) = std::env::var("FP_PROBE_SETUP") {
+            for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
+                sqlx::query(sqlx::AssertSqlSafe(stmt.to_string()))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        let cs = checks::load_all(&pool).await.unwrap();
+        let mut n = 1_000_000i64;
+        let mut total = std::time::Duration::ZERO;
+        for round in 0..6 {
+            let events: Vec<WriteEvent> = (0..5000)
+                .map(|i| {
+                    n += 1;
+                    ping_event(&cs[(i * 7919 + round * 13) % cs.len()], n)
+                })
+                .collect();
+            let started = std::time::Instant::now();
+            write_batch(&pool, events).await.unwrap();
+            total += started.elapsed();
+        }
+        eprintln!("PROBE {:.0} events/s", 30_000.0 / total.as_secs_f64());
+    }
+
+    /// On a multi-thread runtime the writer gets its own OS thread so it is
+    /// never queued behind HTTP tasks; it must still drain and stop on close.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_runs_on_dedicated_thread_in_multi_thread_runtime() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 0).await;
+        let (tx, rx) = mpsc::channel(100);
+        let handle = spawn_writer(
+            pool.clone(),
+            rx,
+            cfg(Duration::from_secs(60)),
+            Arc::new(Notify::new()),
+            Arc::new(Metrics::default()),
+        );
+        for i in 0..10 {
+            tx.send(ping_event(&c, i)).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings").await, 10);
+        assert!(WRITER_THREAD_STARTS.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    /// A batch bigger than one multi-row statement, with a flip and a deleted
+    /// check in the middle: everything lands, in event order, with the last
+    /// snapshot per check.
+    #[tokio::test]
+    async fn large_batch_spans_chunks_and_keeps_order() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let mut cs = Vec::new();
+        for _ in 0..700 {
+            cs.push(make_check(&pool, 0).await);
+        }
+        let gone = make_check(&pool, 0).await;
+        checks::delete(&pool, gone.id).await.unwrap();
+        let mut events = Vec::new();
+        for n in 1..=1300i64 {
+            let c = &cs[(n as usize) % cs.len()];
+            let mut ev = ping_event(c, n);
+            if let WriteEvent::Ping { record, .. } = &mut ev {
+                record.body = n.to_string();
+            }
+            events.push(ev);
+            if n == 650 {
+                events.push(flip_event(&cs[0], Status::Up, Status::Down));
+                events.push(ping_event(&gone, n));
+            }
+        }
+        let stats = write_batch(&pool, events).await.unwrap();
+        assert_eq!(stats.pings, 1300);
+        assert_eq!(stats.flips, 1);
+        let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM pings ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let expected: Vec<String> = (1..=1300).map(|n| n.to_string()).collect();
+        assert_eq!(bodies, expected);
+        // The flip sits between ping 650 and ping 651.
+        let flip_at: String = sqlx::query_scalar(
+            "SELECT p.body FROM pings p WHERE p.id < (SELECT MIN(id) FROM pings WHERE body = '651') ORDER BY p.id DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(flip_at, "650");
+        // Check 1 got pings 1, 701 — its stored snapshot is the last one.
+        let c1 = checks::get(&pool, cs[1].id).await.unwrap().unwrap();
+        assert_eq!(c1.n_pings, 701);
+        assert_eq!(c1.last_ping_at, Some(t0() + CDuration::seconds(701)));
+        assert_eq!(c1.status, Status::Up);
+        for c in &cs {
+            let got = checks::get(&pool, c.id).await.unwrap().unwrap();
+            assert!(got.n_pings > 0, "every check got its snapshot");
+        }
     }
 
     #[tokio::test]
