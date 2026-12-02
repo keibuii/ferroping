@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!: String\" FROM (\n             SELECT ch.id,\n                    (SELECT MIN(o.next_attempt_at) FROM outbox o\n                     WHERE o.channel_id = ch.id AND o.state = 'pending'\n                       AND o.next_attempt_at <= ?) AS oldest\n             FROM channels ch)\n           WHERE oldest IS NOT NULL\n           ORDER BY oldest, id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: String",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "channels",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2415b4f12ad03b09ddde00dc7f71b38217d2541fbcbef54d0f1b095b2bfc91ec"
+}

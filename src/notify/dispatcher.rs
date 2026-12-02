@@ -15,7 +15,9 @@
 //!   takes at most `PER_CHANNEL_BATCH` rows per channel, and once a channel
 //!   times out, cannot be reached or rate-limits us, its other rows wait for
 //!   the next pass untouched, so one bad endpoint cannot hold the pass (and
-//!   every other channel's alerts) for minutes.
+//!   every other channel's alerts) for minutes. The channel is then paused
+//!   (in memory) until its `Retry-After`, or for the first backoff step, so
+//!   the passes that follow do not try it again at once.
 //! - An HTTP 429 is not a failure: the row waits for `Retry-After` (at most
 //!   one hour) and keeps its attempts. So that a row rate limited for good
 //!   does not stay pending forever, any row older than `retry_budget()` (the
@@ -28,10 +30,13 @@
 //!   and dropping the permit gives it back.
 //! - `HashMap::entry(..).or_insert_with(..)`: get or create a value per key.
 //! - `AtomicBool`: a flag that concurrent tasks can set and read without a lock.
+//! - `Arc<Mutex<..>>`: state shared by every clone of the dispatcher (the
+//!   channel pauses). A `std::sync::Mutex` is fine here: it is never held
+//!   across an `.await`.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -83,6 +88,53 @@ pub fn retry_budget() -> Duration {
     (1..=MAX_ATTEMPTS).map(backoff).sum()
 }
 
+/// How long to wait after a 429: what `Retry-After` asked for, or the normal
+/// backoff without one, kept between [`MIN_RATE_LIMIT_WAIT`] and
+/// [`MAX_RATE_LIMIT_WAIT`].
+fn rate_limit_wait(retry_after: Option<Duration>, attempts: i64) -> Duration {
+    retry_after
+        .unwrap_or(backoff(attempts.max(1)))
+        .clamp(MIN_RATE_LIMIT_WAIT, MAX_RATE_LIMIT_WAIT)
+}
+
+/// Channels that stalled, and until when they are left alone.
+///
+/// A stalled channel's rows that a pass skipped are still due, so without
+/// this the next pass, which starts at once, would try the channel again:
+/// for a channel answering 429, one more request per pass through its whole
+/// backlog. Kept in memory only: after a restart, one try per channel finds
+/// out again.
+#[derive(Clone, Default)]
+pub struct Pauses(Arc<Mutex<HashMap<uuid::Uuid, DateTime<Utc>>>>);
+
+impl Pauses {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<uuid::Uuid, DateTime<Utc>>> {
+        // A panic while holding this lock cannot leave the map half-updated
+        // (each change is one insert or retain), so a poisoned lock is safe
+        // to keep using.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Leave `channel` alone until `until` (or longer, if already paused).
+    fn pause(&self, channel: uuid::Uuid, until: DateTime<Utc>) {
+        let mut map = self.lock();
+        let t = map.entry(channel).or_insert(until);
+        *t = (*t).max(until);
+    }
+
+    /// Channels still paused at `now`; pauses that are over are dropped.
+    fn active(&self, now: DateTime<Utc>) -> HashSet<uuid::Uuid> {
+        let mut map = self.lock();
+        map.retain(|_, until| *until > now);
+        map.keys().copied().collect()
+    }
+
+    /// When the earliest pause still running at `now` ends.
+    fn next_end(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.lock().values().copied().filter(|t| *t > now).min()
+    }
+}
+
 /// One channel's queue within one pass of `run_once`.
 struct Lane {
     /// One permit: the channel's rows take turns.
@@ -101,6 +153,8 @@ pub struct Dispatcher {
     pub metrics: Arc<Metrics>,
     /// Read after each send, to stamp its result and schedule its retry.
     pub clock: Arc<dyn Clock>,
+    /// Stalled channels and when they may be tried again.
+    pub pauses: Pauses,
 }
 
 impl Dispatcher {
@@ -113,7 +167,12 @@ impl Dispatcher {
     /// them, and stop after the channel stalls. Each row is still marked on
     /// its own, so delivery stays at-least-once.
     pub async fn run_once(&self, now: DateTime<Utc>) -> DbResult<usize> {
-        let items = outbox::due(&self.pool, now, PER_CHANNEL_BATCH, BATCH).await?;
+        let paused = self.pauses.active(now);
+        let skip = |id: &str| {
+            id.parse::<uuid::Uuid>()
+                .is_ok_and(|id| paused.contains(&id))
+        };
+        let items = outbox::due(&self.pool, now, PER_CHANNEL_BATCH, BATCH, skip).await?;
         let mut attempted = 0;
         let limit = Arc::new(Semaphore::new(CONCURRENCY));
         // One lane per channel. (`outbox::due` already took at most
@@ -192,6 +251,19 @@ impl Dispatcher {
         }
     }
 
+    /// When to look again after a pass at `now` that attempted nothing: the
+    /// next row to become due, or the end of the next channel pause,
+    /// whichever comes first. `None`: nothing is waiting.
+    ///
+    /// Rows already due at `now` that the pass left alone are not counted:
+    /// they wait behind an older row of their (check, channel) or on a paused
+    /// channel, and waking for them would spin without sending anything.
+    pub async fn next_wake(&self, now: DateTime<Utc>) -> DbResult<Option<DateTime<Utc>>> {
+        let row = outbox::next_due_after(&self.pool, now).await?;
+        let pause = self.pauses.next_end(now);
+        Ok(row.into_iter().chain(pause).min())
+    }
+
     /// Send one outbox row and record the result. Returns `true` when the
     /// channel looks stalled (timed out, unreachable or rate limited), so the
     /// caller can stop sending to it for now.
@@ -226,10 +298,19 @@ impl Dispatcher {
         // (`max`: never earlier than the `now` the batch was picked for.)
         let now = self.clock.now().max(now);
         let attempts = item.attempts + 1;
-        let stalled = matches!(
-            result,
-            Err(NotifyError::Timeout | NotifyError::Http(_) | NotifyError::RateLimited { .. })
-        );
+        // A channel that timed out, could not be reached or rate limited us
+        // is paused: until its `Retry-After`, or for the first backoff step.
+        let pause = match &result {
+            Err(NotifyError::RateLimited { retry_after }) => {
+                Some(rate_limit_wait(*retry_after, item.attempts))
+            }
+            Err(NotifyError::Timeout | NotifyError::Http(_)) => Some(backoff(1)),
+            _ => None,
+        };
+        if let Some(pause) = pause {
+            let until = now + chrono::Duration::from_std(pause).unwrap_or_default();
+            self.pauses.pause(item.channel.id, until);
+        }
         // A 429 spends no attempt, so the attempt count alone would let a
         // row that is always rate limited stay pending forever, holding back
         // every newer alert for its (check, channel). Age bounds it too. The
@@ -260,9 +341,7 @@ impl Dispatcher {
             }
             // Checked before the attempt count: a 429 spends no attempt.
             Err(e @ NotifyError::RateLimited { retry_after }) => {
-                let wait = retry_after
-                    .unwrap_or(backoff(item.attempts.max(1)))
-                    .clamp(MIN_RATE_LIMIT_WAIT, MAX_RATE_LIMIT_WAIT);
+                let wait = rate_limit_wait(retry_after, item.attempts);
                 let next = now + chrono::Duration::from_std(wait).unwrap_or_default();
                 outbox::mark_retry(
                     &self.pool,
@@ -289,7 +368,7 @@ impl Dispatcher {
                 tracing::warn!(channel = %item.channel.name, error = %e, attempts, "notification failed, will retry");
             }
         }
-        Ok(stalled)
+        Ok(pause.is_some())
     }
 }
 
@@ -298,17 +377,16 @@ pub fn spawn_dispatcher(d: Dispatcher, wake: Arc<Notify>, clock: Arc<dyn Clock>)
     tokio::spawn(async move {
         loop {
             let now = clock.now();
-            loop {
-                match d.run_once(now).await {
-                    Ok(n) if n as u32 == BATCH => continue, // more may be due
-                    Ok(_) => break,
-                    Err(e) => {
-                        tracing::error!(error = %e, "dispatcher database error");
-                        break;
-                    }
-                }
+            match d.run_once(now).await {
+                // Something was attempted, so look again at once: more rows
+                // may be due (the pass was capped), or a Down that was just
+                // sent let the Up behind it through. Every attempted row was
+                // sent, failed or moved to a later time, so this ends.
+                Ok(n) if n > 0 => continue,
+                Ok(_) => {}
+                Err(e) => tracing::error!(error = %e, "dispatcher database error"),
             }
-            let next = outbox::next_due_at(&d.pool).await.ok().flatten();
+            let next = d.next_wake(now).await.ok().flatten();
             let sleep = next
                 .map(|t| (t - clock.now()).to_std().unwrap_or_default())
                 .unwrap_or(MAX_IDLE)

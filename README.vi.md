@@ -252,6 +252,8 @@ dashboard. Cách gửi cảnh báo:
 - **Thử lại trong khoảng một ngày.** Gửi lỗi thì được thử lại với backoff tăng
   dần (10 s, 30 s, 90 s, … rồi mỗi giờ một lần), trong khoảng một ngày (30
   lần). Sau đó cảnh báo được tính là thất bại trong log và trong `/metrics`.
+  Cảnh báo xếp hàng trong lúc chính ferroping ngừng chạy hơn khoảng một ngày
+  vẫn được thử gửi một lần trước khi bị bỏ.
 - **Tôn trọng giới hạn tốc độ.** Khi một kênh trả `429 Too Many Requests`,
   ferroping chờ đúng thời gian trong `Retry-After` (tối đa một giờ; đọc cả
   `retry_after` của Telegram) và lần chờ này không tính vào số lần thử. Cảnh

@@ -27,66 +27,97 @@ pub struct BadRow {
     pub error: DbError,
 }
 
-/// Pending rows whose `next_attempt_at <= now`, oldest first, but only the
-/// oldest pending row of each (check, channel) pair, and at most `per_channel`
-/// rows of each channel.
+/// Pending rows whose `next_attempt_at <= now`, but only the oldest pending
+/// row of each (check, channel) pair, at most `per_channel` rows of each
+/// channel and `limit` in all. Channels for which `skip(channel_id)` is true
+/// (paused by the dispatcher) are left out.
 ///
-/// The per-channel cap is a window function (`ROW_NUMBER() OVER (PARTITION
-/// BY channel_id …)`: each row's rank within its channel) applied before the
-/// `LIMIT`. Capping afterwards, in Rust, let one dead channel with more due
-/// rows than `limit` fill the whole window and starve every other channel.
-/// The price is that every due row is ranked on each call, not only the first
-/// `limit`; the inner query keeps only ids for that, and the joins for the
-/// rest run on the rows that are returned.
-///
-/// The `NOT EXISTS` keeps alerts in order: while an older row for the same
-/// check and channel is pending (even one still waiting for its retry), the
-/// newer one is not picked, so an Up never overtakes the Down it ends.
-///
-/// The subquery starts from the check's own flips (`flips_check_id`) and
-/// then their outbox rows (`outbox_flip`). `CROSS JOIN` fixes that join
-/// order and `INDEXED BY` the index: otherwise SQLite may start from the
-/// channel's rows instead, and a channel with many pending rows (an outage
-/// that took thousands of checks down) makes every candidate read all of them.
+/// It works channel by channel: first the channels that have a due row, in
+/// the order of their oldest one (one `outbox_channel_due` seek per channel),
+/// then [`due_in_channel`] for each until `limit` rows are collected. Capping
+/// per channel this way keeps one dead channel with a huge backlog from
+/// filling the whole window and starving the others, and every query reads
+/// only the rows it returns (plus any blocked ones it steps over), never the
+/// whole backlog. (A single query with a window function ranked every due row
+/// on each call: about half a second per pass on a 150k-row backlog.)
 ///
 /// Each row is decoded on its own: one corrupt row comes back as `Err(BadRow)`
 /// and the others stay usable. (Collecting into one `Result` would make a
 /// single bad row hide every alert behind it.) The outer `Result` is only for
-/// the query itself failing.
+/// a query itself failing.
 pub async fn due(
     pool: &SqlitePool,
     now: DateTime<Utc>,
     per_channel: u32,
     limit: u32,
+    skip: impl Fn(&str) -> bool,
+) -> DbResult<Vec<Result<OutboxItem, BadRow>>> {
+    let now_ts = ts(now);
+    let channels = sqlx::query_scalar!(
+        r#"SELECT id AS "id!: String" FROM (
+             SELECT ch.id,
+                    (SELECT MIN(o.next_attempt_at) FROM outbox o
+                     WHERE o.channel_id = ch.id AND o.state = 'pending'
+                       AND o.next_attempt_at <= ?) AS oldest
+             FROM channels ch)
+           WHERE oldest IS NOT NULL
+           ORDER BY oldest, id"#,
+        now_ts
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut items = Vec::new();
+    for channel_id in channels.iter().filter(|id| !skip(id)) {
+        let room = limit.saturating_sub(u32::try_from(items.len()).unwrap_or(u32::MAX));
+        if room == 0 {
+            break;
+        }
+        items.extend(due_in_channel(pool, channel_id, now, per_channel.min(room)).await?);
+    }
+    Ok(items)
+}
+
+/// One channel's due rows, oldest first, at most `limit` of them, skipping
+/// any row that has an older pending row for the same check and channel.
+///
+/// The rows come straight off `outbox_channel_due` (channel, state,
+/// next_attempt_at, then rowid), already in `ORDER BY` order, so SQLite stops
+/// after `limit` rows with no sort.
+///
+/// The `NOT EXISTS` keeps alerts in order: while an older row for the same
+/// check and channel is pending (even one still waiting for its retry), the
+/// newer one is not picked, so an Up never overtakes the Down it ends.
+/// The subquery starts from the check's own flips (`flips_check_id`) and
+/// then their outbox rows (`outbox_flip`). `CROSS JOIN` fixes that join
+/// order and `INDEXED BY` the index: otherwise SQLite may start from the
+/// channel's rows instead, and a channel with many pending rows (an outage
+/// that took thousands of checks down) makes every candidate read all of them.
+pub async fn due_in_channel(
+    pool: &SqlitePool,
+    channel_id: &str,
+    now: DateTime<Utc>,
+    limit: u32,
 ) -> DbResult<Vec<Result<OutboxItem, BadRow>>> {
     let now = ts(now);
-    let per_channel = i64::from(per_channel);
     let limit = i64::from(limit);
     Ok(sqlx::query!(
         r#"SELECT o.id AS "id!", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,
                   c.name AS check_name, c.last_ping_at,
                   ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at
-           FROM (
-             SELECT o.id, o.next_attempt_at,
-                    ROW_NUMBER() OVER (PARTITION BY o.channel_id ORDER BY o.next_attempt_at, o.id) AS rank
-             FROM outbox o
-             JOIN flips f ON f.id = o.flip_id
-             WHERE o.state = 'pending' AND o.next_attempt_at <= ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM flips older_f
-                 CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
-                 WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
-                   AND older.state = 'pending' AND older.id < o.id)
-           ) AS due
-           JOIN outbox o ON o.id = due.id
+           FROM outbox o INDEXED BY outbox_channel_due
            JOIN flips f ON f.id = o.flip_id
            JOIN checks c ON c.id = f.check_id
            JOIN channels ch ON ch.id = o.channel_id
-           WHERE due.rank <= ?
-           ORDER BY due.next_attempt_at, due.id
+           WHERE o.channel_id = ? AND o.state = 'pending' AND o.next_attempt_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM flips older_f
+               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
+               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
+                 AND older.state = 'pending' AND older.id < o.id)
+           ORDER BY o.next_attempt_at, o.id
            LIMIT ?"#,
+        channel_id,
         now,
-        per_channel,
         limit
     )
     .fetch_all(pool)
@@ -177,10 +208,23 @@ pub async fn mark_failed(
     Ok(())
 }
 
-/// When the next pending row becomes due, if any.
-pub async fn next_due_at(pool: &SqlitePool) -> DbResult<Option<DateTime<Utc>>> {
+/// The earliest `next_attempt_at` of a pending row that is later than
+/// `after`, if any: when a row that was not yet due at `after` becomes due.
+///
+/// Rows already due at `after` are left out on purpose. After a pass, such a
+/// row is either held back behind an older row of its (check, channel), whose
+/// own time is what matters, or on a paused channel, whose pause the
+/// dispatcher tracks itself. Counting them would make the dispatcher wake at
+/// once, again and again, for rows it cannot send yet.
+pub async fn next_due_after(
+    pool: &SqlitePool,
+    after: DateTime<Utc>,
+) -> DbResult<Option<DateTime<Utc>>> {
+    let after = ts(after);
     let s = sqlx::query_scalar!(
-        r#"SELECT MIN(next_attempt_at) AS "t?: String" FROM outbox WHERE state = 'pending'"#
+        r#"SELECT MIN(next_attempt_at) AS "t?: String" FROM outbox
+           WHERE state = 'pending' AND next_attempt_at > ?"#,
+        after
     )
     .fetch_one(pool)
     .await?;

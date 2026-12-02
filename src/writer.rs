@@ -890,7 +890,9 @@ mod tests {
             .unwrap();
         assert_eq!((stats.flips, stats.outbox_rows), (1, 2));
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM flips").await, 1);
-        let due = db::outbox::due(&pool, t0(), 10, 10).await.unwrap();
+        let due = db::outbox::due(&pool, t0(), 10, 10, |_| false)
+            .await
+            .unwrap();
         assert_eq!(due.len(), 2);
         assert_eq!(
             checks::get(&pool, c.id).await.unwrap().unwrap().status,

@@ -253,6 +253,8 @@ link to the dashboard. Delivery works like this:
 - **Retried for about a day.** A failed delivery is retried with exponential
   backoff (10 s, 30 s, 90 s, … then once an hour), for about a day (30
   attempts). After that it counts as failed in the logs and in `/metrics`.
+  Alerts queued while ferroping itself was down for more than about a day
+  get one delivery try before they are given up.
 - **Rate limits are respected.** When a channel answers `429 Too Many
   Requests`, ferroping waits as long as its `Retry-After` says (at most one
   hour; Telegram's `retry_after` is read too) and the wait does not use up an

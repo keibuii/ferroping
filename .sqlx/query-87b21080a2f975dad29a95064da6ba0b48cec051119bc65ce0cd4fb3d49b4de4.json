@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT MIN(next_attempt_at) AS \"t?: String\" FROM outbox WHERE state = 'pending'",
+  "query": "SELECT MIN(next_attempt_at) AS \"t?: String\" FROM outbox\n           WHERE state = 'pending' AND next_attempt_at > ?",
   "describe": {
     "columns": [
       {
@@ -11,11 +11,11 @@
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       true
     ]
   },
-  "hash": "3a2c09a3d05efa32d7b046baa3d7f1ed1916685d9a43cea55038fb631a7d7bfe"
+  "hash": "87b21080a2f975dad29a95064da6ba0b48cec051119bc65ce0cd4fb3d49b4de4"
 }

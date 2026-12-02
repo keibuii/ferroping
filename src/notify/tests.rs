@@ -209,6 +209,7 @@ fn ctx_at(pool: db::SqlitePool, clock_now: DateTime<Utc>) -> dispatcher::Dispatc
         base_url: "https://ping.example.com".into(),
         metrics: std::sync::Arc::new(crate::metrics::Metrics::default()),
         clock: std::sync::Arc::new(FixedClock(clock_now)),
+        pauses: Default::default(),
     }
 }
 
@@ -769,4 +770,35 @@ async fn dead_channel_does_not_starve_others() {
         .await
         .unwrap();
     assert_eq!(sent, 1);
+}
+
+/// A channel that rate-limits us is left alone until its `Retry-After` has
+/// passed. Its skipped rows are still due, so without a per-channel pause the
+/// next pass (started at once) would send it another request, and so on
+/// through its whole backlog.
+#[tokio::test]
+async fn stalled_channel_is_not_retried_in_a_tight_loop() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .mount(&server)
+        .await;
+    let (pool, _d) = db::tests::test_pool().await;
+    let ch = add_channel(&pool, &server.uri()).await;
+    for _ in 0..20 {
+        add_check_with_down(&pool, vec![ch]).await;
+    }
+    let d = ctx(pool.clone());
+    for _ in 0..3 {
+        d.run_once(t0()).await.unwrap();
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    // The dispatcher's next wake-up is the end of the pause, not "now".
+    assert_eq!(
+        d.next_wake(t0()).await.unwrap(),
+        Some(t0() + Duration::seconds(60))
+    );
+    // Once the pause is over, the channel is tried again.
+    d.run_once(t0() + Duration::seconds(60)).await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }

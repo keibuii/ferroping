@@ -268,7 +268,7 @@ async fn outbox_due_respects_state_and_time() {
     insert_outbox(&pool, flip, ch.id, "pending", t0() + Duration::seconds(30)).await;
     insert_outbox(&pool, flip, ch.id, "sent", t0() - Duration::seconds(1)).await;
 
-    let items: Vec<_> = outbox::due(&pool, t0(), 10, 100)
+    let items: Vec<_> = outbox::due(&pool, t0(), 10, 100, |_| false)
         .await
         .unwrap()
         .into_iter()
@@ -280,9 +280,11 @@ async fn outbox_due_respects_state_and_time() {
     assert_eq!(items[0].flip.to, Status::Down);
     assert_eq!(items[0].channel, ch);
     assert_eq!(outbox::pending_count(&pool).await.unwrap(), 2);
+    // The next row to become due after t0 is the one at t0 + 30 s; the
+    // one already due does not count.
     assert_eq!(
-        outbox::next_due_at(&pool).await.unwrap(),
-        Some(t0() - Duration::seconds(1))
+        outbox::next_due_after(&pool, t0()).await.unwrap(),
+        Some(t0() + Duration::seconds(30))
     );
 }
 
@@ -306,8 +308,13 @@ async fn mark_retry_then_failed() {
     outbox::mark_retry(&pool, id, 1, t0() + Duration::seconds(10), "boom", t0())
         .await
         .unwrap();
-    assert!(outbox::due(&pool, t0(), 10, 10).await.unwrap().is_empty());
-    let again = outbox::due(&pool, t0() + Duration::seconds(10), 10, 10)
+    assert!(
+        outbox::due(&pool, t0(), 10, 10, |_| false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let again = outbox::due(&pool, t0() + Duration::seconds(10), 10, 10, |_| false)
         .await
         .unwrap();
     assert_eq!(again[0].as_ref().unwrap().attempts, 1);
@@ -316,7 +323,7 @@ async fn mark_retry_then_failed() {
         .await
         .unwrap();
     assert!(
-        outbox::due(&pool, t0() + Duration::days(1), 10, 10)
+        outbox::due(&pool, t0() + Duration::days(1), 10, 10, |_| false)
             .await
             .unwrap()
             .is_empty()
@@ -512,55 +519,74 @@ async fn outbox_cleanup_uses_index() {
     assert!(plan.contains("outbox_done"), "{plan}");
 }
 
-/// The dispatcher's pick of due rows finds them by `outbox_due`, and its
-/// "older pending row for the same check and channel?" subquery goes through
-/// the check's own flips (`flips_check_id`) and their outbox rows
-/// (`outbox_flip`). Starting from the channel instead would read every pending
-/// row of a busy channel for each candidate. The SQL is copied from
-/// `outbox::due` (only the select list is shortened).
+/// The dispatcher picks due rows one channel at a time, and every step must
+/// cost what it returns, not the size of the backlog: an outage can leave
+/// 100k+ pending rows, and the dispatcher looks again after every pass.
+///
+/// - `due_in_channel` reads the channel's due rows straight off
+///   `outbox_channel_due`, already in `ORDER BY` order (no sort, so it stops
+///   after `LIMIT` rows), and its "older pending row for the same check and
+///   channel?" subquery goes through the check's own flips (`flips_check_id`)
+///   and their outbox rows (`outbox_flip`). A form that ranks or sorts every
+///   due row (a window function, a temp B-tree) is what this test rejects.
+/// - Listing the channels with a due row costs one index seek per channel.
+///
+/// The SQL is copied from `outbox::due` and `outbox::due_in_channel` (only
+/// the select list is shortened).
 #[tokio::test]
 async fn outbox_due_uses_indexes() {
     let (pool, _d) = test_pool().await;
     let plan = plan_of(
         &pool,
         "EXPLAIN QUERY PLAN SELECT o.id, f.check_id, c.name, ch.name
-           FROM (
-             SELECT o.id, o.next_attempt_at,
-                    ROW_NUMBER() OVER (PARTITION BY o.channel_id ORDER BY o.next_attempt_at, o.id) AS rank
-             FROM outbox o
-             JOIN flips f ON f.id = o.flip_id
-             WHERE o.state = 'pending' AND o.next_attempt_at <= ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM flips older_f
-                 CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
-                 WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
-                   AND older.state = 'pending' AND older.id < o.id)
-           ) AS due
-           JOIN outbox o ON o.id = due.id
+           FROM outbox o INDEXED BY outbox_channel_due
            JOIN flips f ON f.id = o.flip_id
            JOIN checks c ON c.id = f.check_id
            JOIN channels ch ON ch.id = o.channel_id
-           WHERE due.rank <= 10
-           ORDER BY due.next_attempt_at, due.id
-           LIMIT 100"
+           WHERE o.channel_id = ? AND o.state = 'pending' AND o.next_attempt_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM flips older_f
+               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id
+               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id
+                 AND older.state = 'pending' AND older.id < o.id)
+           ORDER BY o.next_attempt_at, o.id
+           LIMIT 10"
             .to_string(),
     )
     .await;
-    assert!(plan.contains("outbox_due"), "{plan}");
+    assert!(
+        plan.contains(
+            "SEARCH o USING INDEX outbox_channel_due (channel_id=? AND state=? AND next_attempt_at<?)"
+        ),
+        "{plan}"
+    );
     assert!(plan.contains("flips_check_id (check_id=?)"), "{plan}");
     assert!(
         plan.contains("outbox_flip (flip_id=? AND rowid<?)"),
         "{plan}"
     );
-    assert!(!plan.contains("outbox_channel"), "{plan}");
-    // The window function ranks the due rows in a subquery, and the plan
-    // scans that subquery's result; no table is ever scanned.
-    for step in plan.split(" | ").filter(|s| s.starts_with("SCAN")) {
-        assert!(
-            step == "SCAN due" || step.starts_with("SCAN (subquery"),
-            "{step} in {plan}"
-        );
-    }
+    assert!(!plan.contains("SCAN"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+
+    let plan = plan_of(
+        &pool,
+        "EXPLAIN QUERY PLAN SELECT id FROM (
+             SELECT ch.id,
+                    (SELECT MIN(o.next_attempt_at) FROM outbox o
+                     WHERE o.channel_id = ch.id AND o.state = 'pending'
+                       AND o.next_attempt_at <= ?) AS oldest
+             FROM channels ch)
+           WHERE oldest IS NOT NULL
+           ORDER BY oldest, id"
+            .to_string(),
+    )
+    .await;
+    // The channels table is small and read whole; the outbox only by seeks.
+    assert!(
+        plan.contains("SEARCH o USING COVERING INDEX outbox_channel_due"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN o"), "{plan}");
 }
 
 #[tokio::test]
