@@ -13,7 +13,13 @@ ExecStart=/usr/local/bin/ferroping --config /etc/ferroping/ferroping.toml
 DynamicUser=yes
 StateDirectory=ferroping
 RuntimeDirectory=ferroping
+# Group of the reverse proxy, so it can reach the unix socket in /run/ferroping.
+# The name differs by distro: www-data on Debian/Ubuntu, nginx on RHEL/Fedora.
+Group=www-data
+UMask=0007
+RuntimeDirectoryMode=0750
 # Lets it bind 80/443 for standalone HTTPS without running as root.
+# Remove these two lines when ferroping sits behind a proxy (it then listens on a high port).
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
@@ -23,6 +29,19 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# Safe: ferroping is a plain native binary with no JIT, so it never needs W+X memory.
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=1G
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 Restart=on-failure
 RestartSec=2

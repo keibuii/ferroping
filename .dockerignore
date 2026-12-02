@@ -8,3 +8,9 @@ data
 bench/loadgen/target
 bench/out
 rust-toolchain.toml
+docs
+bench
+.claude
+.github
+*.md
+!README.md

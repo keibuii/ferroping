@@ -4,5 +4,11 @@ ping.example.com {
 	log_skip @ping
 	log
 
+	# /metrics is not for the public internet. Prometheus should scrape ferroping
+	# directly (not through this proxy), or set `metrics_token` and send it as a
+	# bearer token.
+	@metrics path /metrics
+	respond @metrics 403
+
 	reverse_proxy ferroping:8000
 }

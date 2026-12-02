@@ -4,23 +4,42 @@ services:
     image: caddy:2
     restart: unless-stopped
     ports: ["80:80", "443:443"]
+    networks: [internal]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
   ferroping:
-    image: ghcr.io/keibuii/ferroping:latest
+    networks: [internal]
+    image: ghcr.io/keibuii/ferroping:0.1
     restart: unless-stopped
     environment:
       FERROPING_BASE_URL: "https://ping.example.com"
       FERROPING_ADMIN_PASSWORD: "change-me"
-      # Caddy's address inside the compose network may set X-Forwarded-For.
-      FERROPING_TRUSTED_PROXIES: "172.16.0.0/12"
+      # Only Caddy's network may set X-Forwarded-For: the subnet is fixed below.
+      FERROPING_TRUSTED_PROXIES: "172.28.0.0/24"
     volumes:
       - ferroping-data:/data
     healthcheck:
       test: ["CMD", "/ferroping", "healthcheck"]
       interval: 30s
       timeout: 5s
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Sizing (measured, see bench/RESULTS.md): ~600 bytes per check held in memory
+    # + SQLite page cache (sqlite_cache_mb per connection) + ~40 MB when the write
+    # queue is full + the base process. 100k checks peaked at ~155 MB RSS, so 512m
+    # leaves headroom; raise it for more checks or a larger cache.
+    mem_limit: 512m
+
+networks:
+  internal:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   caddy-data:

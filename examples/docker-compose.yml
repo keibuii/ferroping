@@ -2,7 +2,7 @@
 # Point DNS for ping.example.com at this host, then: docker compose up -d
 services:
   ferroping:
-    image: ghcr.io/keibuii/ferroping:latest
+    image: ghcr.io/keibuii/ferroping:0.1
     restart: unless-stopped
     ports:
       - "443:8443"
@@ -21,7 +21,17 @@ services:
       test: ["CMD", "/ferroping", "healthcheck"]
       interval: 30s
       timeout: 5s
-    mem_limit: 256m
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Sizing (measured, see bench/RESULTS.md): ~600 bytes per check held in memory
+    # + SQLite page cache (sqlite_cache_mb per connection) + ~40 MB when the write
+    # queue is full + the base process. 100k checks peaked at ~155 MB RSS, so 512m
+    # leaves headroom; raise it for more checks or a larger cache.
+    mem_limit: 512m
 
 volumes:
   ferroping-data:

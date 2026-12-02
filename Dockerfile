@@ -2,13 +2,17 @@
 #   docker build -t ferroping .
 #   docker run -p 8000:8000 -v ferroping-data:/data -e FERROPING_ADMIN_PASSWORD=change-me ferroping
 
-FROM rust:1-alpine AS build
+# Base images are pinned by digest (the multi-arch index, so amd64 and arm64 both work).
+# Dependabot's docker ecosystem proposes bumps. The Rust tag matches Cargo.toml rust-version.
+FROM rust:1.94-alpine3.22@sha256:797631f9efd6957d0013f200e410478c380907eee3b469c6f80d89022df28bc7 AS build
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
 # Cache dependencies: build once with an empty main before copying the real source.
 COPY Cargo.toml Cargo.lock ./
+# No `|| true`: a broken dependency build must fail here, not be hidden until later.
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
-    && cargo build --release --locked || true
+    && cargo fetch --locked \
+    && cargo build --release --locked
 COPY . .
 ENV SQLX_OFFLINE=true
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked \
