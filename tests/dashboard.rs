@@ -435,7 +435,13 @@ async fn cross_origin_post_is_refused() {
         .await
         .unwrap();
     assert_eq!(res.status(), 403);
-    assert_eq!(res.text().await.unwrap(), "cross-site request refused");
+    let body = res.text().await.unwrap();
+    assert!(body.starts_with("cross-site request refused"), "{body}");
+    assert!(
+        body.contains("evil.example") && body.contains(&app.base),
+        "{body}"
+    );
+    assert!(body.contains("FERROPING_BASE_URL"), "{body}");
     let res = del(None, Some("cross-site")).await.unwrap();
     assert_eq!(res.status(), 403);
     assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 1);
@@ -449,7 +455,30 @@ async fn cross_origin_post_is_refused() {
         .await
         .unwrap();
     assert_eq!(res.status(), 403);
-    let res = del(Some(app.base.clone()), None).await.unwrap();
+    let res = del(Some("null".into()), None).await.unwrap();
+    assert_eq!(res.status(), 403);
+    let res = del(None, Some("same-site")).await.unwrap();
+    assert_eq!(res.status(), 403);
+    assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 1);
+    // No Origin, but the browser says same-origin: allowed.
+    let res = del(None, Some("same-origin")).await.unwrap();
+    assert_eq!(res.status(), 303);
+    assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 0);
+}
+
+#[tokio::test]
+async fn same_origin_post_is_allowed() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let id = api_create(&app, "victim").await;
+    let res = app
+        .client
+        .post(app.url(&format!("/checks/{id}/delete")))
+        .header(COOKIE, &cookie)
+        .header("Origin", app.base.clone())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(res.status(), 303);
     assert_eq!(app.count("SELECT COUNT(*) FROM checks").await, 0);
 }

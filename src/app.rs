@@ -52,6 +52,9 @@ pub struct AppState {
     pub auth_failures: Arc<crate::http::rate_limit::FailureLimiter>,
     /// Bumped at logout; a session cookie is valid only for the epoch it was
     /// issued in. Persisted in `settings` so a restart does not revive sessions.
+    /// `base_url` reduced to `scheme://host:port`, computed once for the
+    /// same-origin check.
+    pub base_origin: Arc<str>,
     pub session_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -237,6 +240,9 @@ pub async fn build_with(
         .await?
         .unwrap_or(0);
     let cookie_key = crate::http::dashboard::auth::load_or_create_key(&cfg)?;
+    let base_origin: Arc<str> = crate::http::dashboard::auth::normalize_origin(&cfg.base_url)
+        .unwrap_or_default()
+        .into();
     let state = AppState {
         cfg: Arc::new(cfg),
         registry,
@@ -250,6 +256,7 @@ pub async fn build_with(
         cookie_key,
         config_lock: Arc::new(tokio::sync::Mutex::new(())),
         auth_failures: Default::default(),
+        base_origin,
         session_epoch: Arc::new(std::sync::atomic::AtomicU64::new(session_epoch)),
     };
     let dispatcher = spawn_dispatcher(

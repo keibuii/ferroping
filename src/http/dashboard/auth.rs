@@ -4,8 +4,8 @@
 //! change alters the fingerprint, so either revokes old cookies.
 //!
 //! Rust concepts shown here: an `AtomicU64` shared through an `Arc` (a lock-free
-//! counter read on every request), middleware as a plain `async fn`, and implementing an axum extractor (`FromRequestParts`)
-//! so a handler that takes `Session` simply cannot run for logged-out users.
+//! counter read on every request), middleware as a plain `async fn`, and
+//! implementing an axum extractor (`FromRequestParts`) so a handler that takes `Session` simply cannot run for logged-out users.
 
 use std::path::Path;
 
@@ -118,8 +118,8 @@ pub fn end_session(jar: PrivateCookieJar) -> PrivateCookieJar {
     jar.remove(Cookie::build(COOKIE_NAME).path("/").build())
 }
 
-/// Revoke every session: bump the epoch in memory and in the database. Callers
-/// hold `config_lock`, so two logouts cannot write the stored value backwards.
+/// Revoke every session: bump the epoch in memory and in the database. It takes
+/// `config_lock` itself, so two logouts cannot write the stored value backwards.
 pub async fn revoke_all_sessions(state: &AppState) -> crate::db::DbResult<()> {
     let _guard = state.config_lock.lock().await;
     let next = state.session_epoch.load(Ordering::SeqCst) + 1;
@@ -146,7 +146,7 @@ fn session_valid(value: &str, state: &AppState) -> bool {
 
 /// `scheme://host:port` with the scheme's default port made explicit, so
 /// `https://a.example` and `https://a.example:443` compare equal.
-fn normalize_origin(s: &str) -> Option<String> {
+pub fn normalize_origin(s: &str) -> Option<String> {
     let (scheme, rest) = s.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     let host_port = rest.split(['/', '?', '#']).next()?;
@@ -177,19 +177,36 @@ pub async fn require_same_origin(
     next: Next,
 ) -> Response {
     let h = req.headers();
-    let ok = match h.get(header::ORIGIN).map(|v| v.to_str().ok()) {
-        Some(Some(origin)) => normalize_origin(origin)
-            .is_some_and(|o| Some(o) == normalize_origin(&state.cfg.base_url)),
-        Some(None) => false,
+    // `Err` carries what the browser sent, for the log and the message.
+    let verdict: Result<(), String> = match h.get(header::ORIGIN).map(|v| v.to_str().ok()) {
+        Some(Some(origin)) if normalize_origin(origin).as_deref() == Some(&*state.base_origin) => {
+            Ok(())
+        }
+        Some(Some(origin)) => Err(format!("Origin {origin}")),
+        Some(None) => Err("an unreadable Origin".into()),
         None => match h.get("sec-fetch-site").map(|v| v.to_str().ok()) {
-            None => true,
-            Some(v) => matches!(v, Some("same-origin" | "none")),
+            None | Some(Some("same-origin" | "none")) => Ok(()),
+            Some(v) => Err(format!("Sec-Fetch-Site {}", v.unwrap_or("?"))),
         },
     };
-    if ok {
-        next.run(req).await
-    } else {
-        (StatusCode::FORBIDDEN, "cross-site request refused").into_response()
+    match verdict {
+        Ok(()) => next.run(req).await,
+        Err(got) => {
+            tracing::warn!(
+                got = %got,
+                expected = %state.base_origin,
+                "cross-site request refused; base_url must match the address used in the browser"
+            );
+            (
+                StatusCode::FORBIDDEN,
+                format!(
+                    "cross-site request refused: the request came from {got}, but base_url is \
+                     {}. Set base_url (FERROPING_BASE_URL) to the address you use in the browser.",
+                    state.base_origin
+                ),
+            )
+                .into_response()
+        }
     }
 }
 

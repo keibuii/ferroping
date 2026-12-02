@@ -4,7 +4,8 @@
 
 # Where to accept connections: "host:port" or "unix:/path/to.sock".
 listen = "127.0.0.1:8000"
-# Public URL people and cron jobs use; ping URLs are built from it.
+# Public URL people and cron jobs use; ping URLs are built from it. It must also
+# match the address you open the dashboard at: forms from another origin get a 403.
 base_url = "https://ping.example.com"
 data_dir = "/var/lib/ferroping"
 
