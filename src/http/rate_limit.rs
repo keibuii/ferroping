@@ -16,6 +16,7 @@
 //! - Constant-time comparison of fixed-length hashes (`sha2` + `subtle`).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
@@ -35,15 +36,39 @@ pub const LOCKOUT: Duration = Duration::from_secs(15 * 60);
 /// Most keys tracked at once, so a flood of distinct sources cannot grow the
 /// map without bound (100k entries is a few MB).
 pub const MAX_TRACKED: usize = 100_000;
-/// Shared bucket for new keys once the map is full. `::` is never a real
-/// client key: `limiter_key` maps "no address" to `0.0.0.0`, not `::`.
-const OVERFLOW_KEY: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 
 #[derive(Debug)]
 struct Entry {
     failures: u32,
     window_start: Instant,
     locked_until: Option<Instant>,
+}
+
+impl Entry {
+    fn new(now: Instant) -> Self {
+        Entry {
+            failures: 0,
+            window_start: now,
+            locked_until: None,
+        }
+    }
+
+    /// Count one failure, first restarting an expired window or lockout.
+    fn record(&mut self, now: Instant, window: Duration, max: u32, lockout: Duration) {
+        let lock_over = self.locked_until.is_some_and(|u| u <= now);
+        if lock_over || now.duration_since(self.window_start) >= window {
+            *self = Entry::new(now);
+        }
+        self.failures += 1;
+        if self.failures >= max {
+            self.locked_until = Some(now + lockout);
+        }
+    }
+
+    fn expired(&self, now: Instant, window: Duration) -> bool {
+        let locked = self.locked_until.is_some_and(|u| u > now);
+        !locked && now.duration_since(self.window_start) >= window
+    }
 }
 
 /// The window is fixed, not sliding: it starts at a key's first failure and
@@ -58,6 +83,10 @@ struct Entry {
 #[derive(Debug)]
 pub struct FailureLimiter {
     entries: DashMap<IpAddr, Entry>,
+    /// Shared bucket for new keys while the map is full. A separate field, not
+    /// a map key, so no client address (`::1` and all of `::/64` are valid
+    /// keys) can ever land in it by accident.
+    overflow: Mutex<Option<Entry>>,
     max_tracked: usize,
     max_failures: u32,
     window: Duration,
@@ -74,6 +103,7 @@ impl FailureLimiter {
     pub fn new(max_failures: u32, window: Duration, lockout: Duration, max_tracked: usize) -> Self {
         FailureLimiter {
             entries: DashMap::new(),
+            overflow: Mutex::new(None),
             max_tracked,
             max_failures,
             window,
@@ -87,7 +117,12 @@ impl FailureLimiter {
         // overflow bucket (locked only while a flood fills the map).
         let locked_until = match self.entries.get(&ip) {
             Some(e) => e.locked_until,
-            None => self.entries.get(&OVERFLOW_KEY).and_then(|e| e.locked_until),
+            None => self
+                .overflow
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|e| e.locked_until),
         };
         match locked_until {
             Some(until) if until > now => Err(until - now),
@@ -97,30 +132,23 @@ impl FailureLimiter {
 
     /// Record a wrong guess; the `max_failures`-th one starts the lockout.
     pub fn fail(&self, ip: IpAddr, now: Instant) {
-        let mut ip = ip;
         if self.entries.len() >= self.max_tracked && !self.entries.contains_key(&ip) {
             // Full: free what has expired, and if that is not enough, count
             // this failure in the shared overflow bucket instead of inserting.
             self.prune(now);
             if self.entries.len() >= self.max_tracked {
-                ip = OVERFLOW_KEY;
+                self.overflow
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| Entry::new(now))
+                    .record(now, self.window, self.max_failures, self.lockout);
+                return;
             }
         }
-        let mut e = self.entries.entry(ip).or_insert(Entry {
-            failures: 0,
-            window_start: now,
-            locked_until: None,
-        });
-        let lock_over = e.locked_until.is_some_and(|u| u <= now);
-        if lock_over || now.duration_since(e.window_start) >= self.window {
-            e.failures = 0;
-            e.window_start = now;
-            e.locked_until = None;
-        }
-        e.failures += 1;
-        if e.failures >= self.max_failures {
-            e.locked_until = Some(now + self.lockout);
-        }
+        self.entries
+            .entry(ip)
+            .or_insert_with(|| Entry::new(now))
+            .record(now, self.window, self.max_failures, self.lockout);
     }
 
     /// A correct secret forgets the IP's failures.
@@ -131,10 +159,14 @@ impl FailureLimiter {
     /// Drop entries that can no longer affect a decision (cheap; run per
     /// retention pass so the map cannot grow without bound).
     pub fn prune(&self, now: Instant) {
-        self.entries.retain(|_, e| {
-            let locked = e.locked_until.is_some_and(|u| u > now);
-            locked || now.duration_since(e.window_start) < self.window
-        });
+        self.entries.retain(|_, e| !e.expired(now, self.window));
+        let mut overflow = self.overflow.lock().unwrap();
+        if overflow
+            .as_ref()
+            .is_some_and(|e| e.expired(now, self.window))
+        {
+            *overflow = None;
+        }
     }
 
     #[cfg(test)]
@@ -290,7 +322,7 @@ mod tests {
         l.fail(c, t);
         l.fail(d, t);
         l.fail(c, t);
-        assert_eq!(l.len(), 3, "two tracked keys plus overflow");
+        assert_eq!(l.len(), 2, "overflow is not a map entry");
         // Overflow is locked: an unseen IP is refused, tracked ones are not.
         assert!(l.check(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), t).is_err());
         assert!(l.check(a, t).is_ok());
@@ -303,5 +335,17 @@ mod tests {
         );
         l.fail(c, later);
         assert!(l.check(c, later).is_ok());
+    }
+
+    #[test]
+    fn loopback_failures_do_not_lock_the_overflow_bucket() {
+        let l = limiter();
+        let t = Instant::now();
+        let lo = key("::1");
+        for _ in 0..3 {
+            l.fail(lo, t);
+        }
+        assert!(l.check(lo, t).is_err());
+        assert!(l.check(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)), t).is_ok());
     }
 }
