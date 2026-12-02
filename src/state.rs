@@ -1,0 +1,500 @@
+//! Check state transitions and the in-memory registry.
+//!
+//! The rules ("a fail ping makes a check down", "a missed deadline makes it down"…)
+//! are plain functions that take `&mut Check` — easy to test, no locking.
+//! `Registry` wraps them for concurrent use.
+//!
+//! Rust concepts shown here:
+//! - `&mut` borrows: `on_ping` may change the check it is given, and the compiler
+//!   guarantees nobody else touches it at the same time.
+//! - `DashMap`: a concurrent hash map split into shards, each with its own lock.
+//!   Thousands of ping requests can update different checks in parallel without
+//!   one global `Mutex` becoming the bottleneck.
+//! - Closures (`update_config(id, |c| ...)`) to run code while holding a lock.
+
+use std::net::IpAddr;
+
+use chrono::{DateTime, Utc};
+use dashmap::DashMap;
+
+use crate::model::{Check, CheckId, Flip, PingKind, Status};
+use crate::schedule::{deadline, is_running};
+
+/// A ping as received by the HTTP layer.
+#[derive(Debug, Clone)]
+pub struct PingInput {
+    pub kind: PingKind,
+    pub rid: Option<String>,
+    pub at: DateTime<Utc>,
+    pub method: String,
+    pub remote_addr: Option<IpAddr>,
+    pub user_agent: Option<String>,
+    pub body: String,
+}
+
+/// A ping as it will be stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PingRecord {
+    pub check_id: CheckId,
+    pub kind: PingKind,
+    pub rid: Option<String>,
+    pub at: DateTime<Utc>,
+    pub method: String,
+    pub remote_addr: Option<String>,
+    pub user_agent: Option<String>,
+    pub body: String,
+    pub duration_ms: Option<i64>,
+}
+
+/// The runtime columns of a check, copied out so the writer can persist them
+/// without holding any lock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuntimeSnapshot {
+    pub check_id: CheckId,
+    pub status: Status,
+    pub last_ping_at: Option<DateTime<Utc>>,
+    pub last_start_at: Option<DateTime<Utc>>,
+    pub last_start_rid: Option<String>,
+    pub last_duration_ms: Option<i64>,
+    pub n_pings: i64,
+}
+
+impl From<&Check> for RuntimeSnapshot {
+    fn from(c: &Check) -> Self {
+        RuntimeSnapshot {
+            check_id: c.id,
+            status: c.status,
+            last_ping_at: c.last_ping_at,
+            last_start_at: c.last_start_at,
+            last_start_rid: c.last_start_rid.clone(),
+            last_duration_ms: c.last_duration_ms,
+            n_pings: c.n_pings,
+        }
+    }
+}
+
+/// Everything that follows from one ping.
+#[derive(Debug, Clone)]
+pub struct PingOutcome {
+    pub record: PingRecord,
+    pub snapshot: RuntimeSnapshot,
+    pub flip: Option<Flip>,
+    /// `Some(deadline)` when the deadline was created or may have moved earlier,
+    /// so the scheduler must be told. Later deadlines are found lazily.
+    pub reschedule: Option<DateTime<Utc>>,
+}
+
+fn transition(check: &mut Check, to: Status, at: DateTime<Utc>, reason: String) -> Option<Flip> {
+    if check.status == to {
+        return None;
+    }
+    let flip = Flip {
+        check_id: check.id,
+        from: check.status,
+        to,
+        at,
+        reason,
+    };
+    check.status = to;
+    Some(flip)
+}
+
+fn reason_for(kind: PingKind) -> String {
+    match kind {
+        PingKind::ExitCode(c) => format!("ping: exit code {c}"),
+        other => format!("ping: {}", other.as_str()),
+    }
+}
+
+/// Apply one ping to a check.
+pub fn on_ping(check: &mut Check, input: PingInput) -> PingOutcome {
+    check.n_pings += 1;
+    let mut duration_ms = None;
+    let mut flip = None;
+    let mut reschedule = None;
+
+    match input.kind {
+        PingKind::Log => {}
+        PingKind::Start => {
+            check.last_start_at = Some(input.at);
+            check.last_start_rid = input.rid.clone();
+            if check.status == Status::Paused {
+                flip = transition(check, Status::New, input.at, reason_for(input.kind));
+            }
+            reschedule = deadline(check);
+        }
+        kind => {
+            // A completion: success, fail or exit code.
+            if is_running(check) && check.last_start_rid == input.rid {
+                if let Some(start) = check.last_start_at {
+                    let ms = (input.at - start).num_milliseconds().max(0);
+                    duration_ms = Some(ms);
+                    check.last_duration_ms = Some(ms);
+                }
+                check.last_start_at = None;
+                check.last_start_rid = None;
+            }
+            check.last_ping_at = Some(input.at);
+            let was_up = check.status == Status::Up;
+            let target = if kind.is_failure() {
+                Status::Down
+            } else {
+                Status::Up
+            };
+            flip = transition(check, target, input.at, reason_for(kind));
+            if target == Status::Up && !was_up {
+                reschedule = deadline(check);
+            }
+        }
+    }
+
+    let record = PingRecord {
+        check_id: check.id,
+        kind: input.kind,
+        rid: input.rid,
+        at: input.at,
+        method: input.method,
+        remote_addr: input.remote_addr.map(|ip| ip.to_string()),
+        user_agent: input.user_agent,
+        body: input.body,
+        duration_ms,
+    };
+    PingOutcome {
+        record,
+        snapshot: RuntimeSnapshot::from(&*check),
+        flip,
+        reschedule,
+    }
+}
+
+/// Mark the check down if its deadline has passed. Returns the flip, if any.
+pub fn on_deadline(check: &mut Check, now: DateTime<Utc>) -> Option<Flip> {
+    let due = deadline(check)?;
+    if now < due {
+        return None;
+    }
+    let reason = if is_running(check) {
+        "run did not complete"
+    } else {
+        "deadline missed"
+    };
+    transition(check, Status::Down, now, reason.to_string())
+}
+
+/// Suspend monitoring until the next ping.
+pub fn pause(check: &mut Check, now: DateTime<Utc>) -> Option<Flip> {
+    transition(check, Status::Paused, now, "paused".to_string())
+}
+
+/// All checks, in memory, safe to use from many tasks at once.
+#[derive(Debug, Default)]
+pub struct Registry {
+    checks: DashMap<CheckId, Check>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, check: Check) {
+        self.checks.insert(check.id, check);
+    }
+
+    pub fn remove(&self, id: &CheckId) -> Option<Check> {
+        self.checks.remove(id).map(|(_, c)| c)
+    }
+
+    pub fn get(&self, id: &CheckId) -> Option<Check> {
+        self.checks.get(id).map(|c| c.clone())
+    }
+
+    pub fn contains(&self, id: &CheckId) -> bool {
+        self.checks.contains_key(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.checks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.checks.is_empty()
+    }
+
+    /// A copy of every check (for listings; not used on the hot path).
+    pub fn list(&self) -> Vec<Check> {
+        self.checks.iter().map(|c| c.value().clone()).collect()
+    }
+
+    pub fn apply_ping(&self, id: &CheckId, input: PingInput) -> Option<PingOutcome> {
+        let mut entry = self.checks.get_mut(id)?;
+        Some(on_ping(entry.value_mut(), input))
+    }
+
+    pub fn expire(&self, id: &CheckId, now: DateTime<Utc>) -> Option<(Flip, RuntimeSnapshot)> {
+        let mut entry = self.checks.get_mut(id)?;
+        let check = entry.value_mut();
+        on_deadline(check, now).map(|f| (f, RuntimeSnapshot::from(&*check)))
+    }
+
+    pub fn pause(&self, id: &CheckId, now: DateTime<Utc>) -> Option<(Flip, RuntimeSnapshot)> {
+        let mut entry = self.checks.get_mut(id)?;
+        let check = entry.value_mut();
+        pause(check, now).map(|f| (f, RuntimeSnapshot::from(&*check)))
+    }
+
+    /// Run `f` on the check while holding its lock; returns the updated copy.
+    pub fn update_config(&self, id: &CheckId, f: impl FnOnce(&mut Check)) -> Option<Check> {
+        let mut entry = self.checks.get_mut(id)?;
+        f(entry.value_mut());
+        Some(entry.value().clone())
+    }
+
+    pub fn deadline_of(&self, id: &CheckId) -> Option<DateTime<Utc>> {
+        self.checks.get(id).and_then(|c| deadline(c.value()))
+    }
+
+    pub fn count_by_status(&self) -> [(Status, usize); 4] {
+        let mut counts = Status::ALL.map(|s| (s, 0usize));
+        for c in self.checks.iter() {
+            if let Some(slot) = counts.iter_mut().find(|(s, _)| *s == c.status) {
+                slot.1 += 1;
+            }
+        }
+        counts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Check, Status};
+    use crate::schedule::{deadline, period_secs};
+    use chrono::{Duration, TimeZone, Utc};
+
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
+    }
+
+    fn check(status: Status) -> Check {
+        // period 1h, grace 60s
+        Check::new_for_test(period_secs(3600), Duration::seconds(60), status)
+    }
+
+    fn ping(kind: PingKind, at: DateTime<Utc>) -> PingInput {
+        PingInput {
+            kind,
+            rid: None,
+            at,
+            method: "GET".into(),
+            remote_addr: None,
+            user_agent: None,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn first_success_moves_new_to_up_without_notify() {
+        let mut c = check(Status::New);
+        let o = on_ping(&mut c, ping(PingKind::Success, t0()));
+        assert_eq!(c.status, Status::Up);
+        let flip = o.flip.expect("flip");
+        assert_eq!((flip.from, flip.to), (Status::New, Status::Up));
+        assert!(!flip.should_notify());
+        assert_eq!(o.reschedule, deadline(&c));
+        assert!(o.reschedule.is_some());
+        assert_eq!(c.n_pings, 1);
+        assert_eq!(c.last_ping_at, Some(t0()));
+        assert_eq!(o.snapshot.n_pings, 1);
+        assert_eq!(o.record.kind, PingKind::Success);
+    }
+
+    #[test]
+    fn success_on_up_has_no_flip_and_no_reschedule() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        let o = on_ping(
+            &mut c,
+            ping(PingKind::Success, t0() + Duration::seconds(10)),
+        );
+        assert!(o.flip.is_none());
+        assert!(o.reschedule.is_none());
+    }
+
+    #[test]
+    fn fail_ping_moves_up_to_down() {
+        let mut c = check(Status::Up);
+        let o = on_ping(&mut c, ping(PingKind::Fail, t0()));
+        let f = o.flip.unwrap();
+        assert_eq!((f.from, f.to), (Status::Up, Status::Down));
+        assert_eq!(f.reason, "ping: fail");
+        assert!(f.should_notify());
+    }
+
+    #[test]
+    fn exit_code_3_moves_up_to_down() {
+        let mut c = check(Status::Up);
+        let o = on_ping(&mut c, ping(PingKind::ExitCode(3), t0()));
+        assert_eq!(o.flip.unwrap().reason, "ping: exit code 3");
+        assert_eq!(c.status, Status::Down);
+    }
+
+    #[test]
+    fn exit_code_0_is_success() {
+        let mut c = check(Status::New);
+        on_ping(&mut c, ping(PingKind::ExitCode(0), t0()));
+        assert_eq!(c.status, Status::Up);
+    }
+
+    #[test]
+    fn success_on_down_moves_to_up_and_notifies() {
+        let mut c = check(Status::Down);
+        let o = on_ping(&mut c, ping(PingKind::Success, t0()));
+        let f = o.flip.unwrap();
+        assert_eq!((f.from, f.to), (Status::Down, Status::Up));
+        assert!(f.should_notify());
+        assert!(o.reschedule.is_some());
+    }
+
+    #[test]
+    fn fail_on_down_has_no_flip() {
+        let mut c = check(Status::Down);
+        let o = on_ping(&mut c, ping(PingKind::Fail, t0()));
+        assert!(o.flip.is_none());
+        assert_eq!(c.n_pings, 1);
+    }
+
+    #[test]
+    fn log_ping_counts_but_changes_nothing() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        let o = on_ping(&mut c, ping(PingKind::Log, t0() + Duration::seconds(5)));
+        assert_eq!(c.n_pings, 1);
+        assert_eq!(c.last_ping_at, Some(t0()));
+        assert!(o.flip.is_none());
+        assert!(o.reschedule.is_none());
+    }
+
+    #[test]
+    fn start_sets_running_and_reschedules() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        let at = t0() + Duration::seconds(30);
+        let o = on_ping(&mut c, ping(PingKind::Start, at));
+        assert_eq!(c.last_start_at, Some(at));
+        assert_eq!(o.reschedule, Some(at + Duration::seconds(60)));
+        assert!(o.flip.is_none());
+    }
+
+    #[test]
+    fn completion_with_matching_rid_records_duration() {
+        let mut c = check(Status::Up);
+        let mut s = ping(PingKind::Start, t0());
+        s.rid = Some("a".into());
+        on_ping(&mut c, s);
+        let mut done = ping(PingKind::Success, t0() + Duration::milliseconds(1500));
+        done.rid = Some("a".into());
+        let o = on_ping(&mut c, done);
+        assert_eq!(o.record.duration_ms, Some(1500));
+        assert_eq!(c.last_duration_ms, Some(1500));
+        assert_eq!(c.last_start_at, None);
+    }
+
+    #[test]
+    fn completion_with_other_rid_has_no_duration() {
+        let mut c = check(Status::Up);
+        let mut s = ping(PingKind::Start, t0());
+        s.rid = Some("a".into());
+        on_ping(&mut c, s);
+        let mut done = ping(PingKind::Success, t0() + Duration::seconds(1));
+        done.rid = Some("b".into());
+        let o = on_ping(&mut c, done);
+        assert_eq!(o.record.duration_ms, None);
+        assert_eq!(c.last_start_at, Some(t0()));
+    }
+
+    #[test]
+    fn ping_on_paused_resumes() {
+        let mut c = check(Status::Paused);
+        let o = on_ping(&mut c, ping(PingKind::Success, t0()));
+        let f = o.flip.unwrap();
+        assert_eq!((f.from, f.to), (Status::Paused, Status::Up));
+        assert!(!f.should_notify());
+
+        let mut c = check(Status::Paused);
+        let o = on_ping(&mut c, ping(PingKind::Start, t0()));
+        assert_eq!(c.status, Status::New);
+        assert_eq!(o.flip.unwrap().to, Status::New);
+    }
+
+    #[test]
+    fn on_deadline_before_deadline_is_noop() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        assert!(on_deadline(&mut c, t0() + Duration::seconds(3659)).is_none());
+        assert_eq!(c.status, Status::Up);
+    }
+
+    #[test]
+    fn on_deadline_after_deadline_marks_down() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        let f = on_deadline(&mut c, t0() + Duration::seconds(3660)).unwrap();
+        assert_eq!((f.from, f.to), (Status::Up, Status::Down));
+        assert_eq!(f.reason, "deadline missed");
+
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        c.last_start_at = Some(t0() + Duration::seconds(10));
+        let f = on_deadline(&mut c, t0() + Duration::seconds(70)).unwrap();
+        assert_eq!(f.reason, "run did not complete");
+    }
+
+    #[test]
+    fn on_deadline_twice_flips_once() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        let late = t0() + Duration::hours(2);
+        assert!(on_deadline(&mut c, late).is_some());
+        assert!(on_deadline(&mut c, late).is_none());
+    }
+
+    #[test]
+    fn pause_from_up_has_flip_and_clears_deadline() {
+        let mut c = check(Status::Up);
+        c.last_ping_at = Some(t0());
+        let f = pause(&mut c, t0()).unwrap();
+        assert_eq!((f.from, f.to), (Status::Up, Status::Paused));
+        assert_eq!(deadline(&c), None);
+        assert!(pause(&mut c, t0()).is_none());
+    }
+
+    #[test]
+    fn registry_apply_ping_unknown_id_returns_none() {
+        let r = Registry::new();
+        assert!(
+            r.apply_ping(&uuid::Uuid::new_v4(), ping(PingKind::Success, t0()))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn registry_tracks_checks() {
+        let r = Registry::new();
+        let c = check(Status::New);
+        let id = c.id;
+        r.insert(c);
+        assert!(r.contains(&id));
+        let o = r.apply_ping(&id, ping(PingKind::Success, t0())).unwrap();
+        assert_eq!(o.snapshot.status, Status::Up);
+        assert_eq!(r.get(&id).unwrap().status, Status::Up);
+        assert!(r.deadline_of(&id).is_some());
+        let counts = r.count_by_status();
+        assert!(counts.contains(&(Status::Up, 1)));
+        let (flip, snap) = r.expire(&id, t0() + Duration::hours(2)).unwrap();
+        assert_eq!(flip.to, Status::Down);
+        assert_eq!(snap.status, Status::Down);
+        assert!(r.remove(&id).is_some());
+        assert!(!r.contains(&id));
+    }
+}
