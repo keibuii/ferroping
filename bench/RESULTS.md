@@ -178,3 +178,9 @@ The script needs Docker with at least 2 CPUs. `CONCURRENCY`, `DURATION`, `MEMORY
 The accepted ping path gained one relaxed atomic `fetch_add` (body bytes against
 `writer_queue_bytes`), and the writer one saturating `fetch_update` per event taken off the
 channel. Not benchmarked yet; the final run is a later task of the hardening plan.
+
+## 2026-12-03: ping time read under the check lock (not yet benchmarked)
+
+The clock read for a ping moved inside the per-check lock (`Registry::apply_ping_then` takes a
+`now` closure), so `last_ping_at` cannot go backwards when two pings race. Same number of clock
+reads and locks as before; not benchmarked separately.

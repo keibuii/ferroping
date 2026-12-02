@@ -269,16 +269,23 @@ impl Registry {
     // check reach the writer in exactly the order they happened in memory.
 
     pub fn apply_ping(&self, id: &CheckId, input: PingInput) -> Option<PingOutcome> {
-        self.apply_ping_then(id, input, |o| o)
+        let at = input.at;
+        self.apply_ping_then(id, input, move || at, |o| o)
     }
 
+    /// `now` is called only after the check's lock is taken, and its result
+    /// replaces `input.at`. Why: two pings to one check that race for the lock
+    /// would otherwise be applied in the opposite order of their timestamps
+    /// (the clock was read before waiting), and `last_ping_at` could go back.
     pub fn apply_ping_then<R>(
         &self,
         id: &CheckId,
-        input: PingInput,
+        mut input: PingInput,
+        now: impl FnOnce() -> DateTime<Utc>,
         then: impl FnOnce(PingOutcome) -> R,
     ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
+        input.at = now();
         Some(then(on_ping(entry.value_mut(), input)))
     }
 
@@ -609,6 +616,27 @@ mod tests {
         assert_eq!((f.from, f.to), (Status::Up, Status::Paused));
         assert_eq!(deadline(&c), None);
         assert!(pause(&mut c, t0()).is_none());
+    }
+
+    #[test]
+    fn last_ping_at_never_goes_backwards() {
+        let r = Registry::new();
+        let c = check(Status::New);
+        let id = c.id;
+        r.insert(c);
+        // A run starts at t0+2s.
+        r.apply_ping(&id, ping(PingKind::Start, t0() + Duration::seconds(2)))
+            .unwrap();
+        // First ping applied under the lock at t0+2s... then a second whose
+        // input was built earlier (t0+1s) but which gets the lock at t0+3s.
+        let t3 = t0() + Duration::seconds(3);
+        let stale = ping(PingKind::Success, t0() + Duration::seconds(1));
+        let o = r
+            .apply_ping_then(&id, stale, || t3, |o| o)
+            .expect("check exists");
+        assert_eq!(r.get(&id).unwrap().last_ping_at, Some(t3));
+        // 3s - 2s = 1s; had the stale input time been used it would clamp to 0.
+        assert_eq!(o.record.duration_ms, Some(1000));
     }
 
     #[test]

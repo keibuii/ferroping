@@ -24,6 +24,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodFilter;
 use axum::routing::on;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -178,7 +179,9 @@ async fn handle(
     let input = PingInput {
         kind,
         rid: rid.map(|r| r.chars().take(100).collect()),
-        at: state.clock.now(),
+        // Placeholder: `apply_ping_then` overwrites it with the time read
+        // under the check's lock.
+        at: DateTime::<Utc>::UNIX_EPOCH,
         method: parts.method.to_string(),
         remote_addr: client_ip(peer, &parts.headers, &state.cfg.trusted_proxies),
         user_agent: header_string(&parts.headers, header::USER_AGENT),
@@ -189,15 +192,20 @@ async fn handle(
     //    and queue the write while the check is still locked, so that events
     //    of one check reach the writer in the order they happened. The send
     //    never blocks: the slot was reserved above.
-    let Some((flip, reschedule)) = state.registry.apply_ping_then(&id, input, |outcome| {
-        let summary = (outcome.flip.clone(), outcome.reschedule);
-        permit.send(WriteEvent::Ping {
-            record: outcome.record,
-            snapshot: outcome.snapshot,
-            flip: outcome.flip,
-        });
-        summary
-    }) else {
+    let Some((flip, reschedule)) = state.registry.apply_ping_then(
+        &id,
+        input,
+        || state.clock.now(),
+        |outcome| {
+            let summary = (outcome.flip.clone(), outcome.reschedule);
+            permit.send(WriteEvent::Ping {
+                record: outcome.record,
+                snapshot: outcome.snapshot,
+                flip: outcome.flip,
+            });
+            summary
+        },
+    ) else {
         // The check vanished: nothing was queued, so return the bytes.
         state.metrics.release_queued_bytes(body_len);
         add(&state.metrics.pings_unknown_total, 1);
