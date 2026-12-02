@@ -359,17 +359,157 @@ async fn dispatcher_retries_with_backoff_then_fails() {
     assert_eq!((state.as_str(), attempts), ("failed", 5));
 }
 
-/// One slow endpoint must not hold up every other alert: due rows are sent
-/// concurrently. Six alerts to a webhook that takes 1 s each would take ≥ 6 s
-/// one after another.
+/// A channel and a webhook URL for the pacing and ordering tests.
+async fn add_channel(pool: &db::SqlitePool, url: &str) -> Uuid {
+    let ch = ChannelRow {
+        id: Uuid::new_v4(),
+        name: "hook".into(),
+        kind: ChannelKind::Webhook,
+        config: json!({ "url": url }),
+        created_at: t0(),
+    };
+    channels::insert(pool, &ch).await.unwrap();
+    ch.id
+}
+
+/// A new check linked to `channel_ids`, with one Up → Down flip written
+/// through the writer (so one outbox row per channel). Returns the check.
+async fn add_check_with_down(pool: &db::SqlitePool, channel_ids: Vec<Uuid>) -> Check {
+    let mut c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "backup-db",
+        period_secs(60),
+        Duration::seconds(0),
+        t0(),
+    );
+    c.channel_ids = channel_ids;
+    checks::insert(pool, &c).await.unwrap();
+    write_flip(pool, &c, Status::Up, Status::Down).await;
+    c
+}
+
+async fn write_flip(pool: &db::SqlitePool, c: &Check, from: Status, to: Status) {
+    crate::writer::write_batch(
+        pool,
+        &[crate::writer::WriteEvent::Flip {
+            flip: Flip {
+                check_id: c.id,
+                from,
+                to,
+                at: t0(),
+                reason: "test".into(),
+            },
+            snapshot: crate::state::RuntimeSnapshot::from(c),
+        }],
+    )
+    .await
+    .unwrap();
+}
+
+/// A 429 is the endpoint asking us to slow down, not a broken endpoint: the
+/// row waits as long as `Retry-After` says and keeps all its attempts.
 #[tokio::test]
-async fn dispatcher_sends_due_rows_concurrently() {
+async fn rate_limited_send_waits_and_keeps_attempts() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(1)))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "120"))
+        .expect(1)
         .mount(&server)
         .await;
-    let (pool, dir, _id) = outbox_fixture(server.uri()).await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    let d = ctx(pool.clone());
+    assert_eq!(d.run_once(t0()).await.unwrap(), 1);
+    let (state, attempts, next) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("pending", 0));
+    assert_eq!(next, db::ts(t0() + Duration::seconds(120)));
+}
+
+/// RF-5: `Retry-After` may be an HTTP date instead of seconds; anything else
+/// falls back to the normal first backoff (10 s).
+#[tokio::test]
+async fn retry_after_http_date_and_garbage() {
+    // The date is compared with the real time when the answer arrives, so
+    // build it from the real time. HTTP dates have whole seconds, so the
+    // wait comes out as 300 s, or 299 s if a second boundary passes between
+    // building the header and reading it.
+    let date =
+        httpdate::fmt_http_date(std::time::SystemTime::now() + std::time::Duration::from_secs(300));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", date.as_str()))
+        .mount(&server)
+        .await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    ctx(pool.clone()).run_once(t0()).await.unwrap();
+    let (state, attempts, next) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("pending", 0));
+    assert!(
+        next == db::ts(t0() + Duration::seconds(300))
+            || next == db::ts(t0() + Duration::seconds(299)),
+        "{next}"
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "soon"))
+        .mount(&server)
+        .await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    ctx(pool.clone()).run_once(t0()).await.unwrap();
+    let (state, attempts, next) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("pending", 0));
+    assert_eq!(next, db::ts(t0() + Duration::seconds(10)));
+}
+
+/// Telegram puts the wait in the JSON body (`parameters.retry_after`).
+#[tokio::test]
+async fn telegram_retry_after_is_read_from_the_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "ok": false, "error_code": 429,
+            "description": "Too Many Requests: retry after 7",
+            "parameters": { "retry_after": 7 }
+        })))
+        .mount(&server)
+        .await;
+    let cfg = json!({"bot_token": "TOKEN", "chat_id": "42", "api_base": server.uri()});
+    let err = build_notifier(ChannelKind::Telegram, &cfg)
+        .unwrap()
+        .send(&client(), &down())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NotifyError::RateLimited { retry_after: Some(d) } if d == std::time::Duration::from_secs(7)
+        ),
+        "{err:?}"
+    );
+}
+
+/// An Up must never arrive before the Down it ends. While the Down row for a
+/// (check, channel) is still pending, even while it waits for its backoff,
+/// the newer Up row for the same pair is held back.
+#[tokio::test]
+async fn down_is_delivered_before_up() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (pool, _d, down_id) = outbox_fixture(server.uri()).await;
+    let d = ctx(pool.clone());
+    // The Down's first send fails; it retries at t0 + 10 s.
+    assert_eq!(d.run_once(t0()).await.unwrap(), 1);
+    assert_eq!(row(&pool, down_id).await.1, 1);
+
     let check_id: String = sqlx::query_scalar("SELECT id FROM checks")
         .fetch_one(&pool)
         .await
@@ -378,41 +518,74 @@ async fn dispatcher_sends_due_rows_concurrently() {
         .await
         .unwrap()
         .unwrap();
-    // Five more flips, alternating, each with one outbox row.
-    let events: Vec<_> = (0..5)
-        .map(|i| {
-            let (from, to) = if i % 2 == 0 {
-                (Status::Down, Status::Up)
-            } else {
-                (Status::Up, Status::Down)
-            };
-            crate::writer::WriteEvent::Flip {
-                flip: Flip {
-                    check_id: c.id,
-                    from,
-                    to,
-                    at: t0(),
-                    reason: "test".into(),
-                },
-                snapshot: crate::state::RuntimeSnapshot::from(&c),
-            }
-        })
-        .collect();
-    crate::writer::write_batch(&pool, &events).await.unwrap();
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+    write_flip(&pool, &c, Status::Down, Status::Up).await;
+    let up_id: i64 = sqlx::query_scalar("SELECT MAX(id) FROM outbox")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(n, 6);
 
+    // The Up is due, but the Down ahead of it is not yet: nothing is sent.
+    assert_eq!(d.run_once(t0() + Duration::seconds(5)).await.unwrap(), 0);
+    assert_eq!(row(&pool, up_id).await.0, "pending");
+    // When the Down is due, it goes alone; the Up follows on the next pass.
+    assert_eq!(d.run_once(t0() + Duration::seconds(10)).await.unwrap(), 1);
+    assert_eq!(row(&pool, down_id).await.0, "sent");
+    assert_eq!(row(&pool, up_id).await.0, "pending");
+    assert_eq!(d.run_once(t0() + Duration::seconds(10)).await.unwrap(), 1);
+    assert_eq!(row(&pool, up_id).await.0, "sent");
+
+    let statuses: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            body["status"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(statuses, ["down", "down", "up"]);
+}
+
+/// Rows for one channel go one at a time (bursts to one endpoint are what
+/// trigger its rate limit), while different channels still run in parallel,
+/// so one slow endpoint does not hold up the others.
+#[tokio::test]
+async fn same_channel_is_sent_one_at_a_time() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(1)))
+        .mount(&server)
+        .await;
+    let sent = |pool: db::SqlitePool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM outbox WHERE state = 'sent'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // Six checks, one channel: six rows, one after another.
+    let (pool, _d) = db::tests::test_pool().await;
+    let ch = add_channel(&pool, &server.uri()).await;
+    for _ in 0..6 {
+        add_check_with_down(&pool, vec![ch]).await;
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(ctx(pool.clone()).run_once(t0()).await.unwrap(), 6);
+    let took = started.elapsed();
+    assert!(took >= std::time::Duration::from_secs(6), "took {took:?}");
+    assert_eq!(sent(pool).await, 6);
+
+    // One check, six channels: six rows at once.
+    let (pool, _d) = db::tests::test_pool().await;
+    let mut chs = Vec::new();
+    for _ in 0..6 {
+        chs.push(add_channel(&pool, &server.uri()).await);
+    }
+    add_check_with_down(&pool, chs).await;
     let started = std::time::Instant::now();
     assert_eq!(ctx(pool.clone()).run_once(t0()).await.unwrap(), 6);
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
-    let sent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE state = 'sent'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(sent, 6);
-    drop(dir);
+    assert_eq!(sent(pool).await, 6);
 }

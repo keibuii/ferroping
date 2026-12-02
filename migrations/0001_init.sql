@@ -120,7 +120,9 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_due ON outbox(state, next_attempt_at);
 -- For the foreign key: deleting a flip looks up its outbox rows.
 CREATE INDEX outbox_flip ON outbox(flip_id);
--- For the foreign key: deleting a channel looks up its outbox rows.
-CREATE INDEX outbox_channel ON outbox(channel_id);
+-- For the foreign key: deleting a channel looks up its outbox rows. `state`
+-- also lets the dispatcher find a channel's pending rows without reading its
+-- finished history (`outbox::due`).
+CREATE INDEX outbox_channel ON outbox(channel_id, state);
 -- For retention: finished rows are deleted by (state, updated_at).
 CREATE INDEX outbox_done ON outbox(state, updated_at);

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT o.id AS \"id!\", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,\n                  c.name AS check_name, c.last_ping_at,\n                  ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at\n           FROM outbox o\n           JOIN flips f ON f.id = o.flip_id\n           JOIN checks c ON c.id = f.check_id\n           JOIN channels ch ON ch.id = o.channel_id\n           WHERE o.state = 'pending' AND o.next_attempt_at <= ?\n           ORDER BY o.next_attempt_at, o.id\n           LIMIT ?",
+  "query": "SELECT o.id AS \"id!\", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,\n                  c.name AS check_name, c.last_ping_at,\n                  ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at\n           FROM outbox o\n           JOIN flips f ON f.id = o.flip_id\n           JOIN checks c ON c.id = f.check_id\n           JOIN channels ch ON ch.id = o.channel_id\n           WHERE o.state = 'pending' AND o.next_attempt_at <= ?\n             AND NOT EXISTS (\n               SELECT 1 FROM outbox older\n               JOIN flips older_f ON older_f.id = older.flip_id\n               WHERE older.channel_id = o.channel_id AND older.state = 'pending'\n                 AND older.id < o.id AND older_f.check_id = f.check_id)\n           ORDER BY o.next_attempt_at, o.id\n           LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -178,5 +178,5 @@
       false
     ]
   },
-  "hash": "45b4bc77c8c835c4a16b21b462509b9947fe17b6fc552af5b8ca9a952894c705"
+  "hash": "666a1848aae709959474f75d0ee34178206b21289c0c7f72f615b7f2bc425df3"
 }

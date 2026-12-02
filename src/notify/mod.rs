@@ -109,6 +109,11 @@ pub enum NotifyError {
     Status(u16, String),
     #[error("timed out")]
     Timeout,
+    /// HTTP 429: the endpoint asks us to slow down, for `retry_after` if it said.
+    #[error("rate limited by the endpoint")]
+    RateLimited {
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 /// One way of delivering a notification.
@@ -168,17 +173,46 @@ async fn post_json(
         .map_err(|e| NotifyError::Http(e.without_url().to_string()))?;
     let status = res.status();
     if status.is_success() {
-        Ok(())
-    } else {
-        let text: String = res
-            .text()
-            .await
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect();
-        Err(NotifyError::Status(status.as_u16(), text))
+        return Ok(());
     }
+    // Read the header before `text()`, which consumes the response.
+    let header = res
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
+    let body = res.text().await.unwrap_or_default();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        // Telegram sends the wait in its JSON body instead of the header.
+        let retry_after = header.or_else(|| telegram_retry_after(&body));
+        return Err(NotifyError::RateLimited { retry_after });
+    }
+    let text: String = body.chars().take(200).collect();
+    Err(NotifyError::Status(status.as_u16(), text))
+}
+
+/// Parse a `Retry-After` value: either a number of seconds or an HTTP date
+/// (RFC 9110 §10.2.3). A date is turned into "how long from `now`"; a date in
+/// the past means "no wait". Anything else gives `None`.
+fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<std::time::Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs));
+    }
+    let at = httpdate::parse_http_date(value).ok()?;
+    // `duration_since` fails when `at` is before `now`: the wait is over.
+    let wait = at.duration_since(now).unwrap_or_default();
+    // Round up to whole seconds (the date's resolution), so we never come
+    // back a fraction of a second too early.
+    let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    Some(std::time::Duration::from_secs(secs))
+}
+
+/// `parameters.retry_after` (seconds) from a Telegram Bot API error body.
+fn telegram_retry_after(body: &str) -> Option<std::time::Duration> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let secs = v.get("parameters")?.get("retry_after")?.as_u64()?;
+    Some(std::time::Duration::from_secs(secs))
 }
 
 #[async_trait]

@@ -27,7 +27,14 @@ pub struct BadRow {
     pub error: DbError,
 }
 
-/// Pending rows whose `next_attempt_at <= now`, oldest first.
+/// Pending rows whose `next_attempt_at <= now`, oldest first, but only the
+/// oldest pending row of each (check, channel) pair.
+///
+/// The `NOT EXISTS` keeps alerts in order: while an older row for the same
+/// check and channel is pending (even one still waiting for its retry), the
+/// newer one is not picked, so an Up never overtakes the Down it ends. The
+/// subquery walks the `outbox_channel (channel_id, state)` index, which holds
+/// only that channel's pending rows; finished history is never read.
 ///
 /// Each row is decoded on its own: one corrupt row comes back as `Err(BadRow)`
 /// and the others stay usable. (Collecting into one `Result` would make a
@@ -49,6 +56,11 @@ pub async fn due(
            JOIN checks c ON c.id = f.check_id
            JOIN channels ch ON ch.id = o.channel_id
            WHERE o.state = 'pending' AND o.next_attempt_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM outbox older
+               JOIN flips older_f ON older_f.id = older.flip_id
+               WHERE older.channel_id = o.channel_id AND older.state = 'pending'
+                 AND older.id < o.id AND older_f.check_id = f.check_id)
            ORDER BY o.next_attempt_at, o.id
            LIMIT ?"#,
         now,

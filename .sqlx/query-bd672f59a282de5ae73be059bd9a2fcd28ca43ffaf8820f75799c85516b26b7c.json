@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE checks SET schedule_kind = 'cron', cron_expr = 'not a cron' WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "bd672f59a282de5ae73be059bd9a2fcd28ca43ffaf8820f75799c85516b26b7c"
+}

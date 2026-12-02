@@ -512,6 +512,39 @@ async fn outbox_cleanup_uses_index() {
     assert!(plan.contains("outbox_done"), "{plan}");
 }
 
+/// The dispatcher's pick of due rows finds them by `outbox_due`, and its
+/// "older pending row for the same check and channel?" subquery reads only
+/// that channel's pending rows through `outbox_channel (channel_id, state)`,
+/// never the whole outbox or a channel's finished history.
+/// The SQL here is copied from `outbox::due`.
+#[tokio::test]
+async fn outbox_due_uses_indexes() {
+    let (pool, _d) = test_pool().await;
+    let plan = plan_of(
+        &pool,
+        "EXPLAIN QUERY PLAN SELECT o.id FROM outbox o
+           JOIN flips f ON f.id = o.flip_id
+           JOIN checks c ON c.id = f.check_id
+           JOIN channels ch ON ch.id = o.channel_id
+           WHERE o.state = 'pending' AND o.next_attempt_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM outbox older
+               JOIN flips older_f ON older_f.id = older.flip_id
+               WHERE older.channel_id = o.channel_id AND older.state = 'pending'
+                 AND older.id < o.id AND older_f.check_id = f.check_id)
+           ORDER BY o.next_attempt_at, o.id
+           LIMIT 100"
+            .to_string(),
+    )
+    .await;
+    assert!(plan.contains("outbox_due"), "{plan}");
+    assert!(
+        plan.contains("outbox_channel (channel_id=? AND state=? AND rowid<?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN"), "{plan}");
+}
+
 #[tokio::test]
 async fn load_all_skips_unreadable_rows() {
     let (pool, _d) = test_pool().await;

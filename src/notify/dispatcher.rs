@@ -5,7 +5,22 @@
 //! are retried with exponential backoff (10 s, 30 s, 90 s, 270 s); after 5
 //! attempts the row is marked `failed`. Because rows live in SQLite, pending
 //! notifications survive restarts.
+//!
+//! Three rules keep alerts in order and endpoints happy:
+//! - For one (check, channel), only the oldest pending row is ever picked
+//!   (`outbox::due`), so an Up is never sent before the Down it ends.
+//! - Rows for the same channel are sent one at a time; different channels run
+//!   in parallel. A burst to one endpoint is what trips its rate limit.
+//! - An HTTP 429 is not a failure: the row waits for `Retry-After` (at most
+//!   one hour) and keeps its attempts.
+//!
+//! Rust concepts shown here:
+//! - `JoinSet`: a group of spawned tasks you can await one by one.
+//! - `Semaphore`: a counter of permits; `acquire_owned` waits for a free one,
+//!   and dropping the permit gives it back.
+//! - `HashMap::entry(..).or_insert_with(..)`: get or create a value per key.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +40,11 @@ const BATCH: u32 = 100;
 /// Notifications in flight at once.
 const CONCURRENCY: usize = 16;
 const MAX_IDLE: Duration = Duration::from_secs(60);
+/// Longest wait a `Retry-After` can ask for; a longer one is cut to this.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(3600);
+/// Shortest wait after a 429, even for `Retry-After: 0`: a rate-limited send
+/// spends no attempt, so without a floor it could be retried in a tight loop.
+const MIN_RATE_LIMIT_WAIT: Duration = Duration::from_secs(1);
 
 /// Wait before the next attempt after `attempts` failures: 10 s × 3^(attempts − 1).
 pub fn backoff(attempts: i64) -> Duration {
@@ -49,41 +69,63 @@ impl Dispatcher {
     /// Send every row due at `now`. Returns how many were attempted.
     ///
     /// Rows are sent concurrently (at most [`CONCURRENCY`] at a time), so one
-    /// slow or unreachable endpoint cannot hold up every other alert. Each row
-    /// is still marked on its own, so delivery stays at-least-once.
+    /// slow or unreachable endpoint cannot hold up every other alert, but rows
+    /// for the same channel go one at a time. Each row is still marked on its
+    /// own, so delivery stays at-least-once.
     pub async fn run_once(&self, now: DateTime<Utc>) -> DbResult<usize> {
         let items = outbox::due(&self.pool, now, BATCH).await?;
         let n = items.len();
         let limit = Arc::new(Semaphore::new(CONCURRENCY));
+        // One single-permit semaphore per channel: its rows queue behind each other.
+        let mut per_channel: HashMap<uuid::Uuid, Arc<Semaphore>> = HashMap::new();
         let mut sends = JoinSet::new();
+        // The first database error, reported once every send has finished.
+        let mut first_err = None;
         for item in items {
             let item = match item {
                 Ok(item) => item,
                 Err(bad) => {
                     // Retrying cannot fix a row that does not decode, so fail
                     // it for good; the rows behind it still get sent.
-                    outbox::mark_failed(
+                    let marked = outbox::mark_failed(
                         &self.pool,
                         bad.id,
                         MAX_ATTEMPTS,
                         &format!("unreadable row: {}", bad.error),
                         self.clock.now().max(now),
                     )
-                    .await?;
-                    add(&self.metrics.notifications_failed_total, 1);
-                    tracing::error!(outbox_id = bad.id, error = %bad.error, "outbox row unreadable, marked failed");
+                    .await;
+                    // No early return on error: sends already spawned would be
+                    // aborted when `sends` is dropped, after the endpoint may
+                    // have got them but before they are marked, so they would
+                    // be sent twice. Note the error and carry on.
+                    match marked {
+                        Ok(()) => {
+                            add(&self.metrics.notifications_failed_total, 1);
+                            tracing::error!(outbox_id = bad.id, error = %bad.error, "outbox row unreadable, marked failed");
+                        }
+                        Err(e) => {
+                            first_err.get_or_insert(e);
+                        }
+                    }
                     continue;
                 }
             };
+            let channel = per_channel
+                .entry(item.channel.id)
+                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .clone();
             // `Dispatcher` is cheap to clone (a pool, a client and Arcs).
             let (d, limit) = (self.clone(), limit.clone());
             sends.spawn(async move {
+                // Channel first, then a global slot: a row waiting for its
+                // channel must not sit on one of the CONCURRENCY slots.
+                let _turn = channel.acquire_owned().await;
                 let _slot = limit.acquire_owned().await;
                 d.deliver(item, now).await
             });
         }
-        // Wait for every send; report the first database error, if any.
-        let mut first_err = None;
+        // Wait for every send.
         while let Some(done) = sends.join_next().await {
             match done {
                 Ok(Ok(())) => {}
@@ -132,6 +174,23 @@ impl Dispatcher {
         let now = self.clock.now().max(now);
         let attempts = item.attempts + 1;
         match result {
+            // Checked before the attempt count: a 429 spends no attempt.
+            Err(e @ NotifyError::RateLimited { retry_after }) => {
+                let wait = retry_after
+                    .unwrap_or(backoff(item.attempts.max(1)))
+                    .clamp(MIN_RATE_LIMIT_WAIT, MAX_RATE_LIMIT_WAIT);
+                let next = now + chrono::Duration::from_std(wait).unwrap_or_default();
+                outbox::mark_retry(
+                    &self.pool,
+                    item.id,
+                    item.attempts,
+                    next,
+                    &e.to_string(),
+                    now,
+                )
+                .await?;
+                tracing::warn!(channel = %item.channel.name, wait_secs = wait.as_secs(), "notification rate limited, will retry");
+            }
             Ok(()) => {
                 outbox::mark_sent(&self.pool, item.id, now).await?;
                 add(&self.metrics.notifications_sent_total, 1);

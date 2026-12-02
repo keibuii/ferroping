@@ -30,6 +30,7 @@ croner = "5.0.1"
 dashmap = "6.2.1"
 figment = { version = "0.10.19", features = ["env", "toml"] }
 futures-util = { version = "0.3.34", default-features = false, optional = true }
+httpdate = "1.0.3"
 hyper = "1.13.0"
 hyper-util = { version = "0.1.21", features = ["server", "server-auto", "server-graceful", "tokio", "service"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
