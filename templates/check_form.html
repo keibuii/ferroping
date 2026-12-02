@@ -11,12 +11,12 @@
     <fieldset>
       <legend>Schedule</legend>
       <label class="radio"><input type="radio" name="schedule_kind" value="period" {% if form.schedule_kind != "cron" %}checked{% endif %}> Every N seconds</label>
-      <label>Period (seconds) <input name="period_secs" value="{{ form.period_secs }}" inputmode="numeric"></label>
+      <label>Period (seconds) <input name="period_secs" value="{{ form.period_secs }}" inputmode="numeric" placeholder="at least 60"></label>
       <label class="radio"><input type="radio" name="schedule_kind" value="cron" {% if form.schedule_kind == "cron" %}checked{% endif %}> Cron expression</label>
       <label>Cron (5 fields) <input name="cron" value="{{ form.cron }}"></label>
       <label>Timezone <input name="tz" value="{{ form.tz }}" placeholder="Asia/Ho_Chi_Minh"></label>
     </fieldset>
-    <label>Grace (seconds) <input name="grace_secs" value="{{ form.grace_secs }}" inputmode="numeric"></label>
+    <label>Grace (seconds) <input name="grace_secs" value="{{ form.grace_secs }}" inputmode="numeric" placeholder="at least 60"></label>
     {% if is_new %}
     <label>Ping key (optional) <input name="ping_key" value="{{ form.ping_key }}" placeholder="keep an existing ping URL: its UUID"></label>
     {% endif %}

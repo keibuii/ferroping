@@ -236,7 +236,9 @@ curl -X POST http://localhost:8000/api/v1/checks \
 
 The response has the check's public `id` (chosen by the server; sending `id`
 is a `400`), its secret `ping_key` and its `ping_url`. A period schedule is
-`{"kind": "period", "period_secs": 3600}`. Optional fields:
+`{"kind": "period", "period_secs": 3600}`. `period_secs` and `grace_secs` must each
+be at least 60 and at most 31536000 (one year), as in Healthchecks; anything else is
+a `400`. Optional fields:
 
 - `ping_key`: keep an existing ping URL's UUID (default: a new random one).
   Another check already using it gives `409 conflict`;

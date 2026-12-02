@@ -222,12 +222,36 @@ async fn create_cron_check_validates_tz_and_expr() {
     }
 }
 
+/// The error names the minimum, so an API caller knows what to send.
+#[tokio::test]
+async fn period_and_grace_errors_name_the_minimum() {
+    let app = TestApp::spawn(|_| {}).await;
+    for body in [
+        json!({"name": "x", "schedule": {"kind": "period", "period_secs": 30}}),
+        json!({"name": "x", "grace_secs": 30}),
+    ] {
+        let (s, v) = api(&app, reqwest::Method::POST, "/checks", Some(body.clone())).await;
+        assert_eq!(s, 400, "{body} -> {v}");
+        assert!(v["error"].as_str().unwrap().contains("60"), "{v}");
+    }
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/checks",
+        Some(json!({"name": "x", "schedule": {"kind": "period", "period_secs": 60}, "grace_secs": 60})),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+}
+
 #[tokio::test]
 async fn invalid_input_is_400() {
     let app = TestApp::spawn(|_| {}).await;
     for body in [
         json!({"name": "x", "schedule": {"kind": "period", "period_secs": 0}}),
+        json!({"name": "x", "schedule": {"kind": "period", "period_secs": 59}}),
         json!({"name": "x", "grace_secs": -5}),
+        json!({"name": "x", "grace_secs": 59}),
         json!({"name": ""}),
         json!({"name": "x", "channels": ["0f8fad5b-d9cb-469f-a165-70867728950e"]}),
         json!({"nam": "typo"}),
@@ -267,13 +291,13 @@ async fn patch_updates_config_and_preserves_runtime() {
         &app,
         reqwest::Method::PATCH,
         &format!("/checks/{id}"),
-        Some(json!({"name": "b", "tags": ["prod", "db"], "grace_secs": 5})),
+        Some(json!({"name": "b", "tags": ["prod", "db"], "grace_secs": 120})),
     )
     .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["name"], "b");
     assert_eq!(v["tags"], json!(["prod", "db"]));
-    assert_eq!(v["grace_secs"], 5);
+    assert_eq!(v["grace_secs"], 120);
     assert_eq!(v["status"], "up");
     assert_eq!(v["n_pings"], 1);
     assert_eq!(v["schedule"]["period_secs"], 60);
@@ -563,7 +587,7 @@ async fn pause_with_full_writer_queue_returns_503_and_changes_nothing() {
         c.writer_queue_capacity = 1
     })
     .await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     // The first ping makes the check Up and fills the only queue slot.
     let url = app.url(&format!("/ping/{key}"));
@@ -593,7 +617,7 @@ async fn pause_with_full_writer_queue_returns_503_and_changes_nothing() {
 #[tokio::test]
 async fn config_changes_are_serialized() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let guard = app.state.config_lock.lock().await;
     let req = app
         .client

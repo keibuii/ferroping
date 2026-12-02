@@ -50,11 +50,22 @@ async fn restart_marks_overdue_check_down_once() {
 
     let a = TestApp::spawn(|c| c.allow_private_targets = true).await;
     let ch = hook_channel(&a, &server.uri()).await;
-    let id = create(&a, json!({"name": "job", "schedule": {"kind": "period", "period_secs": 1}, "grace_secs": 0, "channels": [ch]})).await;
+    let id = create(&a, json!({"name": "job", "schedule": {"kind": "period", "period_secs": 60}, "grace_secs": 60, "channels": [ch]})).await;
     let key = a.ping_key(id.parse().unwrap());
     a.client
         .get(a.url(&format!("/ping/{key}")))
         .send()
+        .await
+        .unwrap();
+    eventually(Duration::from_secs(3), || async {
+        a.count("SELECT COUNT(*) FROM pings").await == 1
+    })
+    .await;
+    // The API refuses a period or grace under 60 s, so shorten them in the
+    // database instead: the restart reloads the check from there, and this
+    // test then needs only a 1 s wait for the check to be overdue.
+    sqlx::query("UPDATE checks SET period_secs = 1, grace_secs = 0")
+        .execute(&a.state.pool)
         .await
         .unwrap();
     let dir = a.shutdown().await;
@@ -140,7 +151,7 @@ async fn restart_resends_pending_outbox_once() {
 #[tokio::test]
 async fn metrics_exposes_counters() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     for _ in 0..3 {
         app.client

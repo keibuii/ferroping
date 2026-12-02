@@ -34,6 +34,11 @@ All notable changes to this project are documented here. The format follows
   systemd.
 - **Benchmarks**: `bench/` with a load generator and a 1-CPU Docker harness.
 
+### Changed
+
+- **Breaking for API callers:** `period_secs` and `grace_secs` must be at least
+  60, as in Healthchecks. Smaller values get `400` from the API and the dashboard.
+
 ### Known limitations and possible follow-ups
 
 - A crash loses pings still waiting in the write queue: normally one batch

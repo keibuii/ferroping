@@ -11,7 +11,7 @@ const T: Duration = Duration::from_secs(3);
 #[tokio::test]
 async fn success_ping_returns_ok_and_marks_up() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let res = app
         .client
@@ -36,7 +36,7 @@ async fn success_ping_returns_ok_and_marks_up() {
 #[tokio::test]
 async fn all_variants_route_correctly() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     for suffix in ["/start", "/fail", "/log", "/0", "/7?rid=x"] {
         let res = app
@@ -66,7 +66,7 @@ async fn all_variants_route_correctly() {
 #[tokio::test]
 async fn head_and_post_are_accepted() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let url = app.url(&format!("/ping/{key}"));
     assert_eq!(app.client.head(&url).send().await.unwrap().status(), 200);
@@ -86,7 +86,7 @@ async fn head_and_post_are_accepted() {
 #[tokio::test]
 async fn post_body_is_stored_truncated() {
     let app = TestApp::spawn(|c| c.ping_body_limit = 16).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let body = "é".repeat(50); // 100 bytes, multi-byte chars
     app.client
@@ -123,7 +123,7 @@ async fn unknown_and_garbage_ids_are_404() {
 #[tokio::test]
 async fn bad_action_is_400() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     for suffix in ["/256", "/-1", "/explode"] {
         let res = app
@@ -140,7 +140,7 @@ async fn bad_action_is_400() {
 #[tokio::test]
 async fn body_over_1mib_is_413() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let res = app
         .client
@@ -155,7 +155,7 @@ async fn body_over_1mib_is_413() {
 #[tokio::test]
 async fn xff_from_untrusted_peer_is_ignored() {
     let app = TestApp::spawn(|_| {}).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     app.client
         .get(app.url(&format!("/ping/{key}")))
@@ -177,7 +177,7 @@ async fn xff_from_untrusted_peer_is_ignored() {
 #[tokio::test]
 async fn xff_from_trusted_peer_is_used() {
     let app = TestApp::spawn(|c| c.trusted_proxies = vec!["127.0.0.1/32".parse().unwrap()]).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     app.client
         .get(app.url(&format!("/ping/{key}")))
@@ -201,7 +201,7 @@ async fn xff_from_trusted_peer_is_used() {
 async fn full_queue_returns_503_and_does_not_mutate_state() {
     let dir = tempfile::tempdir().unwrap();
     let app = TestApp::spawn_in(dir, WriterMode::Paused, |c| c.writer_queue_capacity = 1).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let url = app.url(&format!("/ping/{key}"));
     assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
@@ -221,7 +221,7 @@ async fn byte_budget_sheds_large_bodies() {
         c.ping_body_limit = 4096;
     })
     .await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let url = app.url(&format!("/ping/{key}"));
     let post = |len: usize| app.client.post(&url).body(vec![b'a'; len]).send();
@@ -248,7 +248,7 @@ async fn byte_budget_sheds_large_bodies() {
 async fn queue_full_rejection_marks_impaired() {
     let dir = tempfile::tempdir().unwrap();
     let app = TestApp::spawn_in(dir, WriterMode::Paused, |c| c.writer_queue_capacity = 1).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     let url = app.url(&format!("/ping/{key}"));
     assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
@@ -271,7 +271,7 @@ async fn queue_full_rejection_marks_impaired() {
 #[tokio::test]
 async fn graceful_shutdown_flushes_queued_pings() {
     let app = TestApp::spawn(|c| c.writer_flush_ms = 60_000).await;
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     for _ in 0..200 {
         app.client

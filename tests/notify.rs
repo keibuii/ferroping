@@ -27,7 +27,7 @@ async fn end_to_end_fail_ping_triggers_webhook() {
         created_at: Utc::now(),
     };
     channels::insert(&app.state.pool, &ch).await.unwrap();
-    let id = app.create_check(60, 10).await;
+    let id = app.create_check(60, 60).await;
     let mut check = app.state.registry.get(&id).unwrap();
     check.channel_ids = vec![ch.id];
     ferroping::db::checks::update_config(&app.state.pool, &check)

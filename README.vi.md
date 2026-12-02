@@ -235,7 +235,8 @@ curl -X POST http://localhost:8000/api/v1/checks \
 
 Phản hồi có `id` công khai của check (do server chọn; gửi `id` lên sẽ bị `400`),
 `ping_key` bí mật và `ping_url`. Lịch theo chu kỳ có dạng
-`{"kind": "period", "period_secs": 3600}`. Các trường tùy chọn:
+`{"kind": "period", "period_secs": 3600}`. `period_secs` và `grace_secs` đều phải từ 60
+đến 31536000 (một năm), giống Healthchecks; giá trị khác bị trả `400`. Các trường tùy chọn:
 
 - `ping_key`: giữ UUID của một URL ping có sẵn (mặc định: một UUID ngẫu nhiên
   mới). Nếu check khác đã dùng nó thì trả `409 conflict`;

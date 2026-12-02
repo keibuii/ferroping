@@ -18,6 +18,11 @@ use crate::model::{Check, Schedule, Status};
 
 /// Largest allowed period / grace: one year.
 pub const MAX_SECS: i64 = 31_536_000;
+/// Smallest allowed period, the same as Healthchecks. A shorter period would
+/// make a check flap on ordinary network jitter.
+pub const MIN_PERIOD_SECS: i64 = 60;
+/// Smallest allowed grace, the same as Healthchecks.
+pub const MIN_GRACE_SECS: i64 = 60;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum ScheduleError {
@@ -25,8 +30,8 @@ pub enum ScheduleError {
     InvalidCron(String),
     #[error("invalid timezone: {0}")]
     InvalidTimezone(String),
-    #[error("{0} is out of range")]
-    OutOfRange(&'static str),
+    #[error("{0} must be between {1} and {2} seconds")]
+    OutOfRange(&'static str, i64, i64),
 }
 
 fn parser() -> CronParser {
@@ -62,18 +67,22 @@ pub fn parse_cron(expr: &str, tz: &str, now: DateTime<Utc>) -> Result<Schedule, 
 }
 
 pub fn validate_period(secs: i64) -> Result<(), ScheduleError> {
-    if (1..=MAX_SECS).contains(&secs) {
+    if (MIN_PERIOD_SECS..=MAX_SECS).contains(&secs) {
         Ok(())
     } else {
-        Err(ScheduleError::OutOfRange("period"))
+        Err(ScheduleError::OutOfRange(
+            "period",
+            MIN_PERIOD_SECS,
+            MAX_SECS,
+        ))
     }
 }
 
 pub fn validate_grace(secs: i64) -> Result<(), ScheduleError> {
-    if (0..=MAX_SECS).contains(&secs) {
+    if (MIN_GRACE_SECS..=MAX_SECS).contains(&secs) {
         Ok(())
     } else {
-        Err(ScheduleError::OutOfRange("grace"))
+        Err(ScheduleError::OutOfRange("grace", MIN_GRACE_SECS, MAX_SECS))
     }
 }
 
@@ -263,13 +272,41 @@ mod tests {
 
     #[test]
     fn period_and_grace_limits() {
-        assert!(validate_period(0).is_err());
-        assert!(validate_period(1).is_ok());
+        assert!(validate_period(60).is_ok());
         assert!(validate_period(31_536_000).is_ok());
         assert!(validate_period(31_536_001).is_err());
-        assert!(validate_grace(0).is_ok());
-        assert!(validate_grace(-1).is_err());
+        assert!(validate_grace(60).is_ok());
         assert!(validate_grace(31_536_001).is_err());
+    }
+
+    #[test]
+    fn period_below_60_is_rejected() {
+        for secs in [-1, 0, 1, 59] {
+            let err = validate_period(secs).unwrap_err();
+            assert!(err.to_string().contains("60"), "{err}");
+        }
+    }
+
+    #[test]
+    fn grace_below_60_is_rejected() {
+        for secs in [-1, 0, 1, 59] {
+            let err = validate_grace(secs).unwrap_err();
+            assert!(err.to_string().contains("60"), "{err}");
+        }
+    }
+
+    /// A `start` ping gives the run `grace` seconds to finish. With the
+    /// smallest grace the deadline is still in the future, not already due.
+    #[test]
+    fn start_ping_with_minimum_grace_does_not_go_down_at_once() {
+        let started = t(12, 0, 0);
+        let mut c = Check::new_for_test(
+            period_secs(MIN_PERIOD_SECS),
+            Duration::seconds(MIN_GRACE_SECS),
+            Status::New,
+        );
+        c.last_start_at = Some(started);
+        assert_eq!(deadline(&c), Some(started + Duration::seconds(60)));
     }
 
     /// `compile_cron` accepts `0 0 30 2 *` (valid syntax) but evaluating it
