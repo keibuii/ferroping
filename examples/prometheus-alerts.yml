@@ -20,7 +20,9 @@ groups:
           summary: "ferroping has failed to merge staged pings for 10 minutes"
 
       - alert: FerropingAlertsStuck
-        # The oldest notification has waited more than 10 minutes.
+        # The oldest notification has waited more than 10 minutes. The age counts from
+        # the flip time and includes retry backoff, so a row that keeps retrying a
+        # failing channel also trips this alert.
         expr: ferroping_outbox_oldest_pending_age_seconds > 600
         labels: {severity: critical}
         annotations:
@@ -47,7 +49,7 @@ groups:
       - alert: FerropingWriterStalled
         # Pings arrive (or are refused) but no batch was committed for 10 minutes.
         # (One line: tests/ops.rs reads each `expr:` line.)
-        expr: (time() - ferroping_writer_last_batch_timestamp_seconds > 600) and (sum(increase(ferroping_pings_total[10m])) + increase(ferroping_pings_rejected_total[10m]) > 0)
+        expr: (time() - max by (instance) (ferroping_writer_last_batch_timestamp_seconds) > 600) and on(instance) (sum by (instance) (increase(ferroping_pings_total[10m])) + sum by (instance) (increase(ferroping_pings_rejected_total[10m])) > 0)
         labels: {severity: critical}
         annotations:
           summary: "ferroping has not committed a write batch for 10 minutes"

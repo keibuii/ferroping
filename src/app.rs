@@ -196,6 +196,12 @@ pub async fn build_with(
     // overdue now may be perfectly healthy. Startup counts as an impairment:
     // new DOWN flips wait one grace period for the job to report in.
     metrics.note_impaired(clock.now());
+    // A fresh instance has committed nothing yet; starting at "now" keeps the
+    // stalled-writer alert quiet until a real batch is overdue.
+    metrics.writer_last_batch_secs.store(
+        clock.now().timestamp(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let outbox_wake = Arc::new(Notify::new());
     let (writer_tx, writer_rx) = mpsc::channel(cfg.writer_queue_capacity);
     let (writer, paused_rx) = match mode {

@@ -406,3 +406,41 @@ async fn alert_rules_reference_only_exposed_metrics() {
         assert!(used.contains(required), "no rule uses {required}: {used:?}");
     }
 }
+
+#[tokio::test]
+async fn oldest_pending_age_counts_from_the_flip_time() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 60).await;
+    let pool = &app.state.pool;
+    let at = ferroping::db::ts(chrono::Utc::now() - chrono::Duration::hours(1));
+    // Retry far in the future, so the dispatcher leaves the row alone.
+    let later = ferroping::db::ts(chrono::Utc::now() + chrono::Duration::days(1));
+    sqlx::query("INSERT INTO channels (id, name, kind, config, created_at) VALUES ('c1', 'h', 'webhook', '{}', ?)")
+        .bind(&at)
+        .execute(pool)
+        .await
+        .unwrap();
+    let flip = sqlx::query("INSERT INTO flips (check_id, from_status, to_status, at, reason) VALUES (?, 'up', 'down', ?, 'x')")
+        .bind(id.to_string())
+        .bind(&at)
+        .execute(pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+    sqlx::query("INSERT INTO outbox (flip_id, channel_id, state, next_attempt_at, updated_at) VALUES (?, 'c1', 'pending', ?, ?)")
+        .bind(flip)
+        .bind(&later)
+        .bind(&at)
+        .execute(pool)
+        .await
+        .unwrap();
+    let body = scrape(&app).await;
+    let age: f64 = body
+        .lines()
+        .find_map(|l| l.strip_prefix("ferroping_outbox_oldest_pending_age_seconds "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((3500.0..3700.0).contains(&age), "{age}");
+    app.shutdown().await;
+}

@@ -262,7 +262,7 @@ pub async fn render(state: &AppState) -> String {
                     gauge_header(
                         &mut out,
                         "ferroping_outbox_oldest_pending_age_seconds",
-                        "Age of the oldest notification still waiting (0 if none).",
+                        "Age of the oldest notification still waiting, counted from the flip time (includes retry backoff; 0 if none).",
                     );
                     let _ = writeln!(out, "ferroping_outbox_oldest_pending_age_seconds {age:.3}");
                 }
