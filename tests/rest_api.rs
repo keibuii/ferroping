@@ -405,3 +405,37 @@ async fn channel_test_hits_webhook() {
         serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
     assert_eq!(body["event"], "test");
 }
+
+/// Pausing needs a writer slot. With the queue full (writer stuck or a disk
+/// failing), the API must answer promptly with 503 and leave the check as it
+/// was, not hang, and not change memory without a matching database write.
+#[tokio::test]
+async fn pause_with_full_writer_queue_returns_503_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = TestApp::spawn_in(dir, ferroping::app::WriterMode::Paused, |c| {
+        c.writer_queue_capacity = 1
+    })
+    .await;
+    let id = app.create_check(60, 10).await;
+    // The first ping makes the check Up and fills the only queue slot.
+    let url = app.url(&format!("/ping/{id}"));
+    assert_eq!(app.client.get(&url).send().await.unwrap().status(), 200);
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(15),
+        api(
+            &app,
+            reqwest::Method::POST,
+            &format!("/checks/{id}/pause"),
+            None,
+        ),
+    )
+    .await
+    .expect("pause must not hang while the writer queue is full");
+    assert_eq!(res.0, 503, "{}", res.1);
+    assert_eq!(res.1["code"], "busy");
+    assert_eq!(
+        app.state.registry.get(&id).unwrap().status,
+        ferroping::model::Status::Up
+    );
+}

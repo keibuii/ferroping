@@ -226,21 +226,57 @@ impl Registry {
         self.checks.iter().map(|c| c.value().clone()).collect()
     }
 
+    // State changes come in two forms. The `_then` form runs a closure while
+    // the check's lock is still held: callers use it to queue the matching
+    // `WriteEvent` (with a writer slot reserved beforehand), so events for one
+    // check reach the writer in exactly the order they happened in memory.
+
     pub fn apply_ping(&self, id: &CheckId, input: PingInput) -> Option<PingOutcome> {
+        self.apply_ping_then(id, input, |o| o)
+    }
+
+    pub fn apply_ping_then<R>(
+        &self,
+        id: &CheckId,
+        input: PingInput,
+        then: impl FnOnce(PingOutcome) -> R,
+    ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
-        Some(on_ping(entry.value_mut(), input))
+        Some(then(on_ping(entry.value_mut(), input)))
     }
 
     pub fn expire(&self, id: &CheckId, now: DateTime<Utc>) -> Option<(Flip, RuntimeSnapshot)> {
+        self.expire_then(id, now, |f, s| (f, s))
+    }
+
+    /// Mark the check down if due; `then` runs under the lock with the flip.
+    pub fn expire_then<R>(
+        &self,
+        id: &CheckId,
+        now: DateTime<Utc>,
+        then: impl FnOnce(Flip, RuntimeSnapshot) -> R,
+    ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
         let check = entry.value_mut();
-        on_deadline(check, now).map(|f| (f, RuntimeSnapshot::from(&*check)))
+        let flip = on_deadline(check, now)?;
+        Some(then(flip, RuntimeSnapshot::from(&*check)))
     }
 
     pub fn pause(&self, id: &CheckId, now: DateTime<Utc>) -> Option<(Flip, RuntimeSnapshot)> {
+        self.pause_then(id, now, |f, s| (f, s))
+    }
+
+    /// Pause the check; `then` runs under the lock with the flip.
+    pub fn pause_then<R>(
+        &self,
+        id: &CheckId,
+        now: DateTime<Utc>,
+        then: impl FnOnce(Flip, RuntimeSnapshot) -> R,
+    ) -> Option<R> {
         let mut entry = self.checks.get_mut(id)?;
         let check = entry.value_mut();
-        pause(check, now).map(|f| (f, RuntimeSnapshot::from(&*check)))
+        let flip = pause(check, now)?;
+        Some(then(flip, RuntimeSnapshot::from(&*check)))
     }
 
     /// Run `f` on the check while holding its lock; returns the updated copy.

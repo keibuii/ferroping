@@ -28,6 +28,9 @@ pub enum ApiError {
     /// A notification endpoint refused our test message.
     #[error("{0}")]
     Upstream(String),
+    /// The write queue is full (the database is slow or failing); retry later.
+    #[error("busy: the write queue is full, retry later")]
+    Busy,
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
 }
@@ -41,6 +44,7 @@ impl ApiError {
             ApiError::ApiDisabled => (StatusCode::UNAUTHORIZED, "api_disabled"),
             ApiError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             ApiError::Upstream(_) => (StatusCode::BAD_GATEWAY, "notify_failed"),
+            ApiError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
         }
     }

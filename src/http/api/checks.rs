@@ -296,14 +296,23 @@ pub async fn delete_check(state: &AppState, id: CheckId) -> Result<(), ApiError>
     }
 }
 
+/// How long pausing waits for a slot in the writer queue before giving up.
+const PAUSE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Pause a check. A writer slot is reserved first and the flip is queued
+/// while the check is locked (see `Registry::pause_then`), so memory never
+/// changes without its database write queued in the right order.
 pub async fn pause_check(state: &AppState, id: CheckId) -> Result<Check, ApiError> {
-    if let Some((flip, snapshot)) = state.registry.pause(&id, state.clock.now()) {
-        state
-            .writer_tx
-            .send(WriteEvent::Flip { flip, snapshot })
-            .await
-            .map_err(|_| anyhow::anyhow!("writer stopped"))?;
-    }
+    let permit = match tokio::time::timeout(PAUSE_SLOT_WAIT, state.writer_tx.reserve()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return Err(anyhow::anyhow!("writer stopped").into()),
+        Err(_) => return Err(ApiError::Busy),
+    };
+    state
+        .registry
+        .pause_then(&id, state.clock.now(), |flip, snapshot| {
+            permit.send(WriteEvent::Flip { flip, snapshot });
+        });
     state.registry.get(&id).ok_or(ApiError::NotFound)
 }
 

@@ -154,25 +154,29 @@ async fn handle(
         body: truncate_body(&bytes, state.cfg.ping_body_limit),
     };
 
-    // 2. Update in-memory state (the check may have been deleted meanwhile).
-    let Some(outcome) = state.registry.apply_ping(&id, input) else {
+    // 2. Update in-memory state (the check may have been deleted meanwhile),
+    //    and queue the write while the check is still locked, so that events
+    //    of one check reach the writer in the order they happened. The send
+    //    never blocks: the slot was reserved above.
+    let Some((flip, reschedule)) = state.registry.apply_ping_then(&id, input, |outcome| {
+        let summary = (outcome.flip.clone(), outcome.reschedule);
+        permit.send(WriteEvent::Ping {
+            record: outcome.record,
+            snapshot: outcome.snapshot,
+            flip: outcome.flip,
+        });
+        summary
+    }) else {
         add(&state.metrics.pings_unknown_total, 1);
         return not_found();
     };
     add(&state.metrics.pings_by_kind[kind_index(kind)], 1);
-    if let Some(flip) = &outcome.flip {
+    if let Some(flip) = &flip {
         tracing::info!(check = %mask_id(&id), from = %flip.from, to = %flip.to, reason = %flip.reason, "status changed");
     }
-    if let Some(at) = outcome.reschedule {
+    if let Some(at) = reschedule {
         state.scheduler.schedule(id, at);
     }
-
-    // 3. Queue the write; never blocks thanks to the permit.
-    permit.send(WriteEvent::Ping {
-        record: outcome.record,
-        snapshot: outcome.snapshot,
-        flip: outcome.flip,
-    });
     (StatusCode::OK, "OK").into_response()
 }
 

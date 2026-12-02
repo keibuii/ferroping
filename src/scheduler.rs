@@ -130,22 +130,10 @@ pub fn spawn_scheduler(
                 match registry.deadline_of(&id) {
                     None => {}                               // deleted, paused, already down…
                     Some(d) if d > now => queue.push(id, d), // pinged meanwhile
-                    Some(_) => {
-                        if let Some((flip, snapshot)) = registry.expire(&id, now) {
-                            tracing::info!(
-                                check = %crate::model::mask_id(&id),
-                                reason = %flip.reason,
-                                "check is down"
-                            );
-                            if writer_tx
-                                .send(WriteEvent::Flip { flip, snapshot })
-                                .await
-                                .is_err()
-                            {
-                                return; // writer gone: shutting down
-                            }
-                        }
+                    Some(_) if !expire_due(&registry, &writer_tx, &id, now).await => {
+                        return; // writer gone: shutting down
                     }
+                    Some(_) => {}
                 }
             }
             len_task.store(queue.len(), Ordering::Relaxed);
@@ -171,6 +159,28 @@ pub fn spawn_scheduler(
         }
     });
     (SchedulerHandle { tx, len }, join)
+}
+
+/// Mark a due check down and queue its flip. Returns `false` once the writer
+/// has stopped.
+///
+/// The writer slot is reserved *before* the state changes, and the flip is
+/// queued while the check is still locked. Waiting for a slot with the state
+/// already changed would let a ping slip in and be queued ahead of this flip.
+pub(crate) async fn expire_due(
+    registry: &Registry,
+    writer_tx: &mpsc::Sender<WriteEvent>,
+    id: &CheckId,
+    now: DateTime<Utc>,
+) -> bool {
+    let Ok(permit) = writer_tx.reserve().await else {
+        return false;
+    };
+    registry.expire_then(id, now, |flip, snapshot| {
+        tracing::info!(check = %crate::model::mask_id(id), reason = %flip.reason, "check is down");
+        permit.send(WriteEvent::Flip { flip, snapshot });
+    });
+    true
 }
 
 #[cfg(test)]
@@ -245,6 +255,52 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// While the writer queue is full, a due check must stay unchanged in
+    /// memory: the slot is reserved first, then the state changes and the flip
+    /// is queued together. Otherwise a ping arriving in the gap is queued
+    /// before this flip, and the writer replays them in the wrong order
+    /// (a false DOWN alert, and a database status that disagrees with memory).
+    #[tokio::test]
+    async fn expire_waits_for_a_writer_slot_before_changing_state() {
+        let registry = Arc::new(Registry::new());
+        let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
+        c.last_ping_at = Some(t0());
+        let id = c.id;
+        registry.insert(c);
+        let (tx, mut rx) = mpsc::channel(1);
+        let snap = crate::state::RuntimeSnapshot::from(&registry.get(&id).unwrap());
+        let filler = crate::model::Flip {
+            check_id: id,
+            from: Status::New,
+            to: Status::Up,
+            at: t0(),
+            reason: "filler".into(),
+        };
+        tx.send(WriteEvent::Flip {
+            flip: filler,
+            snapshot: snap,
+        })
+        .await
+        .unwrap();
+
+        let now = t0() + CDuration::seconds(120);
+        let task = tokio::spawn({
+            let (registry, tx) = (registry.clone(), tx.clone());
+            async move { expire_due(&registry, &tx, &id, now).await }
+        });
+        settle().await;
+        assert_eq!(
+            registry.get(&id).unwrap().status,
+            Status::Up,
+            "state changed while the flip could not be queued"
+        );
+
+        rx.recv().await.unwrap(); // free the slot
+        assert!(task.await.unwrap());
+        assert_eq!(registry.get(&id).unwrap().status, Status::Down);
+        expect_down(rx.recv().await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]
