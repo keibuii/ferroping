@@ -15,6 +15,8 @@ pub struct Metrics {
     pub writer_batches_total: AtomicU64,
     pub writer_events_total: AtomicU64,
     pub writer_errors_total: AtomicU64,
+    /// True while the most recent write batch failed; drives `/healthz`.
+    pub writer_failing: std::sync::atomic::AtomicBool,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
     pub notifications_sent_total: AtomicU64,

@@ -188,3 +188,15 @@ async fn healthz_ok() {
     assert_eq!(res.status(), 200);
     assert_eq!(res.text().await.unwrap(), "ok");
 }
+
+#[tokio::test]
+async fn healthz_fails_while_writer_is_failing() {
+    let app = TestApp::spawn(|_| {}).await;
+    app.state
+        .metrics
+        .writer_failing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let res = app.client.get(app.url("/healthz")).send().await.unwrap();
+    assert_eq!(res.status(), 503);
+    assert!(res.text().await.unwrap().contains("writer"));
+}

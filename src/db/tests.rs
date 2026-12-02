@@ -330,3 +330,15 @@ async fn connect_applies_page_cache_size() {
     assert_eq!(kib, -32 * 1024, "negative = KiB");
     assert_eq!(crate::config::Config::default().sqlite_cache_mb, 16);
 }
+
+/// Temp tables/indexes live in memory: the container image has no /tmp, and
+/// SQLite failed every bulk write with SQLITE_IOERR_GETTEMPPATH without this.
+#[tokio::test]
+async fn connect_keeps_temp_storage_in_memory() {
+    let (pool, _d) = test_pool().await;
+    let mode: i64 = sqlx::query_scalar("PRAGMA temp_store")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mode, 2, "2 = MEMORY");
+}

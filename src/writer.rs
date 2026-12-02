@@ -320,6 +320,9 @@ async fn flush(pool: &SqlitePool, buf: &mut Vec<WriteEvent>, wake: &Notify, metr
     let n = events.len() as u64;
     match write_batch(pool, events).await {
         Ok(stats) => {
+            metrics
+                .writer_failing
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             add(&metrics.writer_batches_total, 1);
             add(&metrics.writer_events_total, n);
             add(
@@ -334,6 +337,9 @@ async fn flush(pool: &SqlitePool, buf: &mut Vec<WriteEvent>, wake: &Notify, metr
             // Never panic: log, count, and drop this batch. State in memory is
             // still correct and will be written by the next snapshot.
             add(&metrics.writer_errors_total, 1);
+            metrics
+                .writer_failing
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::error!(error = %e, events = n, "writer batch failed");
         }
     }
@@ -476,6 +482,36 @@ mod tests {
         handle.await.unwrap();
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings").await, 10);
         assert!(WRITER_THREAD_STARTS.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    /// A failing batch marks the writer unhealthy (so /healthz can say so);
+    /// the next successful batch clears it.
+    #[tokio::test]
+    async fn flush_failure_sets_and_success_clears_writer_failing() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 0).await;
+        let metrics = Metrics::default();
+        let wake = Notify::new();
+        sqlx::query("ALTER TABLE pings RENAME TO pings_gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        flush(&pool, &mut vec![ping_event(&c, 1)], &wake, &metrics).await;
+        assert!(
+            metrics
+                .writer_failing
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        sqlx::query("ALTER TABLE pings_gone RENAME TO pings")
+            .execute(&pool)
+            .await
+            .unwrap();
+        flush(&pool, &mut vec![ping_event(&c, 2)], &wake, &metrics).await;
+        assert!(
+            !metrics
+                .writer_failing
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 
     /// A batch bigger than one multi-row statement, with a flip and a deleted

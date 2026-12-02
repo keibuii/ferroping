@@ -23,6 +23,14 @@ pub fn routes(metrics_enabled: bool) -> Router<AppState> {
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
+    // A database that answers SELECT 1 but rejects every write is not healthy.
+    if state.metrics.writer_failing.load(Ordering::Relaxed) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "writer failing: pings are not being saved",
+        )
+            .into_response();
+    }
     let ping = sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.pool);
     match tokio::time::timeout(Duration::from_secs(1), ping).await {
         Ok(Ok(_)) => (StatusCode::OK, "ok").into_response(),

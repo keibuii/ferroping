@@ -63,6 +63,9 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true)
+        // Temp B-trees (used by the bulk INSERT…SELECT) stay in RAM: no temp
+        // directory needed, which matters in the `scratch` container image.
+        .pragma("temp_store", "MEMORY")
         // Negative cache_size means KiB rather than pages.
         .pragma("cache_size", format!("-{}", u64::from(cache_mb) * 1024));
     let pool = SqlitePoolOptions::new()
