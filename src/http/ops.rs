@@ -132,6 +132,16 @@ pub async fn render(state: &AppState) -> String {
     for (status, n) in state.registry.count_by_status() {
         let _ = writeln!(out, "ferroping_checks{{status=\"{status}\"}} {n}");
     }
+    gauge_header(
+        &mut out,
+        "ferroping_checks_unreadable",
+        "Check rows that could not be loaded at startup.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_checks_unreadable {}",
+        load(&m.checks_unreadable)
+    );
     let depth = state.writer_tx.max_capacity() - state.writer_tx.capacity();
     gauge_header(
         &mut out,

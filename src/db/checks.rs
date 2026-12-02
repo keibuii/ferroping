@@ -201,8 +201,20 @@ impl Row {
     }
 }
 
-/// Every check with its channel links (used at startup).
-pub async fn load_all(pool: &SqlitePool) -> DbResult<Vec<Check>> {
+/// What `load_all` found: the checks that decoded, and the rows that did not.
+#[derive(Debug)]
+pub struct LoadedChecks {
+    pub checks: Vec<Check>,
+    /// `(id, why)` for each row that could not be decoded. The id is the raw
+    /// column text, because a corrupt row may not even hold a valid UUID.
+    pub unreadable: Vec<(String, DbError)>,
+}
+
+/// Every readable check with its channel links (used at startup).
+///
+/// One corrupt row must not stop the whole service from starting, so rows that
+/// fail to decode are returned in `unreadable` instead of failing the load.
+pub async fn load_all(pool: &SqlitePool) -> DbResult<LoadedChecks> {
     let mut links: HashMap<String, Vec<ChannelId>> = HashMap::new();
     for l in sqlx::query!("SELECT check_id, channel_id FROM check_channels ORDER BY channel_id")
         .fetch_all(pool)
@@ -216,12 +228,19 @@ pub async fn load_all(pool: &SqlitePool) -> DbResult<Vec<Check>> {
     let rows = sqlx::query_as!(Row, "SELECT id, ping_key, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks")
         .fetch_all(pool)
         .await?;
-    rows.into_iter()
-        .map(|r| {
-            let ch = links.remove(&r.id).unwrap_or_default();
-            r.into_check(ch)
-        })
-        .collect()
+    let mut loaded = LoadedChecks {
+        checks: Vec::with_capacity(rows.len()),
+        unreadable: Vec::new(),
+    };
+    for r in rows {
+        let id = r.id.clone();
+        let ch = links.remove(&id).unwrap_or_default();
+        match r.into_check(ch) {
+            Ok(c) => loaded.checks.push(c),
+            Err(e) => loaded.unreadable.push((id, e)),
+        }
+    }
+    Ok(loaded)
 }
 
 pub async fn get(pool: &SqlitePool, id: CheckId) -> DbResult<Option<Check>> {

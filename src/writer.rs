@@ -551,7 +551,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let cs = checks::load_all(&pool).await.unwrap();
+        let cs = checks::load_all(&pool).await.unwrap().checks;
         let mut n = 1_000_000i64;
         let mut total = std::time::Duration::ZERO;
         for round in 0..6 {

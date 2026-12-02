@@ -164,12 +164,26 @@ pub async fn build_with(
         .with_context(|| format!("opening database {}", cfg.database_path().display()))?;
 
     let registry = Arc::new(Registry::new());
-    for check in db::checks::load_all(&pool).await? {
+    let loaded = db::checks::load_all(&pool).await?;
+    for check in loaded.checks {
         registry.insert(check);
     }
-    tracing::info!(checks = registry.len(), "loaded checks");
+    // A corrupt row must not take every other check down with it: report it
+    // loudly and keep going (`/readyz` will show the degraded state).
+    for (id, err) in &loaded.unreadable {
+        tracing::error!(check_id = %id, error = %err, "check could not be loaded; skipping it");
+    }
+    tracing::info!(
+        checks = registry.len(),
+        unreadable = loaded.unreadable.len(),
+        "loaded checks"
+    );
 
     let metrics = Arc::new(Metrics::default());
+    metrics.checks_unreadable.store(
+        loaded.unreadable.len() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let outbox_wake = Arc::new(Notify::new());
     let (writer_tx, writer_rx) = mpsc::channel(cfg.writer_queue_capacity);
     let (writer, paused_rx) = match mode {
@@ -361,6 +375,35 @@ mod tests {
         drop(router);
         background.shutdown(state).await;
         let _again = test_app(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn app_starts_with_an_unreadable_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, background) = test_app(&dir).await;
+        let c = crate::model::Check::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            "bad",
+            crate::schedule::period_secs(300),
+            chrono::Duration::seconds(60),
+            chrono::Utc::now(),
+        );
+        db::checks::insert(&state.pool, &c).await.unwrap();
+        sqlx::query("UPDATE checks SET schedule_kind = 'cron', cron_expr = 'not a cron'")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        drop(router);
+        background.shutdown(state).await;
+
+        let (_router, state, _background) = test_app(&dir).await;
+        let n = state
+            .metrics
+            .checks_unreadable
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(n, 1);
+        assert_eq!(state.registry.len(), 0);
     }
 
     #[tokio::test]

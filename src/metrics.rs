@@ -26,6 +26,8 @@ pub struct Metrics {
     pub notifications_sent_total: AtomicU64,
     /// Notifications that failed permanently (after all retries).
     pub notifications_failed_total: AtomicU64,
+    /// Check rows that could not be loaded at startup (a gauge, set once).
+    pub checks_unreadable: AtomicU64,
 }
 
 /// Index of a ping kind in `Metrics::pings_by_kind`.

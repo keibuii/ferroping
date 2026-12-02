@@ -96,7 +96,9 @@ async fn checks_roundtrip_period_and_cron() {
     checks::insert(&pool, &a).await.unwrap();
     checks::insert(&pool, &b).await.unwrap();
 
-    let mut all = checks::load_all(&pool).await.unwrap();
+    let loaded = checks::load_all(&pool).await.unwrap();
+    assert!(loaded.unreadable.is_empty());
+    let mut all = loaded.checks;
     all.sort_by(|x, y| x.name.cmp(&y.name));
     assert_eq!(all, vec![a.clone(), b]);
     assert_eq!(checks::get(&pool, a.id).await.unwrap(), Some(a));
@@ -508,4 +510,36 @@ async fn outbox_cleanup_uses_index() {
     )
     .await;
     assert!(plan.contains("outbox_done"), "{plan}");
+}
+
+#[tokio::test]
+async fn load_all_skips_unreadable_rows() {
+    let (pool, _d) = test_pool().await;
+    let mk = |name: &str| {
+        Check::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            name,
+            period_secs(300),
+            Duration::seconds(60),
+            t0(),
+        )
+    };
+    let good = mk("good");
+    let bad = mk("bad");
+    checks::insert(&pool, &good).await.unwrap();
+    checks::insert(&pool, &bad).await.unwrap();
+    let bad_id = bad.id.to_string();
+    sqlx::query!(
+        "UPDATE checks SET schedule_kind = 'cron', cron_expr = 'not a cron' WHERE id = ?",
+        bad_id
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let loaded = checks::load_all(&pool).await.unwrap();
+    assert_eq!(loaded.checks, vec![good]);
+    assert_eq!(loaded.unreadable.len(), 1);
+    assert_eq!(loaded.unreadable[0].0, bad_id);
 }

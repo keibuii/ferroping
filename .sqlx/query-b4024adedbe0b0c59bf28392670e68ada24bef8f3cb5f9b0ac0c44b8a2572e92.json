@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE checks SET schedule_kind = 'bogus' WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "b4024adedbe0b0c59bf28392670e68ada24bef8f3cb5f9b0ac0c44b8a2572e92"
+}
