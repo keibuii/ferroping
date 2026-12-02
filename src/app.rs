@@ -43,6 +43,11 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Encrypts dashboard session cookies.
     pub cookie_key: axum_extra::extract::cookie::Key,
+    /// Held by every change to check or channel configuration. Each change
+    /// reads, validates, writes the database and then updates memory; two at
+    /// once could interleave and leave the database and the registry holding
+    /// different configs. Admin traffic is low, so one lock costs nothing.
+    pub config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Test hook: `Paused` keeps the writer queue but never drains it.
@@ -210,6 +215,7 @@ pub async fn build_with(
         clock,
         http: http_client,
         cookie_key,
+        config_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
     let dispatcher = spawn_dispatcher(
         Dispatcher {

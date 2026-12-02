@@ -454,3 +454,28 @@ async fn pause_with_full_writer_queue_returns_503_and_changes_nothing() {
         ferroping::model::Status::Up
     );
 }
+
+/// Configuration changes run one at a time: a PATCH waits while another change
+/// holds the lock, instead of interleaving its database and memory updates.
+#[tokio::test]
+async fn config_changes_are_serialized() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = app.create_check(60, 10).await;
+    let guard = app.state.config_lock.lock().await;
+    let req = app
+        .client
+        .patch(app.url(&format!("/api/v1/checks/{id}")))
+        .bearer_auth(KEY)
+        .json(&json!({"name": "renamed"}))
+        .send();
+    let patch = tokio::spawn(req);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !patch.is_finished(),
+        "PATCH ran while another change held the lock"
+    );
+    drop(guard);
+    let res = patch.await.unwrap().unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(app.state.registry.get(&id).unwrap().name, "renamed");
+}

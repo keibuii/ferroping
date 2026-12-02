@@ -216,6 +216,7 @@ fn grace(secs: i64) -> Result<Duration, ApiError> {
 
 /// Create a check (used by the API and the dashboard).
 pub async fn create_check(state: &AppState, input: CreateCheck) -> Result<Check, ApiError> {
+    let _config = state.config_lock.lock().await;
     let id = input.id.unwrap_or_else(Uuid::new_v4);
     if state.registry.contains(&id) || db::checks::get(&state.pool, id).await?.is_some() {
         return Err(ApiError::Conflict(format!("check {id} already exists")));
@@ -245,6 +246,10 @@ pub async fn update_check(
     id: CheckId,
     input: UpdateCheck,
 ) -> Result<Check, ApiError> {
+    // Held from the read to the registry update, so a concurrent change can
+    // neither be overwritten with stale fields nor land in only one of the
+    // database and memory.
+    let _config = state.config_lock.lock().await;
     let mut check = state.registry.get(&id).ok_or(ApiError::NotFound)?;
     if let Some(n) = input.name {
         check.name = validate_name(&n)?;
@@ -287,6 +292,7 @@ pub async fn update_check(
 }
 
 pub async fn delete_check(state: &AppState, id: CheckId) -> Result<(), ApiError> {
+    let _config = state.config_lock.lock().await;
     let existed = db::checks::delete(&state.pool, id).await?;
     let in_memory = state.registry.remove(&id).is_some();
     if existed || in_memory {

@@ -65,6 +65,7 @@ pub async fn create_channel(
     state: &AppState,
     input: CreateChannel,
 ) -> Result<ChannelRow, ApiError> {
+    let _config = state.config_lock.lock().await;
     build_notifier(input.kind, &input.config)?;
     let row = ChannelRow {
         id: Uuid::new_v4(),
@@ -82,6 +83,7 @@ pub async fn update_channel(
     id: ChannelId,
     input: UpdateChannel,
 ) -> Result<ChannelRow, ApiError> {
+    let _config = state.config_lock.lock().await;
     let mut row = db::channels::get(&state.pool, id)
         .await?
         .ok_or(ApiError::NotFound)?;
@@ -97,6 +99,9 @@ pub async fn update_channel(
 }
 
 pub async fn delete_channel(state: &AppState, id: ChannelId) -> Result<(), ApiError> {
+    // Also keeps a check update from linking this channel between the
+    // database delete and the in-memory cleanup below.
+    let _config = state.config_lock.lock().await;
     if !db::channels::delete(&state.pool, id).await? {
         return Err(ApiError::NotFound);
     }
