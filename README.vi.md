@@ -85,7 +85,9 @@ Mọi endpoint đều nhận `GET`, `HEAD` và `POST`.
 - **Body của request** (POST) được lưu cùng ping, cắt còn `ping_body_limit`
   (mặc định 10 KiB). Request lớn hơn 1 MiB bị từ chối.
 - **Phản hồi**: `200 OK`. UUID không tồn tại trả `404 not found`. Khi hàng đợi
-  ghi đã đầy, ferroping trả `503` kèm `Retry-After: 1` thay vì dùng bộ nhớ vô hạn.
+  ghi đã đầy, ferroping trả `503` kèm `Retry-After: 1` thay vì dùng bộ nhớ vô hạn
+  (hàng đợi chứa tối đa `writer_queue_capacity` ping, mỗi ping có body tối đa
+  `ping_body_limit` byte).
 - **Check đang tạm dừng** sẽ chạy lại khi nhận ping kế tiếp.
 
 ### Quy tắc trạng thái
@@ -231,19 +233,25 @@ cảnh báo được tính là thất bại trong log và trong `/metrics`.
 
 ## Đánh đổi về độ bền dữ liệu
 
-ferroping ghi vào SQLite theo từng lô; đó là lý do nó nhanh. Hệ quả là:
+Ping được nhận là áp dụng vào bộ nhớ ngay: trạng thái, hạn chót và cảnh báo
+được quyết định tức thì. Việc ghi vào SQLite diễn ra ngay sau đó, theo từng lô.
+Đó là lý do ferroping nhanh, và cũng quyết định những gì có thể mất khi bị sập:
 
-- **Lịch sử ping**: khi bị sập (mất điện, `kill -9`) có thể mất tối đa một lô
-  lịch sử ping, tức tối đa 150 ms theo mặc định. Trạng thái và cảnh báo không
-  bị ảnh hưởng bởi việc này.
-- **Đổi trạng thái**: được ghi ngay. Mỗi lần đổi được lưu trong cùng
-  transaction với các cảnh báo của nó, và cảnh báo chưa gửi sẽ được gửi lại sau
-  khi khởi động lại. Các hạn bị lỡ trong lúc ferroping tắt được phát hiện ngay
-  khi khởi động.
-- **Kẽ hở duy nhất**: một ping `fail` trong vài mili giây trước khi lần đổi
-  trạng thái của nó được ghi. Nếu sập cứng đúng lúc đó, có thể mất đúng một cảnh
-  báo này.
-- **Đĩa lỗi**: nếu SQLite không ghi được, ferroping giữ lại lô và thử lại. Ping
+- **Đã nhận nhưng chưa ghi.** Bình thường tối đa là một lô (150 ms). Khi tải
+  rất cao, ping có thể chờ lâu hơn trong hàng đợi ghi: tối đa
+  `writer_queue_capacity` sự kiện (100.000, tức vài giây ở tốc độ tối đa). Nếu
+  tiến trình chết (`kill -9`, lỗi, mất điện), hàng đợi đó mất theo: các ping đó,
+  và các lần đổi trạng thái nằm trong đó. Sau khi khởi động lại, các hạn bị lỡ
+  được phát hiện lại từ cơ sở dữ liệu, nên một tác vụ *không chạy* vẫn được báo.
+  Ping `fail` còn nằm trong hàng đợi là cảnh báo duy nhất có thể bị mất.
+- **Đã ghi.**
+  - Lần đổi trạng thái và các cảnh báo của nó được lưu trong cùng một
+    transaction và được đẩy hẳn xuống đĩa (`synchronous = FULL`), nên vẫn còn
+    sau khi mất điện. Cảnh báo chưa gửi sẽ được gửi sau khi khởi động lại.
+  - Lịch sử ping được commit mà không đẩy xuống đĩa ngay. Nó vẫn còn khi tiến
+    trình bị sập, nhưng nếu mất điện hoặc hệ điều hành sập thì vài lô cuối có
+    thể bị mất.
+- **Đĩa lỗi.** Nếu SQLite không ghi được, ferroping giữ lại lô và thử lại. Ping
   nhận `503` và `/healthz` báo lỗi cho đến khi đĩa hoạt động lại.
 
 ## Hiệu năng

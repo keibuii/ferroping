@@ -87,7 +87,8 @@ Every endpoint accepts `GET`, `HEAD` and `POST`.
   (10 KiB by default). Requests over 1 MiB are rejected.
 - **Responses**: `200 OK`. An unknown UUID returns `404 not found`. When the
   write queue is full, ferroping returns `503` with `Retry-After: 1` instead of
-  using unbounded memory.
+  using unbounded memory (the queue holds at most `writer_queue_capacity`
+  pings, each with a body of at most `ping_body_limit` bytes).
 - **Paused checks** resume on their next ping.
 
 ### Status rules
@@ -234,17 +235,25 @@ up to 5 attempts. It then counts as failed in the logs and in `/metrics`.
 
 ## Durability trade-offs
 
-ferroping writes to SQLite in batches; that is what makes it fast. As a result:
+An accepted ping is applied in memory at once: status, deadlines and alerts are
+decided right away. It is written to SQLite a moment later, in batches. That
+is what makes ferroping fast, and it shapes what a crash can lose:
 
-- **Ping history**: a crash (power loss, `kill -9`) can lose up to one batch of
-  ping history, at most 150 ms by default. Statuses and alerts are not affected
-  by this.
-- **Status changes**: these are written right away. Each change is saved in the
-  same transaction as its alerts, and unsent alerts are resent after a restart.
-  Deadlines missed while ferroping was down are detected at startup.
-- **The one gap**: a `fail` ping during the few milliseconds before its status
-  change is written. On a hard crash in that window, that one alert can be lost.
-- **A failing disk**: if SQLite cannot write, ferroping keeps the batch and
+- **Accepted but not yet written.** Normally that is at most one batch
+  (150 ms). Under heavy load, pings can wait longer in the write queue: up to
+  `writer_queue_capacity` events (100 000; a few seconds at full speed). If the
+  process dies (`kill -9`, a crash, a power cut), that queue is lost: those pings,
+  and any status change among them. After a restart, deadlines missed in the
+  meantime are found again from the database, so a *missing* job still alerts.
+  An explicit `fail` ping that was still in the queue is the one alert that can
+  be lost.
+- **Already written.**
+  - Status changes and their alerts are saved in one transaction, flushed to
+    disk (`synchronous = FULL`), so they survive power loss too. Alerts not yet
+    sent are sent after a restart.
+  - Ping history is committed without that flush. It survives a process crash,
+    but on power loss or an OS crash the last few batches can roll back.
+- **A failing disk.** If SQLite cannot write, ferroping keeps the batch and
   retries it. Pings get `503` and `/healthz` reports the problem until it
   recovers.
 

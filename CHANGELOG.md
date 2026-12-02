@@ -28,8 +28,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Known limitations and possible follow-ups
 
-- A crash can lose up to one write batch (150 ms) of ping history, and a `fail`
-  ping in the few milliseconds before its status change is written.
+- A crash loses pings still waiting in the write queue: normally one batch
+  (150 ms), under heavy load up to `writer_queue_capacity` events. A `fail` ping
+  among them is the one alert that can be lost. On power loss, the last
+  ping-only batches can also roll back; status changes and their alerts are
+  flushed to disk.
 - Every check is kept in memory: about 500–600 bytes each.
 - While merging staged pings (about every 1.5 s at full load), ferroping holds
   SQLite's write lock for up to about 0.5 s. Other writes wait for it.

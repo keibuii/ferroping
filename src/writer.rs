@@ -207,6 +207,28 @@ pub async fn write_batch(
     pool: &SqlitePool,
     events: &[WriteEvent],
 ) -> Result<BatchStats, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    write_batch_on(&mut conn, events).await
+}
+
+/// [`write_batch`] on a given connection.
+///
+/// Durability depends on what the batch carries. With WAL, `synchronous =
+/// NORMAL` survives a crash of the process but not of the machine: on power
+/// loss the last commits can roll back. That is acceptable for ping history,
+/// but not for a status change and its queued alerts, so a batch with a flip
+/// commits with `FULL` (one extra fsync; flips are rare). The setting belongs
+/// to the connection, so it is set for every batch.
+async fn write_batch_on(
+    conn: &mut sqlx::SqliteConnection,
+    events: &[WriteEvent],
+) -> Result<BatchStats, sqlx::Error> {
+    let sync = if events.iter().any(WriteEvent::has_flip) {
+        "PRAGMA synchronous = FULL"
+    } else {
+        "PRAGMA synchronous = NORMAL"
+    };
+    sqlx::query(sync).execute(&mut *conn).await?;
     let started = Instant::now();
     let mut stats = BatchStats {
         events: events.len(),
@@ -214,7 +236,7 @@ pub async fn write_batch(
     };
     // Only the latest snapshot per check matters.
     let mut latest: HashMap<CheckId, &RuntimeSnapshot> = HashMap::new();
-    let mut tx = pool.begin().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     // Pings are buffered and written in bulk; a flip first flushes the buffer
     // so row order (and therefore ids) still follows event order.
     let mut pending: Vec<&PingRecord> = Vec::with_capacity(events.len());
@@ -725,6 +747,30 @@ mod tests {
             count(&pool, "SELECT COUNT(DISTINCT id) FROM pings").await,
             5
         );
+    }
+
+    /// A batch carrying a flip commits with `synchronous = FULL`, so the flip
+    /// and its alerts survive power loss (NORMAL only survives a process
+    /// crash). Ping-only batches stay on the faster NORMAL.
+    #[tokio::test]
+    async fn flip_batches_commit_with_full_sync() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 1).await;
+        let mut conn = pool.acquire().await.unwrap();
+        async fn sync(conn: &mut sqlx::SqliteConnection) -> i64 {
+            sqlx::query_scalar("PRAGMA synchronous")
+                .fetch_one(conn)
+                .await
+                .unwrap()
+        }
+        write_batch_on(&mut conn, &[flip_event(&c, Status::Up, Status::Down)])
+            .await
+            .unwrap();
+        assert_eq!(sync(&mut conn).await, 2, "FULL after a flip batch");
+        write_batch_on(&mut conn, &[ping_event(&c, 1)])
+            .await
+            .unwrap();
+        assert_eq!(sync(&mut conn).await, 1, "NORMAL after a ping-only batch");
     }
 
     #[tokio::test]
