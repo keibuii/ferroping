@@ -409,3 +409,20 @@ async fn recent_pings_read_uses_the_index() {
     assert!(plan.contains("pings_check"), "{plan}");
     assert!(!plan.contains("SCAN pings_main"), "{plan}");
 }
+
+/// Deleting a flip (retention, or a check delete cascading) makes SQLite look
+/// up `outbox` rows by `flip_id` for the foreign key. Without an index that is
+/// a scan of the whole outbox per deleted flip, under the write lock.
+#[tokio::test]
+async fn outbox_lookup_by_flip_uses_an_index() {
+    let (pool, _d) = test_pool().await;
+    let rows: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as("EXPLAIN QUERY PLAN SELECT 1 FROM outbox WHERE flip_id = ?")
+            .bind(1i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let plan: Vec<String> = rows.into_iter().map(|r| r.3).collect();
+    let plan = plan.join(" | ");
+    assert!(!plan.contains("SCAN outbox"), "{plan}");
+}

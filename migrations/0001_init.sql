@@ -110,3 +110,5 @@ CREATE TABLE outbox (
   updated_at TEXT NOT NULL
 );
 CREATE INDEX outbox_due ON outbox(state, next_attempt_at);
+-- For the foreign key: deleting a flip looks up its outbox rows.
+CREATE INDEX outbox_flip ON outbox(flip_id);
