@@ -17,7 +17,10 @@
 //!   the next pass untouched, so one bad endpoint cannot hold the pass (and
 //!   every other channel's alerts) for minutes.
 //! - An HTTP 429 is not a failure: the row waits for `Retry-After` (at most
-//!   one hour) and keeps its attempts.
+//!   one hour) and keeps its attempts. So that a row rate limited for good
+//!   does not stay pending forever, any row older than `retry_budget()` (the
+//!   whole backoff schedule, about a day) is given up after its next failed
+//!   try, whatever its attempt count.
 //!
 //! Rust concepts shown here:
 //! - `JoinSet`: a group of spawned tasks you can await one by one.
@@ -72,6 +75,12 @@ pub fn backoff(attempts: i64) -> Duration {
         .unwrap_or(0)
         .min(7);
     Duration::from_secs(10 * 3u64.pow(exp)).min(MAX_BACKOFF)
+}
+
+/// How long a row is retried at most, counted from its flip: the sum of
+/// [`backoff`] over [`MAX_ATTEMPTS`] attempts (about 25 h).
+pub fn retry_budget() -> Duration {
+    (1..=MAX_ATTEMPTS).map(backoff).sum()
 }
 
 /// One channel's queue within one pass of `run_once`.
@@ -225,7 +234,34 @@ impl Dispatcher {
             result,
             Err(NotifyError::Timeout | NotifyError::Http(_) | NotifyError::RateLimited { .. })
         );
+        // A 429 spends no attempt, so the attempt count alone would let a
+        // row that is always rate limited stay pending forever, holding back
+        // every newer alert for its (check, channel). Age bounds it too. The
+        // age counts from the flip: its outbox rows are written in the same
+        // transaction and first due at that same time, so it is when the
+        // alert was queued (the outbox has no creation time of its own).
+        let age = now - item.flip.at;
+        let expired = age.to_std().is_ok_and(|age| age > retry_budget());
+        let rate_limited = matches!(result, Err(NotifyError::RateLimited { .. }));
         match result {
+            Ok(()) => {
+                outbox::mark_sent(&self.pool, item.id, now).await?;
+                add(&self.metrics.notifications_sent_total, 1);
+                tracing::info!(channel = %item.channel.name, check = %item.check_name, "notification sent");
+            }
+            // Checked after a try, not before: a row that is late only because
+            // ferroping was down still gets one chance to go out.
+            Err(e) if expired => {
+                let spent = if rate_limited {
+                    item.attempts
+                } else {
+                    attempts
+                };
+                let err = format!("gave up after retrying for {} h: {e}", age.num_hours());
+                outbox::mark_failed(&self.pool, item.id, spent, &err, now).await?;
+                add(&self.metrics.notifications_failed_total, 1);
+                tracing::error!(channel = %item.channel.name, error = %err, "notification failed permanently");
+            }
             // Checked before the attempt count: a 429 spends no attempt.
             Err(e @ NotifyError::RateLimited { retry_after }) => {
                 let wait = retry_after
@@ -243,11 +279,6 @@ impl Dispatcher {
                 .await?;
                 add(&self.metrics.notifications_retried_total, 1);
                 tracing::warn!(channel = %item.channel.name, wait_secs = wait.as_secs(), "notification rate limited, will retry");
-            }
-            Ok(()) => {
-                outbox::mark_sent(&self.pool, item.id, now).await?;
-                add(&self.metrics.notifications_sent_total, 1);
-                tracing::info!(channel = %item.channel.name, check = %item.check_name, "notification sent");
             }
             Err(e) if attempts >= MAX_ATTEMPTS => {
                 outbox::mark_failed(&self.pool, item.id, attempts, &e.to_string(), now).await?;

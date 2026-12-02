@@ -442,6 +442,51 @@ async fn rate_limited_send_waits_and_keeps_attempts() {
     assert_eq!(next, db::ts(t0() + Duration::seconds(120)));
 }
 
+/// A row that keeps getting 429 never spends an attempt, so without another
+/// limit it would stay pending forever and hold back every newer alert for
+/// its (check, channel). Once it is older than the whole retry budget (the
+/// sum of the backoff schedule, about a day), the next failed try gives it up.
+#[tokio::test]
+async fn rate_limited_row_gives_up_after_the_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "3600"))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (pool, _d, id) = outbox_fixture(server.uri()).await;
+    let d = ctx(pool.clone());
+    let budget = Duration::from_std(dispatcher::retry_budget()).unwrap();
+    assert_eq!(budget, Duration::seconds(90_040), "≈ 25 h");
+
+    // Just inside the budget: rate limited again, still pending.
+    let late = t0() + budget - Duration::seconds(1);
+    assert_eq!(d.run_once(late).await.unwrap(), 1);
+    let (state, attempts, next) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("pending", 0));
+    assert_eq!(next, db::ts(late + Duration::hours(1)));
+
+    // Past the budget: one more try, then it is given up.
+    assert_eq!(d.run_once(late + Duration::hours(1)).await.unwrap(), 1);
+    let (state, attempts, _) = row(&pool, id).await;
+    assert_eq!((state.as_str(), attempts), ("failed", 0));
+    let err: String = sqlx::query_scalar("SELECT last_error FROM outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        err.starts_with("gave up after retrying for 26 h: "),
+        "{err}"
+    );
+    assert_eq!(
+        d.metrics
+            .notifications_failed_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
 /// RF-5: `Retry-After` may be an HTTP date instead of seconds; anything else
 /// falls back to the normal first backoff (10 s).
 #[tokio::test]
