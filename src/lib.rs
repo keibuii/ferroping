@@ -33,5 +33,6 @@ pub mod notify;
 pub mod retention;
 pub mod schedule;
 pub mod scheduler;
+pub mod server;
 pub mod state;
 pub mod writer;

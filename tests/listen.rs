@@ -1,0 +1,175 @@
+//! End-to-end tests for the listen modes (plain TCP is covered by every other test).
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferroping::app;
+use ferroping::clock::SystemClock;
+use ferroping::server::{ListenMode, serve};
+use tokio::sync::oneshot;
+
+fn free_addr() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+async fn start(
+    mode: ListenMode,
+    redirect: Option<SocketAddr>,
+) -> (tempfile::TempDir, oneshot::Sender<()>, uuid::Uuid) {
+    ferroping::install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = common::test_config(&dir);
+    let (router, state, _bg) = app::build(cfg, Arc::new(SystemClock)).await.unwrap();
+    let check = ferroping::model::Check::new(
+        uuid::Uuid::new_v4(),
+        "c",
+        ferroping::schedule::period_secs(60),
+        chrono::Duration::seconds(10),
+        chrono::Utc::now(),
+    );
+    let id = check.id;
+    ferroping::db::checks::insert(&state.pool, &check)
+        .await
+        .unwrap();
+    state.registry.insert(check);
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        serve(router, mode, redirect, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    (dir, tx, id)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_serves_ping() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sock_dir = tempfile::tempdir().unwrap();
+    let path = sock_dir.path().join("f.sock");
+    // A socket file left behind by a previous run must be replaced.
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+    let (_d, _stop, id) = start(ListenMode::Unix(path.clone()), None).await;
+    let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
+    s.write_all(
+        format!("GET /ping/{id} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+    assert!(out.ends_with("OK"), "{out}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_refuses_to_delete_regular_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("important.txt");
+    std::fs::write(&path, b"keep me").unwrap();
+    let router = axum::Router::new();
+    let err = serve(router, ListenMode::Unix(path.clone()), None, async {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not a socket"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+}
+
+#[test]
+fn listen_mode_from_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = common::test_config(&dir);
+    cfg.listen = "0.0.0.0:8000".into();
+    assert!(matches!(
+        ListenMode::from_config(&cfg).unwrap(),
+        ListenMode::Tcp(_)
+    ));
+    cfg.listen = "unix:/run/f.sock".into();
+    assert!(
+        matches!(ListenMode::from_config(&cfg).unwrap(), ListenMode::Unix(p) if p == std::path::Path::new("/run/f.sock"))
+    );
+    cfg.listen = "nonsense".into();
+    assert!(ListenMode::from_config(&cfg).is_err());
+    cfg.listen = "0.0.0.0:443".into();
+    cfg.tls_cert = Some("c.pem".into());
+    assert!(ListenMode::from_config(&cfg).is_err(), "cert without key");
+    cfg.tls_key = Some("k.pem".into());
+    assert!(matches!(
+        ListenMode::from_config(&cfg).unwrap(),
+        ListenMode::TlsFiles { .. }
+    ));
+    cfg.acme_domains = vec!["a.example.com".into()];
+    assert!(
+        ListenMode::from_config(&cfg).is_err(),
+        "files and acme are exclusive"
+    );
+    cfg.tls_cert = None;
+    cfg.tls_key = None;
+    assert!(matches!(
+        ListenMode::from_config(&cfg).unwrap(),
+        ListenMode::Acme { .. }
+    ));
+}
+
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn tls_files_serve_ping() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+    let addr = free_addr();
+    let (_d, _stop, id) = start(
+        ListenMode::TlsFiles {
+            addr,
+            cert: cert_path,
+            key: key_path,
+        },
+        None,
+    )
+    .await;
+
+    let client = reqwest::Client::builder()
+        .tls_danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!("https://localhost:{}/ping/{id}", addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.text().await.unwrap(), "OK");
+}
+
+#[tokio::test]
+async fn redirect_listener_returns_308() {
+    let addr = free_addr();
+    let redirect = free_addr();
+    let (_d, _stop, _id) = start(ListenMode::Tcp(addr), Some(redirect)).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let res = client
+        .get(format!("http://{redirect}/ping/abc?x=1"))
+        .header("Host", "ping.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 308);
+    assert_eq!(
+        res.headers()["location"],
+        "https://ping.example.com/ping/abc?x=1"
+    );
+}

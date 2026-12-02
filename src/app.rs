@@ -195,21 +195,18 @@ pub async fn shutdown_signal() {
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
     crate::init_tracing(cfg.log_format);
     crate::install_crypto_provider();
-    let listen = cfg.listen.clone();
+    // Validate the listen settings before touching the database.
+    let mode = crate::server::ListenMode::from_config(&cfg)?;
+    let redirect = cfg
+        .http_redirect_listen
+        .as_deref()
+        .map(|a| {
+            a.parse::<SocketAddr>()
+                .with_context(|| format!("invalid http_redirect_listen {a}"))
+        })
+        .transpose()?;
     let (router, state, background) = build(cfg, Arc::new(SystemClock)).await?;
-    let addr: SocketAddr = listen
-        .parse()
-        .with_context(|| format!("invalid listen address {listen}"))?;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding {addr}"))?;
-    tracing::info!(%addr, "listening");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    crate::server::serve(router, mode, redirect, shutdown_signal()).await?;
     background.shutdown(state).await;
     Ok(())
 }
