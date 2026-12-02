@@ -731,3 +731,13 @@ async fn open_existing_does_not_migrate() {
             .unwrap();
     assert_eq!(tables, 0, "backup must never migrate the source");
 }
+
+#[tokio::test]
+async fn failed_backup_removes_the_partial_destination() {
+    let (pool, dir) = test_pool().await;
+    let dest = dir.path().join("copy.db");
+    // A closed pool makes VACUUM INTO fail after DEST was created.
+    pool.close().await;
+    assert!(backup_to(&pool, &dest).await.is_err());
+    assert!(!dest.exists());
+}

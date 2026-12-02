@@ -156,7 +156,11 @@ pub async fn backup_to(pool: &SqlitePool, dest: &Path) -> DbResult<()> {
     {
         Ok(_) => Ok(()),
         Err(e) => {
-            let _ = std::fs::remove_file(dest);
+            // Say so if the half-made file stays behind: the next run would
+            // otherwise fail with "File exists" and no hint why.
+            if let Err(rm) = std::fs::remove_file(dest) {
+                tracing::warn!(dest = %dest.display(), error = %rm, "could not remove partial backup");
+            }
             Err(e.into())
         }
     }

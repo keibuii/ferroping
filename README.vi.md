@@ -409,7 +409,9 @@ Lệnh này ghi một bản sao nhất quán của database bằng `VACUUM INTO`
 được khi server đang hoạt động, không bao giờ chạy migration, từ chối DEST đã tồn tại
 và tạo DEST với quyền 0600 (trong đó có ping key bí mật). Hãy sao chép cả
 `<data_dir>/secret.key` và `<data_dir>/acme/`. Để khôi phục: dừng ferroping, thay
-`ferroping.db`, xóa `ferroping.db-wal` và `ferroping.db-shm`, rồi khởi động lại. Có thể
+`ferroping.db`, xóa mọi `ferroping.db-wal` và `ferroping.db-shm` cũ (với snapshot thô của
+volume thì khôi phục `.db` cùng `-wal` và `-shm` từ cùng một snapshot), rồi khởi động lại.
+Nên dùng `ferroping backup` thay vì sao chép thô. Có thể
 dùng Litestream để sao lưu liên tục. Chi tiết và sổ tay xử lý sự cố (tiếng Anh):
 [`docs/operations.md`](docs/operations.md).
 

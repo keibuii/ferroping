@@ -40,6 +40,14 @@ out.)
 - It never runs migrations, never creates `data_dir`, and does not take the
   `data_dir` lock. A missing database is an error. This is on purpose: a newer binary
   must not change the schema of a database that an older server is still using.
+- The copy includes rows that the writer already staged in `pings_new`. Events still
+  queued in the writer and not yet committed are not in it.
+- Run it as the service user. `docker exec` uses the image user by default; pass
+  `--user` if your container runs as another one. Run as root against a stopped
+  server, it can leave root-owned `-wal` and `-shm` files that the service then
+  cannot open.
+- If a backup is killed, a partial DEST may remain. Delete it by hand before you
+  retry; it is never overwritten.
 - Exit code 0 on success; 1 with a message on stderr otherwise.
 
 Copy `secret.key` and `acme/` next to it:
@@ -63,8 +71,15 @@ covers only the database.
 
 1. Stop ferroping (`systemctl stop ferroping`, `docker compose stop`).
 2. Replace `data_dir/ferroping.db` with the backup.
-3. Delete `data_dir/ferroping.db-wal` and `data_dir/ferroping.db-shm`. A stale WAL
-   from the old database must not be replayed over the restored one.
+3. Handle the `-wal` and `-shm` files according to where the `.db` came from:
+   - A `ferroping backup` file or a Litestream restore has no WAL of its own. Delete
+     any old `data_dir/ferroping.db-wal` and `data_dir/ferroping.db-shm`: a stale WAL
+     from the old database must not be replayed over the restored one.
+   - A raw filesystem or volume snapshot of a live server: restore the `.db` together
+     with its `-wal` and `-shm` from the same snapshot, because the snapshot's WAL
+     holds committed transactions. Deleting it would lose them. Never mix files from
+     different points in time.
+   Prefer `ferroping backup` over raw copies.
 4. Restore `secret.key` and `acme/` if they are lost. Check that the files belong to
    the user ferroping runs as. The directory is set to 0700 at startup.
 5. Start ferroping. It loads all checks from the database and finds deadlines missed

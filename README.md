@@ -419,7 +419,9 @@ This writes a consistent copy of the database with SQLite's `VACUUM INTO`. It is
 while the server runs, never runs migrations, refuses a DEST that already exists, and
 creates DEST with mode 0600 (it holds the secret ping keys). Also copy
 `<data_dir>/secret.key` and `<data_dir>/acme/`. To restore: stop ferroping, replace
-`ferroping.db`, delete `ferroping.db-wal` and `ferroping.db-shm`, then start. Litestream
+`ferroping.db`, delete any old `ferroping.db-wal` and `ferroping.db-shm` (for a raw
+volume snapshot instead restore the `.db` with its own `-wal` and `-shm` from the same
+snapshot), then start. Prefer `ferroping backup` over raw copies. Litestream
 works for continuous backups. Details and a runbook for failures:
 [`docs/operations.md`](docs/operations.md).
 
