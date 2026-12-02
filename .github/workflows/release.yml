@@ -114,7 +114,14 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ferroping"
-          echo "tags=${image}:${version},${image}:latest" >> "$GITHUB_OUTPUT"
+          tags="${image}:${version}"
+          # Moving tags (0.1 and latest) only for final releases: a pre-release such as
+          # 0.1.0-rc.1 contains a "-", and must not move what users pull.
+          case "$version" in
+            *-*) ;;
+            *) tags="${tags},${image}:${version%.*},${image}:latest" ;;
+          esac
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
         with:
           context: .

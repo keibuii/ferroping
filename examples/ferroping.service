@@ -41,6 +41,7 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
+# 1G here vs 512m in the compose examples: a bare-metal host often serves more checks.
 MemoryMax=1G
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 Restart=on-failure
