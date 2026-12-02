@@ -87,7 +87,10 @@ cgmem() { docker stats --no-stream --format '{{.MemUsage}}' "$1" | cut -d/ -f1 |
 cpu() { docker stats --no-stream --format '{{.CPUPerc}}' "$1"; }
 
 # One-time: 100k checks in a volume shared by every scenario.
-if [ ! -s "$OUT/ids.txt" ] || [ "$(wc -l < "$OUT/ids.txt")" -lt $((CHECKS - 1)) ]; then
+# Recreate when the id list or the volume is missing, or the size changed.
+if [ ! -s "$OUT/ids.txt" ] || ! docker volume inspect fpbench-data >/dev/null 2>&1 \
+   || [ "$(wc -l < "$OUT/ids.txt")" -lt $((CHECKS - 1)) ] \
+   || [ "$(wc -l < "$OUT/ids.txt")" -gt "$CHECKS" ]; then
   docker volume rm -f fpbench-data >/dev/null
   start_ferroping http://fpb-ferroping:8000/healthz
   log "creating $CHECKS checks"

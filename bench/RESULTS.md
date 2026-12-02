@@ -117,3 +117,24 @@ CHECKS=10000 bench/run.sh plain      # fewer checks (recreates the data volume)
 
 The script needs Docker with at least 2 CPUs. `CONCURRENCY`, `DURATION`, `MEMORY`,
 `SERVER_CPU`, `LOADGEN_CPU` and `CADDY_IMAGE` can be overridden. Raw output goes to `bench/out/`.
+
+## Tried and not kept
+
+- **Writer on rusqlite instead of sqlx.** A synchronous rusqlite connection on the writer
+  thread, with prepared statements and no thread hop per statement. It saved 16.0k/s under
+  overload (vs 16.7k) and 19.1k/s paced at 20k (vs 17.3k, measured on a smaller database).
+  That is under the 25% gain we required before adding a second SQLite library, so the
+  writer stays on sqlx.
+- **Swapping the storage engine.** A micro-benchmark of the same write pattern (100k checks,
+  random keys, 5 000-event batches), measured outside ferroping on the Mac's SSD:
+
+  | Engine | events/s (no fsync) | with fsync per batch |
+  |---|---|---|
+  | SQLite (this schema, rusqlite) | 21 000 | 19 900 |
+  | fjall (LSM, pure Rust) | 248 000 | 237 000 |
+  | LMDB (heed) | 115 000 | 24 100 |
+  | redb | 32 700 | 15 500 |
+
+  An LSM engine such as fjall removes the random-page-write limit. It would come at the cost of a second
+  store whose writes are not atomic with SQLite's, losing one-transaction flips and alerts.
+  It is the candidate if real deployments ever need more than ~15k pings/s sustained.
