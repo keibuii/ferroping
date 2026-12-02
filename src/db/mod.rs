@@ -92,7 +92,8 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
 
 /// Create `dir` (and parents) with mode 0o700, or tighten it to 0o700 if it
 /// already exists with wider permissions (logged at info; never an error for
-/// being too open). No-op on non-unix platforms.
+/// being too open). If we may not change an existing directory (EPERM), it
+/// warns and continues. No-op on non-unix platforms.
 ///
 /// Why: the data directory holds the database (ping keys, webhook secrets),
 /// the cookie key and ACME account keys; other local users must not read them.
@@ -123,7 +124,7 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 /// fail: setups that worked before keep working, with a warning. Any other
 /// error still propagates.
 #[cfg(unix)]
-pub fn tighten(path: &Path, mode: u32) -> std::io::Result<()> {
+pub(crate) fn tighten(path: &Path, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let current = match std::fs::metadata(path) {
         Ok(m) => m.permissions().mode() & 0o777,

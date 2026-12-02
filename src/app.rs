@@ -477,12 +477,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tightening_a_directory_we_do_not_own_is_not_an_error() {
-        use std::os::unix::fs::MetadataExt;
-        let mine = std::fs::metadata(std::env::temp_dir()).unwrap().uid();
-        let root_owner = std::fs::metadata("/").unwrap().uid();
-        let me = std::fs::metadata(env!("CARGO_MANIFEST_DIR")).unwrap().uid();
-        if me == root_owner || mine == root_owner {
-            return; // running as root (or "/" is ours): chmod would succeed
+        // Never proceed when unsure: as root the chmod on "/" would succeed
+        // and actually change it. Ask the OS for the effective uid.
+        let uid = std::process::Command::new("id").arg("-u").output();
+        let non_root = matches!(
+            &uid,
+            Ok(o) if o.status.success()
+                && std::str::from_utf8(&o.stdout)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                    .is_some_and(|n| n != 0)
+        );
+        if !non_root {
+            return;
         }
         db::ensure_private_dir(std::path::Path::new("/")).unwrap();
     }
