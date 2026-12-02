@@ -45,6 +45,18 @@ Variables: `RATE=20000`, `CHECKS=10000`, `DURATION`, … The headline number is
 reverted ones, is recorded in `bench/RESULTS.md`. Add to it when you change the hot
 path, the writer or the schema.
 
+### CI and releases
+
+- **CI** (`.github/workflows/ci.yml`) runs only for `main`: pushes to it and pull requests
+  into it.
+- **Release** (`release.yml`) runs on a `vX.Y.Z` tag:
+  - it first runs CI (`workflow_call`) and checks that the tag matches the
+    `Cargo.toml` version;
+  - then it builds the binaries, the GitHub Release and the ghcr.io image (built from
+    those binaries with `Dockerfile.release`).
+  - macOS targets are only built when the repository is public.
+- **Dependabot** sends weekly update PRs.
+
 ## Architecture (the parts that span files)
 
 **Hot path.** `http/ping.rs` handles a ping:

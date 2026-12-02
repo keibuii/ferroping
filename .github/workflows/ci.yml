@@ -1,9 +1,22 @@
 name: CI
 
+# Only for main: pushes to it, and pull requests into it (checked before merge).
 on:
   push:
     branches: [main]
   pull_request:
+    branches: [main]
+  # Release runs this workflow first, so nothing is published untested.
+  workflow_call:
+
+# A newer push to the same branch or PR cancels the run still in progress.
+# (Not for workflow_call: the caller's own group covers it.)
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
