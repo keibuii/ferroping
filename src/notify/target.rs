@@ -91,7 +91,58 @@ fn classify_v4(ip: Ipv4Addr) -> Option<bool> {
         || ip.is_broadcast();
     let private = ip.is_loopback()
         || ip.is_private() // 10/8, 172.16/12, 192.168/16
-        || in_v4(ip, [100, 64, 0, 0], 10); // CGNAT, often internal in clouds
+        || in_v4(ip, [100, 64, 0, 0], 10) // CGNAT, often internal in clouds
+        || in_v4(ip, [192, 0, 0, 0], 24) // IETF protocol assignments
+        || in_v4(ip, [198, 18, 0, 0], 15) // benchmarking, used inside labs
+        || in_v4(ip, [240, 0, 0, 0], 4); // reserved (255.255.255.255 is caught above)
+    if always {
+        Some(true)
+    } else if private {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The IPv4 address an IPv6 address really reaches, if it embeds one.
+///
+/// A NAT64 gateway turns `64:ff9b::a00:5` into a connection to 10.0.0.5, and
+/// an attacker's hostname with only an A record gets such an AAAA record from
+/// DNS64. 6to4 and the old IPv4-compatible form carry an IPv4 address too.
+/// All of them must be judged as the IPv4 address they lead to.
+fn embedded_v4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let bits = u128::from(v6);
+    let low32 = Ipv4Addr::from(bits as u32);
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4); // ::ffff:a.b.c.d
+    }
+    if in_v6(v6, Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96)
+        || in_v6(v6, Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48)
+    {
+        return Some(low32); // NAT64, well-known and local-use prefixes
+    }
+    if in_v6(v6, Ipv6Addr::UNSPECIFIED, 96) && !v6.is_unspecified() && !v6.is_loopback() {
+        return Some(low32); // IPv4-compatible ::a.b.c.d (`::` and `::1` have own rules)
+    }
+    if in_v6(v6, Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16) {
+        return Some(Ipv4Addr::from((bits >> 80) as u32)); // 6to4: bits 16..48
+    }
+    None
+}
+
+/// `Some(always)` if `v6` is blocked under some policy, `None` if public.
+fn classify_v6(v6: Ipv6Addr) -> Option<bool> {
+    if let Some(v4) = embedded_v4(v6) {
+        return classify_v4(v4);
+    }
+    // AWS's IPv6 metadata endpoint. It is inside fc00::/7, so it must be
+    // tested before the private ranges.
+    let metadata = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
+    let always = v6 == metadata || v6.is_unspecified() || v6.is_multicast();
+    let private = v6.is_loopback()
+        || in_v6(v6, Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7) // ULA
+        || in_v6(v6, Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10) // link-local
+        || in_v6(v6, Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10); // old site-local
     if always {
         Some(true)
     } else if private {
@@ -105,26 +156,7 @@ fn classify_v4(ip: Ipv4Addr) -> Option<bool> {
 pub fn check_ip(ip: IpAddr, p: TargetPolicy) -> Result<(), BlockedTarget> {
     let blocked = match ip {
         IpAddr::V4(v4) => classify_v4(v4),
-        // `::ffff:a.b.c.d` reaches the IPv4 address a.b.c.d: judge it as that.
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => classify_v4(v4),
-            None => {
-                // AWS's IPv6 metadata endpoint. It is inside fc00::/7, so it
-                // must be tested before the private ranges.
-                let metadata = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
-                let always = v6 == metadata || v6.is_unspecified() || v6.is_multicast();
-                let private = v6.is_loopback()
-                    || in_v6(v6, Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7) // ULA
-                    || in_v6(v6, Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10); // link-local
-                if always {
-                    Some(true)
-                } else if private {
-                    Some(false)
-                } else {
-                    None
-                }
-            }
-        },
+        IpAddr::V6(v6) => classify_v6(v6),
     };
     match blocked {
         Some(always) if always || !p.allow_private => Err(BlockedTarget { ip, always }),
@@ -332,6 +364,59 @@ mod tests {
             "100.128.0.1",
             "::ffff:1.1.1.1",
         ] {
+            assert_eq!(check_ip(ip(a), DENY), Ok(()), "{a}");
+        }
+    }
+
+    /// IPv6 forms that carry an IPv4 address (NAT64, IPv4-compatible, 6to4)
+    /// reach that IPv4 address, so they are judged as it.
+    #[test]
+    fn ipv6_with_embedded_ipv4_is_judged_as_the_ipv4() {
+        for a in [
+            "64:ff9b::a9fe:a9fe",   // NAT64 of 169.254.169.254
+            "64:ff9b:1::a9fe:a9fe", // local-use NAT64
+            "::a9fe:a9fe",          // IPv4-compatible
+            "2002:a9fe:a9fe::1",    // 6to4
+            "64:ff9b::e000:1",      // NAT64 of 224.0.0.1
+        ] {
+            for p in [DENY, ALLOW] {
+                assert!(check_ip(ip(a), p).expect_err(a).always, "{a}");
+            }
+        }
+        for a in [
+            "64:ff9b::a00:5", // 10.0.0.5
+            "64:ff9b:1::7f00:1",
+            "::7f00:1", // 127.0.0.1
+            "::a00:5",
+            "2002:c0a8:101::1", // 192.168.1.1
+        ] {
+            assert!(!check_ip(ip(a), DENY).expect_err(a).always, "{a}");
+            assert_eq!(check_ip(ip(a), ALLOW), Ok(()), "{a}");
+        }
+        for a in ["64:ff9b::101:101", "2002:101:101::1", "::101:101"] {
+            assert_eq!(check_ip(ip(a), DENY), Ok(()), "{a}");
+        }
+        // `::` and `::1` keep their own rules.
+        assert!(check_ip(ip("::"), ALLOW).unwrap_err().always);
+        assert_eq!(check_ip(ip("::1"), ALLOW), Ok(()));
+    }
+
+    #[test]
+    fn special_purpose_ranges_are_private() {
+        for a in [
+            "192.0.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "240.0.0.1",
+            "254.255.255.255",
+            "fec0::1",
+            "64:ff9b::c612:1", // NAT64 of 198.18.0.1
+        ] {
+            assert!(!check_ip(ip(a), DENY).expect_err(a).always, "{a}");
+            assert_eq!(check_ip(ip(a), ALLOW), Ok(()), "{a}");
+        }
+        assert!(check_ip(ip("255.255.255.255"), ALLOW).unwrap_err().always);
+        for a in ["198.20.0.1", "192.0.1.1"] {
             assert_eq!(check_ip(ip(a), DENY), Ok(()), "{a}");
         }
     }

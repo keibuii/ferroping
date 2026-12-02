@@ -672,6 +672,43 @@ async fn telegram_retry_after_is_read_from_the_body() {
     );
 }
 
+/// A 429 body is read only up to its cap, even when the endpoint sends more.
+#[tokio::test]
+async fn read_capped_stops_at_the_cap() {
+    let big = vec![b'x'; 3 * RATE_LIMIT_BODY_CAP];
+    let res = reqwest::Response::from(axum::http::Response::new(big));
+    assert_eq!(
+        read_capped(res, RATE_LIMIT_BODY_CAP).await.len(),
+        RATE_LIMIT_BODY_CAP
+    );
+    let small = reqwest::Response::from(axum::http::Response::new(b"{}".to_vec()));
+    assert_eq!(read_capped(small, RATE_LIMIT_BODY_CAP).await, b"{}");
+}
+
+/// A huge 429 body (no `Retry-After`) is cut at the cap: it fails to parse
+/// and the default wait is used, instead of buffering it all.
+#[tokio::test]
+async fn huge_rate_limit_body_falls_back_to_default_wait() {
+    let server = MockServer::start().await;
+    let mut body = br#"{"parameters":{"retry_after":7},"pad":""#.to_vec();
+    body.extend(vec![b'x'; 2 * RATE_LIMIT_BODY_CAP]);
+    body.extend(br#""}"#);
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(429).set_body_bytes(body))
+        .mount(&server)
+        .await;
+    let cfg = json!({"bot_token": "TOKEN", "chat_id": "42", "api_base": server.uri()});
+    let err = build_notifier(ChannelKind::Telegram, &cfg, ALLOW_PRIVATE)
+        .unwrap()
+        .send(&client(), &down())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, NotifyError::RateLimited { retry_after: None }),
+        "{err:?}"
+    );
+}
+
 /// An Up must never arrive before the Down it ends. While the Down row for a
 /// (check, channel) is still pending, even while it waits for its backoff,
 /// the newer Up row for the same pair is held back.

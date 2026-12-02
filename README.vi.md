@@ -273,9 +273,12 @@ Ai tạo được kênh thì chọn được nơi ferroping gửi request tới,
 được kiểm tra (chống SSRF). Địa chỉ metadata của cloud (`169.254.0.0/16`,
 `fd00:ec2::254`), `0.0.0.0`/`::`, multicast và broadcast không bao giờ được
 phép. Địa chỉ nội bộ (loopback, `10/8`, `172.16/12`, `192.168/16`,
-`100.64/10`, `fc00::/7`, `fe80::/10`) bị từ chối trừ khi đặt
+`100.64/10`, `192.0.0/24`, `198.18/15`, `240/4`, `fc00::/7`, `fe80::/10`,
+`fec0::/10`) bị từ chối trừ khi đặt
 `allow_private_targets = true` (`FERROPING_ALLOW_PRIVATE_TARGETS`), ví dụ khi
-nơi nhận webhook chạy trong cùng mạng nội bộ. Việc kiểm tra áp dụng cho các
+nơi nhận webhook chạy trong cùng mạng nội bộ. Địa chỉ IPv6 chứa một địa chỉ
+IPv4 bên trong (`::ffff:…`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) được xét
+như chính địa chỉ IPv4 đó. Việc kiểm tra áp dụng cho các
 địa chỉ mà tên miền phân giải ra ngay lúc gửi, và cho mỗi lần chuyển hướng
 (theo tối đa 3 lần). Biến môi trường proxy không được dùng khi gửi thông báo.
 Khi đích trả lỗi, chỉ mã trạng thái HTTP được hiển thị và ghi log, không bao

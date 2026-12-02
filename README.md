@@ -274,9 +274,12 @@ Whoever can create a channel chooses where ferroping sends requests, so the
 targets are checked (a guard against SSRF). The cloud metadata address
 (`169.254.0.0/16`, `fd00:ec2::254`), `0.0.0.0`/`::`, multicast and broadcast
 addresses are never allowed. Private addresses (loopback, `10/8`,
-`172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`) are refused
+`172.16/12`, `192.168/16`, `100.64/10`, `192.0.0/24`, `198.18/15`, `240/4`,
+`fc00::/7`, `fe80::/10`, `fec0::/10`) are refused
 unless `allow_private_targets = true` (`FERROPING_ALLOW_PRIVATE_TARGETS`),
-for example when your webhook receiver runs on the same network. The check
+for example when your webhook receiver runs on the same network. IPv6
+addresses that embed an IPv4 address (`::ffff:…`, NAT64 `64:ff9b::/96`, 6to4
+`2002::/16`) are judged as that IPv4 address. The check
 applies to the addresses a hostname resolves to at the moment of sending, and
 to every redirect (at most 3 are followed). Proxy environment variables are
 not used for notifications. When an endpoint answers with an error, only the
