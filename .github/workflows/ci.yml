@@ -22,6 +22,7 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
-        run: cargo clippy --no-default-features --all-targets --all-features -- -D warnings
+      - name: Clippy (proxy-only build, no TLS)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-features
