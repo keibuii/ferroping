@@ -348,7 +348,15 @@ async fn connect_keeps_temp_storage_in_memory() {
 #[tokio::test]
 async fn check_seq_is_never_reused() {
     let (pool, _d) = test_pool().await;
-    let mk = || Check::new(Uuid::new_v4(), "x", period_secs(300), Duration::seconds(60), t0());
+    let mk = || {
+        Check::new(
+            Uuid::new_v4(),
+            "x",
+            period_secs(300),
+            Duration::seconds(60),
+            t0(),
+        )
+    };
     let a = mk();
     let b = mk();
     checks::insert(&pool, &a).await.unwrap();

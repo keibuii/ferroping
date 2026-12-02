@@ -176,7 +176,7 @@ async fn outbox_fixture(url: String) -> (db::SqlitePool, tempfile::TempDir, i64)
     let snap = crate::state::RuntimeSnapshot::from(&c);
     crate::writer::write_batch(
         &pool,
-        vec![crate::writer::WriteEvent::Flip {
+        &[crate::writer::WriteEvent::Flip {
             flip,
             snapshot: snap,
         }],

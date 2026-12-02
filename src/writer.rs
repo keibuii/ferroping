@@ -126,7 +126,7 @@ const CHUNK_ROWS: usize = 500;
 /// the writer's bottleneck. Rows for deleted checks are skipped.
 async fn insert_pings(
     tx: &mut sqlx::SqliteConnection,
-    records: &[PingRecord],
+    records: &[&PingRecord],
 ) -> Result<u64, sqlx::Error> {
     let mut inserted = 0;
     for chunk in records.chunks(CHUNK_ROWS) {
@@ -183,7 +183,7 @@ async fn update_runtimes(
 /// Persist a batch of events in one transaction.
 pub async fn write_batch(
     pool: &SqlitePool,
-    events: Vec<WriteEvent>,
+    events: &[WriteEvent],
 ) -> Result<BatchStats, sqlx::Error> {
     let started = Instant::now();
     let mut stats = BatchStats {
@@ -191,11 +191,11 @@ pub async fn write_batch(
         ..Default::default()
     };
     // Only the latest snapshot per check matters.
-    let mut latest: HashMap<CheckId, RuntimeSnapshot> = HashMap::new();
+    let mut latest: HashMap<CheckId, &RuntimeSnapshot> = HashMap::new();
     let mut tx = pool.begin().await?;
     // Pings are buffered and written in bulk; a flip first flushes the buffer
     // so row order (and therefore ids) still follows event order.
-    let mut pending: Vec<PingRecord> = Vec::with_capacity(events.len());
+    let mut pending: Vec<&PingRecord> = Vec::with_capacity(events.len());
     for ev in events {
         match ev {
             WriteEvent::Ping {
@@ -204,7 +204,7 @@ pub async fn write_batch(
                 flip,
             } => {
                 pending.push(record);
-                if let Some(f) = &flip {
+                if let Some(f) = flip {
                     stats.pings += insert_pings(&mut tx, &pending).await? as usize;
                     pending.clear();
                     insert_flip(&mut tx, f, &mut stats).await?;
@@ -214,13 +214,13 @@ pub async fn write_batch(
             WriteEvent::Flip { flip, snapshot } => {
                 stats.pings += insert_pings(&mut tx, &pending).await? as usize;
                 pending.clear();
-                insert_flip(&mut tx, &flip, &mut stats).await?;
+                insert_flip(&mut tx, flip, &mut stats).await?;
                 latest.insert(snapshot.check_id, snapshot);
             }
         }
     }
     stats.pings += insert_pings(&mut tx, &pending).await? as usize;
-    let snaps: Vec<&RuntimeSnapshot> = latest.values().collect();
+    let snaps: Vec<&RuntimeSnapshot> = latest.into_values().collect();
     update_runtimes(&mut tx, &snaps).await?;
     tx.commit().await?;
     stats.elapsed = started.elapsed();
@@ -307,19 +307,27 @@ async fn run_writer(
                 _ = tokio::time::sleep_until(flush_at) => break,
             }
         }
-        flush(&pool, &mut buf, &outbox_wake, &metrics).await;
+        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
     }
     if !buf.is_empty() {
-        flush(&pool, &mut buf, &outbox_wake, &metrics).await;
+        flush_until_written(&pool, &rx, &mut buf, &outbox_wake, &metrics).await;
     }
     tracing::debug!("writer stopped");
 }
 
-async fn flush(pool: &SqlitePool, buf: &mut Vec<WriteEvent>, wake: &Notify, metrics: &Metrics) {
-    let events = std::mem::take(buf);
-    let n = events.len() as u64;
-    match write_batch(pool, events).await {
+/// Write `buf` as one batch. On success the buffer is emptied and `true`
+/// returned; on failure it is left untouched for the caller to retry, because
+/// dropping it could drop a flip and with it an alert.
+async fn flush(
+    pool: &SqlitePool,
+    buf: &mut Vec<WriteEvent>,
+    wake: &Notify,
+    metrics: &Metrics,
+) -> bool {
+    let n = buf.len() as u64;
+    match write_batch(pool, buf).await {
         Ok(stats) => {
+            buf.clear();
             metrics
                 .writer_failing
                 .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -332,16 +340,51 @@ async fn flush(pool: &SqlitePool, buf: &mut Vec<WriteEvent>, wake: &Notify, metr
             if stats.outbox_rows > 0 {
                 wake.notify_one();
             }
+            true
         }
         Err(e) => {
-            // Never panic: log, count, and drop this batch. State in memory is
-            // still correct and will be written by the next snapshot.
             add(&metrics.writer_errors_total, 1);
             metrics
                 .writer_failing
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::error!(error = %e, events = n, "writer batch failed");
+            tracing::error!(error = %e, events = n, "writer batch failed; will retry");
+            false
         }
+    }
+}
+
+/// First and longest pause between retries of a failed batch.
+const RETRY_MIN: Duration = Duration::from_millis(50);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+/// After the channel has closed (shutdown), give up on a failing batch after
+/// this long so shutdown cannot hang forever on a broken disk.
+const SHUTDOWN_RETRY_BUDGET: Duration = Duration::from_secs(10);
+
+/// Flush `buf`, retrying with backoff until it succeeds. New events wait in the
+/// bounded channel meanwhile, so callers see 503s instead of silent data loss.
+async fn flush_until_written(
+    pool: &SqlitePool,
+    rx: &mpsc::Receiver<WriteEvent>,
+    buf: &mut Vec<WriteEvent>,
+    wake: &Notify,
+    metrics: &Metrics,
+) {
+    let mut pause = RETRY_MIN;
+    let mut shutdown_started: Option<tokio::time::Instant> = None;
+    while !flush(pool, buf, wake, metrics).await {
+        if rx.is_closed() {
+            let since = *shutdown_started.get_or_insert_with(tokio::time::Instant::now);
+            if since.elapsed() >= SHUTDOWN_RETRY_BUDGET {
+                tracing::error!(
+                    events = buf.len(),
+                    "shutting down with a failing database: events lost"
+                );
+                buf.clear();
+                return;
+            }
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(RETRY_MAX);
     }
 }
 
@@ -455,7 +498,7 @@ mod tests {
                 })
                 .collect();
             let started = std::time::Instant::now();
-            write_batch(&pool, events).await.unwrap();
+            write_batch(&pool, &events).await.unwrap();
             total += started.elapsed();
         }
         eprintln!("PROBE {:.0} events/s", 30_000.0 / total.as_secs_f64());
@@ -487,31 +530,84 @@ mod tests {
     /// A failing batch marks the writer unhealthy (so /healthz can say so);
     /// the next successful batch clears it.
     #[tokio::test]
-    async fn flush_failure_sets_and_success_clears_writer_failing() {
+    async fn flush_failure_keeps_batch_and_success_clears_writer_failing() {
         let (pool, _d) = db::tests::test_pool().await;
         let c = make_check(&pool, 0).await;
         let metrics = Metrics::default();
         let wake = Notify::new();
+        let failing = || {
+            metrics
+                .writer_failing
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
         sqlx::query("ALTER TABLE pings RENAME TO pings_gone")
             .execute(&pool)
             .await
             .unwrap();
-        flush(&pool, &mut vec![ping_event(&c, 1)], &wake, &metrics).await;
-        assert!(
-            metrics
-                .writer_failing
-                .load(std::sync::atomic::Ordering::Relaxed)
-        );
+        let mut buf = vec![ping_event(&c, 1)];
+        assert!(!flush(&pool, &mut buf, &wake, &metrics).await);
+        assert!(failing());
+        assert_eq!(buf.len(), 1, "a failed batch is kept for the retry");
         sqlx::query("ALTER TABLE pings_gone RENAME TO pings")
             .execute(&pool)
             .await
             .unwrap();
-        flush(&pool, &mut vec![ping_event(&c, 2)], &wake, &metrics).await;
-        assert!(
-            !metrics
+        assert!(flush(&pool, &mut buf, &wake, &metrics).await);
+        assert!(!failing());
+        assert!(buf.is_empty());
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings").await, 1);
+    }
+
+    /// A flip whose batch fails is retried until the database recovers, and
+    /// lands exactly once — so its alert is never lost.
+    #[tokio::test]
+    async fn failed_flip_batch_is_retried_not_dropped() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let c = make_check(&pool, 1).await;
+        sqlx::query("ALTER TABLE flips RENAME TO flips_gone")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let (tx, rx) = mpsc::channel(100);
+        let handle = spawn_writer(
+            pool.clone(),
+            rx,
+            cfg(Duration::from_millis(10)),
+            Arc::new(Notify::new()),
+            metrics.clone(),
+        );
+        tx.send(flip_event(&c, Status::Up, Status::Down))
+            .await
+            .unwrap();
+        let failing = || {
+            metrics
                 .writer_failing
                 .load(std::sync::atomic::Ordering::Relaxed)
-        );
+        };
+        for _ in 0..200 {
+            if failing() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(failing(), "writer reports the failure");
+        tokio::time::sleep(Duration::from_millis(300)).await; // a few retries
+        sqlx::query("ALTER TABLE flips_gone RENAME TO flips")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for _ in 0..500 {
+            if count(&pool, "SELECT COUNT(*) FROM outbox").await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM flips").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM outbox").await, 1);
+        assert!(!failing());
+        drop(tx);
+        handle.await.unwrap();
     }
 
     /// A batch bigger than one multi-row statement, with a flip and a deleted
@@ -539,7 +635,7 @@ mod tests {
                 events.push(ping_event(&gone, n));
             }
         }
-        let stats = write_batch(&pool, events).await.unwrap();
+        let stats = write_batch(&pool, &events).await.unwrap();
         assert_eq!(stats.pings, 1300);
         assert_eq!(stats.flips, 1);
         let bodies: Vec<String> = sqlx::query_scalar("SELECT body FROM pings ORDER BY id")
@@ -578,7 +674,7 @@ mod tests {
             ping_event(&a, 3),
             ping_event(&b, 1),
         ];
-        let stats = write_batch(&pool, events).await.unwrap();
+        let stats = write_batch(&pool, &events).await.unwrap();
         assert_eq!(stats.pings, 4);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings").await, 4);
         let got = checks::get(&pool, a.id).await.unwrap().unwrap();
@@ -595,7 +691,7 @@ mod tests {
     async fn flip_writes_flip_row_and_outbox_per_linked_channel() {
         let (pool, _d) = db::tests::test_pool().await;
         let c = make_check(&pool, 2).await;
-        let stats = write_batch(&pool, vec![flip_event(&c, Status::Up, Status::Down)])
+        let stats = write_batch(&pool, &[flip_event(&c, Status::Up, Status::Down)])
             .await
             .unwrap();
         assert_eq!((stats.flips, stats.outbox_rows), (1, 2));
@@ -612,7 +708,7 @@ mod tests {
     async fn non_notifying_flip_writes_no_outbox() {
         let (pool, _d) = db::tests::test_pool().await;
         let c = make_check(&pool, 1).await;
-        write_batch(&pool, vec![flip_event(&c, Status::New, Status::Up)])
+        write_batch(&pool, &[flip_event(&c, Status::New, Status::Up)])
             .await
             .unwrap();
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM flips").await, 1);
@@ -630,7 +726,7 @@ mod tests {
             flip_event(&a, Status::Up, Status::Down),
             ping_event(&b, 1),
         ];
-        write_batch(&pool, events).await.unwrap();
+        write_batch(&pool, &events).await.unwrap();
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings").await, 1);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM flips").await, 0);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM outbox").await, 0);
