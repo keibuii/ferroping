@@ -140,6 +140,13 @@ The script needs Docker with at least 2 CPUs. `CONCURRENCY`, `DURATION`, `MEMORY
   overload (vs 16.7k) and 19.1k/s paced at 20k (vs 17.3k, measured on a smaller database).
   That is under the 25% gain we required before adding a second SQLite library, so the
   writer stays on sqlx.
+- **Merging staged pings in slices.** Moving staged rows in transactions of ~5 000 rows,
+  one check range each, would cap how long a merge holds SQLite's write lock (~50 ms
+  instead of ~0.5 s). But staged rows are stored in arrival order, so deleting one check
+  range touches almost every page of `pings_new`, and ten slices rewrite it ten times.
+  Paced at 25 000/s this saved 18 100–18 600/s instead of 23 500/s, so the merge stays
+  one transaction. (A first attempt was also quadratic: `?2 IS NULL OR check_seq < ?2`
+  let SQLite use only the lower bound of the index.)
 - **Swapping the storage engine.** A micro-benchmark of the same write pattern (100k checks,
   random keys, 5 000-event batches), measured outside ferroping on the Mac's SSD:
 
