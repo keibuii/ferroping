@@ -86,6 +86,10 @@ fn in_v6(ip: Ipv6Addr, net: Ipv6Addr, prefix: u32) -> bool {
 /// `Some(always)` if `ip` is blocked under some policy, `None` if public.
 fn classify_v4(ip: Ipv4Addr) -> Option<bool> {
     let always = in_v4(ip, [169, 254, 0, 0], 16) // link-local, cloud metadata
+        // Metadata endpoints outside link-local. They sit inside ranges that
+        // are only "private" below, so `allow_private_targets` would open them.
+        || ip == Ipv4Addr::new(100, 100, 100, 200) // Alibaba Cloud
+        || ip == Ipv4Addr::new(192, 0, 0, 192) // Oracle Cloud
         || in_v4(ip, [0, 0, 0, 0], 8) // "this network"; 0.0.0.0 reaches localhost
         || ip.is_multicast()
         || ip.is_broadcast();
@@ -304,7 +308,14 @@ mod tests {
     #[test]
     fn metadata_is_always_blocked() {
         for p in [DENY, ALLOW] {
-            for a in ["169.254.169.254", "fd00:ec2::254", "::ffff:169.254.169.254"] {
+            for a in [
+                "169.254.169.254",
+                "fd00:ec2::254",
+                "::ffff:169.254.169.254",
+                "100.100.100.200",    // Alibaba Cloud
+                "192.0.0.192",        // Oracle Cloud
+                "64:ff9b::6464:64c8", // NAT64 of 100.100.100.200
+            ] {
                 let err = check_ip(ip(a), p).expect_err(a);
                 assert!(err.always, "{a} must be blocked even with {p:?}");
             }

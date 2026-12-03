@@ -390,8 +390,10 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
         .http_redirect_listen
         .as_deref()
         .map(|a| {
-            a.parse::<SocketAddr>()
-                .with_context(|| format!("invalid http_redirect_listen {a}"))
+            let addr = a
+                .parse::<SocketAddr>()
+                .with_context(|| format!("invalid http_redirect_listen {a}"))?;
+            crate::server::Redirect::new(addr, &cfg.base_url)
         })
         .transpose()?;
     let (router, state, background) = build(cfg, Arc::new(SystemClock)).await?;
@@ -406,7 +408,7 @@ pub async fn run_until(
     state: AppState,
     mut background: Background,
     mode: crate::server::ListenMode,
-    redirect: Option<SocketAddr>,
+    redirect: Option<crate::server::Redirect>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let (died_tx, died_rx) = tokio::sync::oneshot::channel::<()>();
@@ -560,6 +562,78 @@ mod tests {
         );
         assert!(live_tx.is_closed(), "the writer no longer accepts events");
         assert_eq!(pings_on_disk(&dir).await, 25, "queued events were written");
+    }
+
+    /// A client that sends headers and then stalls the body ("slow body"
+    /// slowloris) gets a 408 once the body timeout passes, and its connection
+    /// slot is freed. One slot only, so the follow-up request proves it.
+    /// Covers the two bodies read before any authentication: `/ping` and the
+    /// `/login` form.
+    #[tokio::test]
+    async fn stalled_request_body_is_cut_off() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (router, state, _background) = test_app(&dir).await;
+        let c = crate::model::Check::new(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            "c",
+            crate::schedule::period_secs(300),
+            chrono::Duration::seconds(60),
+            chrono::Utc::now(),
+        );
+        db::checks::insert(&state.pool, &c).await.unwrap();
+        let key = c.ping_key;
+        state.registry.insert(c);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::server::serve(
+            router,
+            ListenMode::Tcp(addr),
+            None,
+            1,
+            async {
+                let _ = stop_rx.await;
+            },
+            || {},
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let stalled = [
+            format!("POST /ping/{key} HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc"),
+            "POST /login HTTP/1.1\r\nHost: x\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\n\
+             Content-Length: 40\r\n\r\npassword="
+                .to_string(),
+        ];
+        for head in stalled {
+            let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+            slow.write_all(head.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut out))
+                .await
+                .expect("a stalled body must be cut off")
+                .unwrap();
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.starts_with("HTTP/1.1 408"), "{head}: {out}");
+
+            // The only slot is free again.
+            let mut next = tokio::net::TcpStream::connect(addr).await.unwrap();
+            next.write_all(b"GET /livez HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), next.read_to_end(&mut out))
+                .await
+                .expect("the slot was not freed")
+                .unwrap();
+            assert!(out.starts_with(b"HTTP/1.1 200"));
+        }
+        let _ = stop_tx.send(());
+        server.await.unwrap().unwrap();
     }
 
     #[cfg(unix)]

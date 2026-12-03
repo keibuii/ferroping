@@ -19,6 +19,9 @@
 //! - A `Semaphore` caps open connections; a permit lives as long as its
 //!   connection task.
 //! - `tokio::sync::watch` as a broadcast "please stop" signal shared by tasks.
+//!
+//! The optional HTTP → HTTPS redirect listener (`Redirect`) runs on the same
+//! accept loop, with its own connection permits.
 
 use std::future::Future;
 use std::io;
@@ -29,8 +32,8 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use axum::Router;
-use axum::extract::{ConnectInfo, Request};
-use axum::http::{StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -98,10 +101,45 @@ impl ListenMode {
     }
 }
 
+/// The plain-HTTP listener that sends every request to HTTPS
+/// (`http_redirect_listen`).
+#[derive(Debug, Clone)]
+pub struct Redirect {
+    pub addr: SocketAddr,
+    /// `https://host[:port]` from `base_url`, without a trailing slash.
+    pub to: String,
+}
+
+impl Redirect {
+    /// Clients are sent to `base_url`'s host and port. The request's `Host`
+    /// header is never used: a client could set it to anything, and the
+    /// redirect would then point wherever it chose.
+    pub fn new(addr: SocketAddr, base_url: &str) -> anyhow::Result<Redirect> {
+        let rest = base_url
+            .get(..8)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
+            .map(|_| &base_url[8..])
+            .with_context(|| {
+                format!("http_redirect_listen needs an https:// base_url to redirect to, not {base_url:?}")
+            })?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        // Drop any `user:pass@`: it does not belong in a redirect.
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        if host_port.is_empty() {
+            bail!("base_url {base_url:?} has no host to redirect to");
+        }
+        Ok(Redirect {
+            addr,
+            to: format!("https://{host_port}"),
+        })
+    }
+}
+
 /// Serve `router` until `shutdown` completes, then finish in-flight requests.
 ///
 /// `redirect`, when set, also runs a plain-HTTP listener that answers every
-/// request with a 308 redirect to the same path on `https://`.
+/// request with a 308 redirect to the same path on `https://`. It is bound
+/// before anything else, so a port conflict is a startup error.
 ///
 /// At most `max_connections` connections are open at once; past that, new
 /// clients wait in the kernel's accept queue.
@@ -111,11 +149,24 @@ impl ListenMode {
 pub async fn serve(
     router: Router,
     mode: ListenMode,
-    redirect: Option<SocketAddr>,
+    redirect: Option<Redirect>,
     max_connections: usize,
     shutdown: impl Future<Output = ()> + Send + 'static,
     on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
+    // Bind here, not inside the spawned task: there a bind error would only
+    // end that task, and nobody would notice that port 80 never answers.
+    let redirect_listener = match redirect {
+        Some(r) => {
+            let listener = tokio::net::TcpListener::bind(r.addr)
+                .await
+                .with_context(|| format!("binding redirect listener {}", r.addr))?;
+            tracing::info!(addr = %r.addr, to = %r.to, "listening (http → https redirect)");
+            Some((listener, r.to))
+        }
+        None => None,
+    };
+
     // Fan the single shutdown future out to every listener.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
@@ -123,7 +174,20 @@ pub async fn serve(
         let _ = stop_tx.send(true);
     });
 
-    let redirect_task = redirect.map(|addr| tokio::spawn(serve_redirect(addr, stop_rx.clone())));
+    // The redirect listener uses the same accept loop as the main one, so it
+    // gets the same header timeout and connection cap (with its own permits).
+    let redirect_task = redirect_listener.map(|(listener, to)| {
+        let app = Router::new()
+            .fallback(redirect_to_https)
+            .with_state(Arc::<str>::from(to));
+        tokio::spawn(serve_listener(
+            listener,
+            app,
+            stop_rx.clone(),
+            max_connections,
+            |io, _| async { Some((io, false)) },
+        ))
+    });
 
     let result = match mode {
         ListenMode::Tcp(addr) => {
@@ -175,7 +239,8 @@ async fn stopped(mut rx: tokio::sync::watch::Receiver<bool>) {
 /// connection is closed. Without it, a client that opens connections and then
 /// sends nothing ("slowloris") holds each one, and its file descriptor, forever.
 /// (Shorter in unit tests, which wait for it in real time.)
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+pub(crate) const HEADER_READ_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long to wait for in-flight requests on shutdown. Bounded so a stuck
 /// client cannot delay the writer's final flush until the process is killed.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -380,51 +445,16 @@ async fn serve_unix(
     bail!("unix sockets are not supported on this platform")
 }
 
-/// Plain-HTTP listener that sends everyone to HTTPS.
-async fn serve_redirect(
-    addr: SocketAddr,
-    stop: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding redirect listener {addr}"))?;
-    tracing::info!(%addr, "listening (http → https redirect)");
-    let app = Router::new().fallback(redirect_to_https);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(stopped(stop))
-        .await?;
-    Ok(())
-}
-
-async fn redirect_to_https(req: Request) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(strip_port);
-    let Some(host) = host.filter(|h| !h.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, "missing Host header").into_response();
-    };
-    let path = req
-        .uri()
-        .path_and_query()
-        .map(|p| p.as_str())
-        .unwrap_or("/");
-    match format!("https://{host}{path}").parse::<Uri>() {
-        Ok(uri) => (
+/// Answer with a 308 to the same path and query on the HTTPS origin `to`.
+async fn redirect_to_https(State(to): State<Arc<str>>, uri: Uri) -> Response {
+    let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    match HeaderValue::try_from(format!("{to}{path}")) {
+        Ok(location) => (
             StatusCode::PERMANENT_REDIRECT,
-            [(header::LOCATION, uri.to_string())],
+            [(header::LOCATION, location)],
         )
             .into_response(),
-        Err(_) => (StatusCode::BAD_REQUEST, "bad Host header").into_response(),
-    }
-}
-
-/// `example.com:80` → `example.com`; `[::1]:80` → `[::1]`.
-fn strip_port(host: &str) -> &str {
-    match host.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !h.ends_with(':') => h,
-        _ => host,
+        Err(_) => (StatusCode::BAD_REQUEST, "bad request target").into_response(),
     }
 }
 
@@ -654,11 +684,37 @@ mod tests {
         assert!(begun.elapsed() >= DRAIN_TIMEOUT);
     }
 
-    #[test]
-    fn strip_port_variants() {
-        assert_eq!(strip_port("example.com"), "example.com");
-        assert_eq!(strip_port("example.com:80"), "example.com");
-        assert_eq!(strip_port("[::1]:80"), "[::1]");
-        assert_eq!(strip_port("[::1]"), "[::1]");
+    /// The redirect listener runs on the shared accept loop, so an idle
+    /// client is dropped there too.
+    #[tokio::test]
+    async fn redirect_listener_drops_idle_connections() {
+        let redirect = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let main = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let r = Redirect::new(redirect, "https://ping.example.com").unwrap();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(serve(
+            hello(),
+            ListenMode::Tcp(main),
+            Some(r),
+            10,
+            async {
+                let _ = rx.await;
+            },
+            || {},
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut idle = TcpStream::connect(redirect).await.unwrap();
+        let mut buf = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), idle.read_to_end(&mut buf)).await;
+        assert!(
+            read.is_ok(),
+            "the redirect listener kept an idle connection open"
+        );
     }
 }

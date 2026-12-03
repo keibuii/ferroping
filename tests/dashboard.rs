@@ -448,6 +448,18 @@ async fn logout_revokes_other_sessions() {
     assert!(redirects_to_login(&app, &b).await, "other session revoked");
 }
 
+/// Logout needs a session: an anonymous client (curl sends no Origin, so it
+/// passes the same-origin check) must not be able to revoke every session.
+#[tokio::test]
+async fn anonymous_logout_revokes_nothing() {
+    let app = TestApp::spawn(|_| {}).await;
+    let a = login(&app).await;
+    let res = app.client.post(app.url("/logout")).send().await.unwrap();
+    assert_eq!(res.status(), 303);
+    assert_eq!(res.headers()["location"], "/login");
+    assert!(!redirects_to_login(&app, &a).await, "session survived");
+}
+
 #[tokio::test]
 async fn logout_revocation_survives_restart() {
     let app = TestApp::spawn(|_| {}).await;

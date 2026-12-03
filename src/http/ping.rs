@@ -141,9 +141,10 @@ async fn handle(
     };
 
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
+    // Bounded in size and in time (a stalled body gets a 408).
+    let bytes = match crate::http::read_body(body, MAX_REQUEST_BODY).await {
         Ok(b) => b,
-        Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "payload too large").into_response(),
+        Err(res) => return res,
     };
     let peer = parts
         .extensions

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ferroping::app;
 use ferroping::clock::SystemClock;
-use ferroping::server::{ListenMode, serve};
+use ferroping::server::{ListenMode, Redirect, serve};
 use tokio::sync::oneshot;
 
 fn free_addr() -> SocketAddr {
@@ -17,7 +17,7 @@ fn free_addr() -> SocketAddr {
 
 async fn start(
     mode: ListenMode,
-    redirect: Option<SocketAddr>,
+    redirect: Option<Redirect>,
 ) -> (tempfile::TempDir, oneshot::Sender<()>, uuid::Uuid) {
     ferroping::install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
@@ -181,14 +181,16 @@ async fn tls_files_serve_ping() {
 async fn redirect_listener_returns_308() {
     let addr = free_addr();
     let redirect = free_addr();
-    let (_d, _stop, _id) = start(ListenMode::Tcp(addr), Some(redirect)).await;
+    let target = Redirect::new(redirect, "https://ping.example.com/").unwrap();
+    let (_d, _stop, _id) = start(ListenMode::Tcp(addr), Some(target)).await;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
+    // The Location comes from base_url, never from the client's Host header.
     let res = client
         .get(format!("http://{redirect}/ping/abc?x=1"))
-        .header("Host", "ping.example.com")
+        .header("Host", "evil.example")
         .send()
         .await
         .unwrap();
@@ -197,4 +199,40 @@ async fn redirect_listener_returns_308() {
         res.headers()["location"],
         "https://ping.example.com/ping/abc?x=1"
     );
+}
+
+/// A port conflict on the redirect listener stops startup with an error
+/// instead of being lost in a background task.
+#[tokio::test]
+async fn redirect_bind_failure_is_an_error() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect = Redirect::new(taken.local_addr().unwrap(), "https://ping.example.com").unwrap();
+    let err = serve(
+        axum::Router::new(),
+        ListenMode::Tcp(free_addr()),
+        Some(redirect),
+        100,
+        std::future::pending::<()>(),
+        || {},
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("redirect"), "{err}");
+}
+
+#[test]
+fn redirect_target_comes_from_base_url() {
+    let a = free_addr();
+    let to = |base: &str| Redirect::new(a, base).map(|r| r.to);
+    assert_eq!(
+        to("https://ping.example.com").unwrap(),
+        "https://ping.example.com"
+    );
+    assert_eq!(
+        to("https://Ping.Example.com:8443/x/").unwrap(),
+        "https://Ping.Example.com:8443"
+    );
+    assert_eq!(to("https://u:p@[::1]:8443").unwrap(), "https://[::1]:8443");
+    assert!(to("http://ping.example.com").is_err(), "must be https");
+    assert!(to("https:///path").is_err(), "no host");
 }

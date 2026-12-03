@@ -12,6 +12,9 @@
 //! - Composing a `Router` from parts with `merge`, and a shared `State` set once
 //!   with `with_state`.
 //! - Middleware as a function (`map_response`) layered over the whole router.
+//! - Polling a future by hand once (`std::future::poll_fn`) before deciding to
+//!   wrap it in a timer: `read_body` only arms a timeout when the body is not
+//!   already complete.
 
 pub mod api;
 pub mod client_ip;
@@ -21,9 +24,52 @@ pub mod ops;
 pub mod ping;
 pub mod rate_limit;
 
+use std::future::Future;
+use std::task::Poll;
+use std::time::Duration;
+
 use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use crate::app::AppState;
+
+/// How long a client may take to send a request body once its headers are in.
+/// The same budget as for the headers: hyper's header timeout ends when the
+/// headers arrive, so without this a client could send headers, then trickle
+/// (or never send) the body and hold a connection slot forever.
+pub(crate) const BODY_READ_TIMEOUT: Duration = crate::server::HEADER_READ_TIMEOUT;
+
+/// Read a request body of at most `limit` bytes within [`BODY_READ_TIMEOUT`].
+///
+/// Used for the bodies read before any authentication: the ping body and the
+/// `/login` form. Errors are ready-made responses: `413` when too large (or
+/// unreadable), `408` with `Connection: close` when too slow.
+///
+/// The read is polled once first. A body that is empty or already complete
+/// (most pings) finishes there, so the hot path arms no timer for it.
+pub(crate) async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
+    let mut read = std::pin::pin!(axum::body::to_bytes(body, limit));
+    let first = std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await;
+    let result = match first {
+        Poll::Ready(r) => r,
+        Poll::Pending => match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+            Ok(r) => r,
+            Err(_) => {
+                return Err((
+                    StatusCode::REQUEST_TIMEOUT,
+                    // The rest of the body may still arrive; do not try to
+                    // read it as the next request.
+                    [(header::CONNECTION, "close")],
+                    "request body timeout",
+                )
+                    .into_response());
+            }
+        },
+    };
+    result.map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "payload too large").into_response())
+}
 
 /// All routes of the application.
 pub fn router(state: AppState) -> Router {
