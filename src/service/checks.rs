@@ -4,6 +4,8 @@
 //! A check has two UUIDs. `id` is public: the server picks it, and it names the
 //! check in URLs and alerts. `ping_key` is the secret in the ping URL; a client
 //! may choose it (to keep a Healthchecks ping URL working) but never the id.
+//! The two sets never overlap: a chosen key equal to any check's `id` or
+//! `ping_key` is a conflict, and a generated one is redrawn on a clash.
 //!
 //! Every change holds `state.config_lock` from its first read to its last
 //! write, so the database and the in-memory registry never disagree about a
@@ -128,13 +130,27 @@ pub async fn create_check(state: &AppState, input: NewCheck) -> Result<Check, Se
     // Held until the registry insert, so two creates with the same key cannot
     // both pass the check below.
     let _config = state.config_lock.lock().await;
-    // A fresh v4 UUID per check: 122 random bits, so it never repeats an id
-    // that was used (and deleted) before.
-    let id = Uuid::new_v4();
-    let ping_key = input.ping_key.unwrap_or_else(Uuid::new_v4);
-    if state.registry.id_for_ping_key(&ping_key).is_some() {
+    // The ids and the ping keys are one disjoint set of UUIDs: a public id
+    // (fine to log and share) must never also be somebody's secret key. A key
+    // chosen by the client is rejected when it equals any check's id or key.
+    if let Some(k) = &input.ping_key
+        && (state.registry.id_for_ping_key(k).is_some() || state.registry.contains(k))
+    {
         return Err(ping_key_taken());
     }
+    // A fresh v4 UUID has 122 random bits, so a clash is astronomically
+    // unlikely; the loops make it impossible rather than improbable. They are
+    // race-free because `config_lock` is held until the registry insert.
+    let in_use =
+        |u: &Uuid| state.registry.contains(u) || state.registry.id_for_ping_key(u).is_some();
+    let id = std::iter::repeat_with(Uuid::new_v4)
+        .find(|u| !in_use(u) && input.ping_key.as_ref() != Some(u))
+        .expect("repeat_with never ends");
+    let ping_key = input.ping_key.unwrap_or_else(|| {
+        std::iter::repeat_with(Uuid::new_v4)
+            .find(|u| !in_use(u) && *u != id)
+            .expect("repeat_with never ends")
+    });
     let schedule = match input.schedule {
         Some(s) => s.into_schedule(state.clock.now())?,
         None => schedule::period_secs(DEFAULT_PERIOD_SECS),
@@ -165,7 +181,7 @@ pub async fn create_check(state: &AppState, input: NewCheck) -> Result<Check, Se
 
 /// The key itself is a secret, so the message does not repeat it.
 fn ping_key_taken() -> ServiceError {
-    ServiceError::Conflict("a check with this ping_key already exists".into())
+    ServiceError::Conflict("a check with this ping_key or id already exists".into())
 }
 
 /// Update configuration fields; runtime state is untouched.

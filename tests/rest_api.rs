@@ -183,6 +183,24 @@ async fn create_with_existing_ping_key_keeps_it_and_duplicate_is_409() {
     assert_eq!(codes, [201, 409], "{a:?} {b:?}");
 }
 
+/// The ping URL and the public id must never name the same UUID, or a leaked
+/// id could be mistaken for (or become) a secret key: the two sets are disjoint.
+#[tokio::test]
+async fn create_with_ping_key_equal_to_another_checks_id_is_409() {
+    let app = TestApp::spawn(|_| {}).await;
+    let other = create(&app, json!({"name": "other"})).await;
+    let other_id = other["id"].as_str().unwrap();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/checks",
+        Some(json!({"ping_key": other_id, "name": "clash"})),
+    )
+    .await;
+    assert_eq!(s, 409, "{v}");
+    assert_eq!(v["code"], "conflict");
+}
+
 #[tokio::test]
 async fn create_rejects_client_supplied_id() {
     let app = TestApp::spawn(|_| {}).await;
