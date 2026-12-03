@@ -190,3 +190,8 @@ required: the `scratch` Docker image has no `/tmp`, and without it SQLite fails 
   webhook JSON carries `"version"` (`notify::WEBHOOK_VERSION`). `/ping/…` stays
   unversioned for Healthchecks compatibility. See "API versioning" in the README.
 - **Commits** follow Conventional Commits (`feat:`, `fix:`, `perf:`, `docs:`, `bench:`, …).
+- **Pull requests are squash-merged** (`gh pr merge --squash`); the repository allows
+  no other method. The PR title becomes the commit title on `main`, with ` (#N)`
+  appended, so write the title as a Conventional Commit. The PR's commit messages
+  become the body (their `Co-Authored-By` lines are kept). Put changes that should
+  stay separate commits on `main` into separate PRs.
