@@ -13,7 +13,7 @@ and `bench/RESULTS.md`, then verify the claims against the code in `src/`.
 ## What to check
 
 - **Does the code match the documented design?** Hot path (`http/ping.rs`), `Registry`
-  (`state.rs`), single writer (`writer.rs`), scheduler, dispatcher, retention,
+  (`domain/state.rs`), single writer (`tasks/writer.rs`), scheduler, dispatcher, retention,
   `pings_new` / `pings_main` split and the `pings` view. Note every place where docs
   and code disagree.
 - **Consistency.** Status is authoritative in memory, the DB is the durable copy. What

@@ -20,7 +20,7 @@ and `CHANGELOG.md` first.
   `rust-toolchain.toml` vs dependency requirements, tag/version check, multi-arch,
   checksums / SBOM / provenance / signing (cosign), what happens on a partial release
   failure.
-- **Configuration.** `config.rs` + `examples/ferroping.toml`: safe defaults, env
+- **Configuration.** `common/config.rs` + `examples/ferroping.toml`: safe defaults, env
   override naming, required secrets, validation at startup with clear errors,
   docs vs code (every field in both READMEs).
 - **Deployment examples.** `examples/` (systemd unit hardening options, docker-compose

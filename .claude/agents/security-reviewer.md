@@ -26,7 +26,7 @@ to learn the threat model and the stated guarantees.
   limits, TLS verification.
 - **DoS / resource limits.** Request body limits on ping/API, header/URL sizes, slowloris
   on the hand-written TLS accept loop, unbounded maps/queues, regex/cron parsing cost,
-  per-IP limits. `client_ip.rs`: is `X-Forwarded-For` trusted only from configured proxies?
+  per-IP limits. `http/client_ip.rs`: is `X-Forwarded-For` trusted only from configured proxies?
 - **TLS / ACME.** Cipher/protocol config, cert file permissions, ACME cache location.
 - **Supply chain.** `Cargo.toml` features, `cargo audit`-style concerns (run
   `cargo audit` only if it is installed), vendored `static/htmx.min.js` version,
