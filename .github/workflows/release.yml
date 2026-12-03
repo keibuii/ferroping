@@ -87,12 +87,40 @@ jobs:
           name: dist-${{ matrix.arch }}
           path: dist/
 
+  # Run each binary the way a user first would, in busybox: no CA certificates,
+  # no libc. Nothing is published (checksums, image, Release) unless both pass.
+  # This catches a binary that will not start, as v0.1.0 did on such a host.
+  smoke:
+    name: Smoke-test ${{ matrix.arch }}
+    needs: binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist
+      # The runner is amd64; QEMU runs the arm64 binary.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: matrix.arch == 'arm64'
+        with:
+          platforms: arm64
+      - name: Smoke test
+        run: |
+          chmod +x dist/${{ matrix.arch }}/ferroping
+          .github/scripts/smoke-test.sh dist/${{ matrix.arch }}/ferroping linux/${{ matrix.arch }} "${GITHUB_REF_NAME#v}"
+
   # One SHA256SUMS file for all tarballs, plus a signed provenance attestation
   # (who built them, from which commit), so users can verify a download with
   # `gh attestation verify`.
   checksums:
     name: Checksums and attestation
-    needs: binaries
+    needs: [binaries, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -125,7 +153,7 @@ jobs:
 
   image:
     name: Container image
-    needs: binaries
+    needs: [binaries, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
