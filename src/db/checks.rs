@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use super::{DbError, DbResult, SqlitePool, opt_ts, parse_enum, parse_ts, parse_uuid, ts};
 use crate::model::{ChannelId, Check, CheckId, Schedule};
-use crate::schedule::compile_cron;
+use crate::schedule::{MAX_SECS, compile_cron};
 
 /// Columns derived from a `Schedule`: (kind, period_secs, cron_expr, timezone).
 fn schedule_columns(s: &Schedule) -> (&'static str, Option<i64>, Option<String>, String) {
@@ -38,7 +38,7 @@ fn schedule_from(
 ) -> DbResult<Schedule> {
     match (kind, period, cron) {
         ("period", Some(p), _) => Ok(Schedule::Period {
-            period: Duration::seconds(p),
+            period: stored_secs("period_secs", p, 1)?,
         }),
         ("cron", _, Some(expr)) => {
             // Syntax and timezone only: a stored schedule that cannot fire
@@ -47,6 +47,21 @@ fn schedule_from(
         }
         _ => Err(DbError::Corrupt(format!("schedule kind {kind}"))),
     }
+}
+
+/// A stored number of seconds as a `Duration`, if it lies in `min..=MAX_SECS`.
+///
+/// The API never stores anything else, but a row edited by hand could:
+/// `Duration::seconds` panics past about ±292 billion years, and the
+/// scheduler's `last_ping + period` would overflow long before that. Such a
+/// row becomes unreadable instead of panicking the startup load.
+fn stored_secs(column: &str, secs: i64, min: i64) -> DbResult<Duration> {
+    if !(min..=MAX_SECS).contains(&secs) {
+        return Err(DbError::Corrupt(format!(
+            "{column} {secs} is outside {min}..={MAX_SECS}"
+        )));
+    }
+    Duration::try_seconds(secs).ok_or_else(|| DbError::Corrupt(format!("{column} {secs}")))
 }
 
 fn tags_to_text(tags: &[String]) -> String {
@@ -200,7 +215,8 @@ impl Row {
                 self.cron_expr,
                 &self.timezone,
             )?,
-            grace: Duration::seconds(self.grace_secs),
+            // 0 is below the API's minimum but harmless, and tests use it.
+            grace: stored_secs("grace_secs", self.grace_secs, 0)?,
             status: parse_enum(&self.status)?,
             last_ping_at: opt_ts(self.last_ping_at)?,
             last_start_at: opt_ts(self.last_start_at)?,
@@ -233,10 +249,16 @@ pub async fn load_all(pool: &SqlitePool) -> DbResult<LoadedChecks> {
         .fetch_all(pool)
         .await?
     {
-        links
-            .entry(l.check_id)
-            .or_default()
-            .push(parse_uuid(&l.channel_id)?);
+        // One bad link loses that link, not the whole startup.
+        match parse_uuid(&l.channel_id) {
+            Ok(ch) => links.entry(l.check_id).or_default().push(ch),
+            Err(e) => tracing::warn!(
+                check = %l.check_id,
+                channel = %l.channel_id,
+                error = %e,
+                "skipping an unreadable check-channel link"
+            ),
+        }
     }
     let rows = sqlx::query_as!(Row, "SELECT id, ping_key, name, description, tags, schedule_kind, period_secs, cron_expr, timezone, grace_secs, status, last_ping_at, last_start_at, last_start_rid, last_duration_ms, n_pings, created_at, updated_at FROM checks")
         .fetch_all(pool)

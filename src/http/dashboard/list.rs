@@ -6,6 +6,7 @@
 //! - Closures that capture nothing (`cursor_qs`) used as small local helpers.
 //! - `?` with `map_err` to turn a parse error into the service's error type.
 
+use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Deserialize;
@@ -20,6 +21,16 @@ use crate::service::ServiceError;
 use crate::service::checks::list_page;
 use crate::state::ListFilter;
 use askama::Template;
+
+/// A query string that does not parse (say `?q=a&q=b`) shows the dashboard's
+/// error page instead of axum's plain-text 400.
+fn query_params(
+    params: Result<Query<ListParams>, QueryRejection>,
+) -> Result<ListParams, DashboardError> {
+    params
+        .map(|Query(p)| p)
+        .map_err(|e| ServiceError::Invalid(e.body_text()).into())
+}
 
 /// Rows per page of the check list.
 const DASHBOARD_PAGE: usize = 100;
@@ -172,9 +183,9 @@ struct ChecksTable {
 pub(super) async fn index(
     _s: Session,
     State(state): State<AppState>,
-    Query(params): Query<ListParams>,
+    params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Response, DashboardError> {
-    let list = list_view(&state, params)?;
+    let list = list_view(&state, query_params(params)?)?;
     let counts = state
         .registry
         .count_by_status()
@@ -195,8 +206,8 @@ pub(super) async fn index(
 pub(super) async fn checks_partial(
     _s: Session,
     State(state): State<AppState>,
-    Query(params): Query<ListParams>,
+    params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Response, DashboardError> {
-    let list = list_view(&state, params)?;
+    let list = list_view(&state, query_params(params)?)?;
     Ok(render(&ChecksTable { list }))
 }

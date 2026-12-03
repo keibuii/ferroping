@@ -393,7 +393,16 @@ pub fn spawn_dispatcher(d: Dispatcher, wake: Arc<Notify>, clock: Arc<dyn Clock>)
                 Ok(_) => {}
                 Err(e) => tracing::error!(error = %e, "dispatcher database error"),
             }
-            let next = d.next_wake(now).await.ok().flatten();
+            // On a database error, log it and sleep the idle maximum: the
+            // next loop (or a writer wake-up) tries again.
+            let next = d
+                .next_wake(now)
+                .await
+                .inspect_err(
+                    |e| tracing::warn!(error = %e, "dispatcher: reading the next due time failed"),
+                )
+                .ok()
+                .flatten();
             let sleep = next
                 .map(|t| (t - clock.now()).to_std().unwrap_or_default())
                 .unwrap_or(MAX_IDLE)

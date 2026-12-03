@@ -795,3 +795,16 @@ async fn unknown_check_is_an_html_404() {
         assert!(ct.starts_with("text/html"), "content type was {ct}");
     }
 }
+
+/// A query string the list cannot parse (here a repeated field) gets the
+/// dashboard's HTML error page, not axum's plain-text rejection.
+#[tokio::test]
+async fn bad_list_query_is_an_html_error() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    for path in ["/?q=a&q=b", "/partials/checks?q=a&q=b"] {
+        let (status, body) = get(&app, path, &cookie).await;
+        assert_eq!(status, 400, "{path}");
+        assert!(body.contains("Back to the checks"), "{path}: {body}");
+    }
+}

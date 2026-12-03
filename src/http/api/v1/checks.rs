@@ -331,8 +331,9 @@ struct Limit {
 async fn pings(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Query(q): Query<Limit>,
+    query: Result<Query<Limit>, QueryRejection>,
 ) -> Result<Json<Vec<PingView>>, ApiError> {
+    let Query(q) = query.map_err(|e| ApiError::InvalidInput(e.body_text()))?;
     let id = parse_id(&id)?;
     if !state.registry.contains(&id) {
         return Err(ApiError::NotFound);
@@ -345,8 +346,9 @@ async fn pings(
 async fn flips(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Query(q): Query<Limit>,
+    query: Result<Query<Limit>, QueryRejection>,
 ) -> Result<Json<Vec<FlipView>>, ApiError> {
+    let Query(q) = query.map_err(|e| ApiError::InvalidInput(e.body_text()))?;
     let id = parse_id(&id)?;
     if !state.registry.contains(&id) {
         return Err(ApiError::NotFound);

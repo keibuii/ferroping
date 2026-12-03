@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE checks SET period_secs = ?, grace_secs = ? WHERE id = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "4090fc7c54d6c163291e7d4676af3d0027576558747999fe5da5913a6d93bae5"
+}

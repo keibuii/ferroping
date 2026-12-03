@@ -621,6 +621,76 @@ async fn load_all_skips_unreadable_rows() {
     assert_eq!(loaded.unreadable[0].0, bad_id);
 }
 
+/// Values no API accepts, written by hand or by a bad restore, must not panic
+/// the startup load (chrono panics on a `Duration` it cannot hold, and the
+/// scheduler's `after + period` would overflow): such rows are unreadable.
+/// A link to a channel id that is not a UUID is skipped, not fatal.
+#[tokio::test]
+async fn load_all_survives_out_of_range_rows_and_bad_links() {
+    let (pool, _d) = test_pool().await;
+    let mk = |name: &str| {
+        Check::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            name,
+            period_secs(300),
+            Duration::seconds(60),
+            t0(),
+        )
+    };
+    let good = mk("good");
+    checks::insert(&pool, &good).await.unwrap();
+    let mut bad_ids = Vec::new();
+    for (period, grace) in [
+        (i64::MAX, 60),
+        (0, 60),
+        (-5, 60),
+        (300, i64::MAX),
+        (300, -1),
+    ] {
+        let c = mk("bad");
+        checks::insert(&pool, &c).await.unwrap();
+        let id = c.id.to_string();
+        sqlx::query!(
+            "UPDATE checks SET period_secs = ?, grace_secs = ? WHERE id = ?",
+            period,
+            grace,
+            id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        bad_ids.push(id);
+    }
+    // A corrupt link: the foreign key is switched off on this one connection
+    // so the row can exist at all.
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let good_id = good.id.to_string();
+    sqlx::query!(
+        "INSERT INTO check_channels (check_id, channel_id) VALUES (?, 'not-a-uuid')",
+        good_id
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let loaded = checks::load_all(&pool).await.unwrap();
+    assert_eq!(loaded.checks, vec![good]);
+    let mut unreadable: Vec<String> = loaded.unreadable.into_iter().map(|(id, _)| id).collect();
+    unreadable.sort();
+    bad_ids.sort();
+    assert_eq!(unreadable, bad_ids);
+}
+
 /// SHA-256 of `migrations/0001_init.sql` as released. Update only before v0.1.0 is
 /// tagged; after that, never.
 const MIGRATION_0001_SHA256: &str =

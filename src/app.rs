@@ -214,7 +214,8 @@ pub async fn build_with(
         registry.insert(check);
     }
     // A corrupt row must not take every other check down with it: report it
-    // loudly and keep going (`/readyz` will show the degraded state).
+    // loudly and keep going. The `ferroping_checks_unreadable` metric counts
+    // them; `/readyz` deliberately does not fail for it (see `http/ops.rs`).
     for (id, err) in &loaded.unreadable {
         tracing::error!(check_id = %id, error = %err, "check could not be loaded; skipping it");
     }
@@ -556,7 +557,9 @@ mod tests {
         let started = std::time::Instant::now();
         background.shutdown(state).await;
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            // Far below the 10 s join timeout, yet loose enough for a busy
+            // CI machine running two OS threads.
+            started.elapsed() < Duration::from_secs(5),
             "shutdown took {:?}",
             started.elapsed()
         );

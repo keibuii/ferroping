@@ -784,3 +784,28 @@ async fn filter_by_status_and_tag() {
         );
     }
 }
+
+/// A bad `?limit=` on the history endpoints is a v1 JSON error, like every
+/// other bad input, not axum's plain-text rejection.
+#[tokio::test]
+async fn bad_history_limit_is_a_json_error() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = create(&app, json!({"name": "c"})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for what in ["pings", "flips"] {
+        let (s, v) = api(
+            &app,
+            reqwest::Method::GET,
+            &format!("/checks/{id}/{what}?limit=abc"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (400, Some("invalid_input")),
+            "{what}: {v}"
+        );
+    }
+}

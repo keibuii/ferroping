@@ -37,7 +37,12 @@ use tracing_subscriber::EnvFilter;
 /// Install structured logging. `RUST_LOG` controls the level (default `info`).
 pub fn init_tracing(format: LogFormat) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    // Colour codes only on a terminal: under systemd or Docker, stdout is a
+    // pipe and the escape sequences would end up as noise in journald/logs.
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(ansi);
     // `try_init` so calling twice (e.g. in tests) is harmless.
     let _ = match format {
         LogFormat::Pretty => builder.try_init(),
