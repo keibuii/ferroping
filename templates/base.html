@@ -4,7 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}ferroping{% endblock %}</title>
+  <!-- The .ico first: browsers that understand the SVG prefer it, the others keep the .ico. -->
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/static/app.css">
   <!-- The CSP forbids inline styles, which htmx would inject for its indicators
        (app.css has the same rules), and eval, which htmx needs only for `js:` filters. -->
