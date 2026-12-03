@@ -4,6 +4,21 @@
 #   bench/run.sh            # all scenarios
 #   bench/run.sh plain      # one of: plain tls caddy
 #
+# Every invocation starts from a fresh, empty data volume and creates CHECKS
+# checks (an old volume or ids.txt could come from an older schema or ping URL).
+# The scenarios of one invocation then share that volume.
+#
+#   RETENTION_INTERVAL=60   retention_interval_secs for the measured runs, with
+#                           retention passes logged at debug level
+#   PREFILL=1               before the scenarios, warm up with pings until the DB
+#                           holds PREFILL_PINGS (default 120) pings per check, with
+#                           retention off, so the first measured pass has real work
+#   SAMPLE_SECS=2           sample /metrics every N seconds during each run into
+#                           bench/out/<scenario>.samples (for saved/s over time)
+#   SHUFFLE=1               ping the checks in random order instead of creation
+#                           order (round-robin then touches scattered `checks` pages)
+#   METRICS_TOKEN=...       sets metrics_token and scrapes /metrics with it
+#
 # Layout: ferroping (and Caddy, in the caddy scenario) are pinned to CPU 0;
 # the load generator is pinned to CPU 1, so it does not steal ferroping's CPU.
 # Needs a Docker host with at least 2 CPUs. Raw output goes to bench/out/.
@@ -23,10 +38,18 @@ mkdir -p "$OUT"
 SCENARIOS=${*:-plain tls caddy}
 MURL=http://fpb-ferroping:8000  # where ferroping's own /metrics is, per scenario
 CADDY_IMAGE=${CADDY_IMAGE:-caddy:2}
+RETENTION_INTERVAL=${RETENTION_INTERVAL:-}
+PREFILL=${PREFILL:-0}
+PREFILL_PINGS=${PREFILL_PINGS:-120}
+SAMPLE_SECS=${SAMPLE_SECS:-0}
+SHUFFLE=${SHUFFLE:-0}
+METRICS_TOKEN=${METRICS_TOKEN:-}
+VOLUME=fpbench-data
 
 log() { printf '\n== %s\n' "$*" >&2; }
 # Graceful stop: ferroping drains its write queue and checkpoints the WAL.
 cleanup() {
+  docker rm -f fpb-sampler >/dev/null 2>&1 || true
   docker stop -t 30 fpb-ferroping fpb-caddy >/dev/null 2>&1 || true
   docker rm -f fpb-ferroping fpb-caddy >/dev/null 2>&1 || true
 }
@@ -36,6 +59,19 @@ log "building images"
 docker build -q -t ferroping:bench . >/dev/null
 docker build -q -t ferroping-loadgen:bench bench/loadgen >/dev/null
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
+
+# What was measured: the commit and the exact images, for RESULTS.md.
+{
+  echo "date        $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "commit      $(git rev-parse HEAD)"
+  echo "uncommitted $(git status --porcelain --untracked-files=no | awk '{print $2}' | tr '\n' ' ')"
+  echo "ferroping   $(docker image inspect --format '{{.Id}}' ferroping:bench)"
+  echo "loadgen     $(docker image inspect --format '{{.Id}}' ferroping-loadgen:bench)"
+  echo "settings    CHECKS=$CHECKS CONCURRENCY=$CONCURRENCY DURATION=$DURATION RATE=$RATE" \
+       "RETENTION_INTERVAL=${RETENTION_INTERVAL:-default} PREFILL=$PREFILL SAMPLE_SECS=$SAMPLE_SECS" \
+       "SHUFFLE=$SHUFFLE"
+} > "$OUT/meta.txt"
+cat "$OUT/meta.txt" >&2
 
 if [ ! -f "$OUT/cert.pem" ]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=fpb-ferroping" \
@@ -63,9 +99,9 @@ start_ferroping() { # healthz-url extra-docker-args...
   cleanup
   docker run -d --name fpb-ferroping --network "$NET" \
     --cpuset-cpus="$SERVER_CPU" --cpus=1 --memory="$MEMORY" \
-    -v fpbench-data:/data -v "$PWD/$OUT:/certs:ro" \
+    -v "$VOLUME":/data -v "$PWD/$OUT:/certs:ro" \
     -e FERROPING_API_KEY=bench -e FERROPING_BASE_URL=http://fpb-ferroping:8000 \
-    -e RUST_LOG=warn "$@" ferroping:bench >/dev/null
+    "${FP_ENV[@]}" "$@" ferroping:bench >/dev/null
   for _ in $(seq 1 100); do
     docker run --rm --network "$NET" --entrypoint wget ferroping-loadgen:bench \
       -qO- --no-check-certificate "$health" >/dev/null 2>&1 && return 0
@@ -74,11 +110,46 @@ start_ferroping() { # healthz-url extra-docker-args...
   docker logs fpb-ferroping; exit 1
 }
 
+# Settings for every measured ferroping container (the prefill sets its own).
+FP_ENV=(-e RUST_LOG=warn)
+if [ -n "$RETENTION_INTERVAL" ]; then
+  FP_ENV=(-e "FERROPING_RETENTION_INTERVAL_SECS=$RETENTION_INTERVAL"
+          -e "RUST_LOG=warn,ferroping::retention=debug")
+fi
+AUTH=()
+if [ -n "$METRICS_TOKEN" ]; then
+  FP_ENV+=(-e "FERROPING_METRICS_TOKEN=$METRICS_TOKEN")
+  AUTH=(--header "Authorization: Bearer $METRICS_TOKEN")
+fi
+
 # One counter from ferroping's /metrics.
 metric() {
   docker run --rm --network "$NET" --entrypoint wget ferroping-loadgen:bench \
-    -qO- --no-check-certificate "$MURL/metrics" | awk -v m="$1" '$1 == m {print $2}'
+    -qO- --no-check-certificate ${AUTH[@]+"${AUTH[@]}"} "$MURL/metrics" | awk -v m="$1" '$1 == m {print $2}'
 }
+
+# Background sampler, pinned to the load generator's CPU so it does not take
+# ferroping's. One line per sample: wall-clock seconds, VM uptime (sub-second),
+# writer events, writer batches, WAL bytes, staged pings.
+start_sampler() { # name
+  [ "$SAMPLE_SECS" != "0" ] || return 0
+  docker rm -f fpb-sampler >/dev/null 2>&1 || true
+  docker run -d --name fpb-sampler --network "$NET" --cpuset-cpus="$LOADGEN_CPU" \
+    -v "$PWD/$OUT:/out" --entrypoint sh ferroping-loadgen:bench -c '
+      echo "epoch uptime events batches wal_bytes staged" > "/out/$1.samples"
+      while :; do
+        m=$(wget -qO- --no-check-certificate ${3:+"$3"} "$2/metrics") || m=
+        read -r up _ < /proc/uptime
+        echo "$m" | awk -v e="$(date +%s)" -v u="$up" "
+          \$1==\"ferroping_writer_events_total\" {ev=\$2}
+          \$1==\"ferroping_writer_batches_total\" {b=\$2}
+          \$1==\"ferroping_db_wal_size_bytes\" {w=\$2}
+          \$1==\"ferroping_pings_staged\" {s=\$2}
+          END {print e, u, ev, b, w, s}" >> "/out/$1.samples"
+        sleep "$4"
+      done' sh "$1" "$MURL" "${METRICS_TOKEN:+--header=Authorization: Bearer $METRICS_TOKEN}" "$SAMPLE_SECS" >/dev/null
+}
+stop_sampler() { docker rm -f fpb-sampler >/dev/null 2>&1 || true; }
 
 # Process RSS (what the program itself holds) and cgroup memory (docker stats,
 # which also counts the kernel's cache of the SQLite file).
@@ -86,15 +157,35 @@ rss() { docker top "$1" -eo pid,rss | awk 'NR>1 {s+=$2} END {printf "%.1fMiB", s
 cgmem() { docker stats --no-stream --format '{{.MemUsage}}' "$1" | cut -d/ -f1 | tr -d ' '; }
 cpu() { docker stats --no-stream --format '{{.CPUPerc}}' "$1"; }
 
-# One-time: 100k checks in a volume shared by every scenario.
-# Recreate when the id list or the volume is missing, or the size changed.
-if [ ! -s "$OUT/ids.txt" ] || ! docker volume inspect fpbench-data >/dev/null 2>&1 \
-   || [ "$(wc -l < "$OUT/ids.txt")" -lt $((CHECKS - 1)) ] \
-   || [ "$(wc -l < "$OUT/ids.txt")" -gt "$CHECKS" ]; then
-  docker volume rm -f fpbench-data >/dev/null
+# A fresh volume and fresh checks on every invocation: a reused volume could hold
+# an older schema, and an old ids.txt older ping URLs (ids instead of ping keys).
+cleanup
+docker volume rm -f "$VOLUME" >/dev/null
+rm -f "$OUT/ids.txt"
+start_ferroping http://fpb-ferroping:8000/healthz
+log "creating $CHECKS checks"
+loadgen setup --base http://fpb-ferroping:8000 --api-key bench --count "$CHECKS" --out /out/ids.txt
+if [ "$SHUFFLE" = "1" ]; then
+  docker run --rm -v "$PWD/$OUT:/out" --entrypoint sh ferroping-loadgen:bench \
+    -c 'shuf /out/ids.txt > /out/ids.shuf && mv /out/ids.shuf /out/ids.txt'
+fi
+
+if [ "$PREFILL" = "1" ]; then
+  # Retention off during the warm-up, so every check ends with more pings than
+  # pings_kept_per_check (100). Round-robin spreads them evenly.
+  want=$((CHECKS * PREFILL_PINGS))
+  FP_SAVE=("${FP_ENV[@]}"); FP_ENV=(-e RUST_LOG=warn -e FERROPING_RETENTION_INTERVAL_SECS=86400)
   start_ferroping http://fpb-ferroping:8000/healthz
-  log "creating $CHECKS checks"
-  loadgen setup --base http://fpb-ferroping:8000 --api-key bench --count "$CHECKS" --out /out/ids.txt
+  FP_ENV=("${FP_SAVE[@]}")
+  log "prefill: $want pings"
+  while :; do
+    have=$(metric ferroping_writer_events_total)
+    [ "${have:-0}" -ge "$want" ] && break
+    loadgen run --base http://fpb-ferroping:8000 --ids /out/ids.txt --concurrency "$CONCURRENCY" \
+      --duration 30 --rate 0 > /dev/null
+  done
+  [ "$(metric ferroping_writer_errors_total)" = "0" ] || { echo "!! prefill: write errors" >&2; exit 1; }
+  log "prefill done: $(metric ferroping_writer_events_total) events saved"
 fi
 
 run_scenario() { # name base container-to-measure...
@@ -103,6 +194,7 @@ run_scenario() { # name base container-to-measure...
   local idle; idle=$(rss fpb-ferroping)
   local idle_cg; idle_cg=$(cgmem fpb-ferroping)
   local w0; w0=$(metric ferroping_writer_events_total)
+  start_sampler "$name"
   log "$name: load for ${DURATION}s at concurrency $CONCURRENCY rate ${RATE:-max} (idle RSS $idle)"
   loadgen run --base "$base" --ids /out/ids.txt --concurrency "$CONCURRENCY" \
     --duration "$DURATION" --rate "$RATE" --insecure > "$OUT/$name.txt" &
@@ -114,6 +206,7 @@ run_scenario() { # name base container-to-measure...
   local extra=""
   for c in "$@"; do extra="$extra $c-rss=$(rss "$c") $c-cpu=$(cpu "$c")"; done
   wait $pid
+  stop_sampler
   local w1; w1=$(metric ferroping_writer_events_total)
   local errors; errors=$(metric ferroping_writer_errors_total)
   {
@@ -127,8 +220,17 @@ run_scenario() { # name base container-to-measure...
     echo "load_cgroup   $load_cg"
     echo "load_cpu      $load_cpu"
     [ -n "$extra" ] && echo "extra        $extra"
+    if [ -s "$OUT/$name.samples" ]; then
+      # saved/s between consecutive samples: shows dips (e.g. retention passes).
+      awk 'NR == 1 { next } NR > 2 && $3 != "" && p != "" && $2 > t {
+             r = ($3 - p) / ($2 - t); if (n == 0 || r < lo) lo = r; if (r > hi) hi = r; n++ }
+           $3 != "" { p = $3; t = $2 }
+           END { if (n) printf "sampled       %d intervals, saved/s min %.0f max %.0f\n", n, lo, hi }' \
+        "$OUT/$name.samples"
+    fi
   } >> "$OUT/$name.txt"
   cat "$OUT/$name.txt"
+  docker logs fpb-ferroping > "$OUT/$name.log" 2>&1 || true
   if [ "${errors:-0}" != "0" ]; then
     echo "!! $name: $errors failed write batches — numbers above are not valid" >&2
     docker logs fpb-ferroping 2>&1 | grep -m3 ERROR >&2

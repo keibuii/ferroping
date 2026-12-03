@@ -142,6 +142,10 @@ said "ok". Three fixes followed:
   `fetch_max`, plus a clock read) so DOWN flips are held for one grace period. Accepted
   pings are unchanged. Not benchmarked yet; the final pre-release run covers it.
 
+These items and the three "not yet benchmarked" entries at the end of this file were
+measured together by the pre-release run: see
+"2026-12-03: pre-release run (hardened build)" below.
+
 ## Reproduce
 
 ```sh
@@ -152,6 +156,20 @@ CHECKS=10000 bench/run.sh plain      # fewer checks (recreates the data volume)
 
 The script needs Docker with at least 2 CPUs. `CONCURRENCY`, `DURATION`, `MEMORY`,
 `SERVER_CPU`, `LOADGEN_CPU` and `CADDY_IMAGE` can be overridden. Raw output goes to `bench/out/`.
+
+Every invocation starts from an empty data volume and fresh checks. `bench/out/meta.txt`
+records the commit, uncommitted files, both image ids and the settings. More variables:
+
+```sh
+PREFILL=1 DURATION=600 RETENTION_INTERVAL=60 CHECKS=10000 SAMPLE_SECS=2 bench/run.sh plain
+RATE=20000 SAMPLE_SECS=0.25 SHUFFLE=1 bench/run.sh plain
+```
+
+- `PREFILL=1` warms up (retention off) until the DB holds `PREFILL_PINGS` (120) pings per check.
+- `RETENTION_INTERVAL` sets `retention_interval_secs` and logs each pass.
+- `SAMPLE_SECS` samples `/metrics` into `bench/out/<scenario>.samples`.
+- `SHUFFLE=1` pings the checks in random order.
+- `METRICS_TOKEN` is passed to the server and used for scrapes.
 
 ## Tried and not kept
 
@@ -201,3 +219,154 @@ and the per-batch `PRAGMA synchronous` toggle stays on that connection. `merge_s
 on the same connection. `connect_tuned` sets `journal_size_limit = 64 MiB`; shutdown runs
 `wal_checkpoint(TRUNCATE)` and closes the pool (off the hot path). Not benchmarked
 separately; the final run is a later task of the hardening plan.
+
+## 2026-12-03: pre-release run (hardened build)
+
+Branch `fix/review-findings` at `3534450` (plus the `bench/run.sh` changes committed with
+this section) against `main` at `7d4c79b`. Same host and Docker layout as above, but Docker
+now runs in a Colima VM (2 CPUs, 2 GiB). Both sides were built from their own `Dockerfile`
+(main: `rust:1-alpine`; branch: `rust:1.94-alpine3.22`, pinned) and driven by the same
+`bench/run.sh`. All runs: 100 000 checks, overload (`RATE=0`), 30 s, fresh volume.
+
+**Absolute numbers today are about half of the 2026-12-02 table** (main: 8 000–9 200 saved/s
+here against 16 700 then), on both sides. That is the host, not the code, so only compare
+numbers measured in the same session.
+
+### Host noise
+
+The first comparison ran while another process on the Mac (a TypeScript type-check loop
+of an unrelated project) kept the 1-minute load at 5–10. Inside the VM, throughput then
+swung by about ±30% between runs of the same build, so those runs are kept only as a
+record. The acceptance numbers below were taken after that load stopped (host load
+1.8–4.4, mostly the VM itself), with main and branch runs interleaved.
+
+| Noisy host (load 5–10), interleaved | saved/s | req/s |
+|---|---|---|
+| main | 6 500 · 8 667 · 7 762 (avg 7 643) | 48.6k–64.4k |
+| branch | 3 833 · 6 032 · 7 251 (avg 5 705) | 38.4k–51.6k |
+
+### Acceptance: branch vs main, quiet host
+
+Four interleaved pairs (main, branch, main, branch, …), stock release builds:
+
+| Run | Host load (1 min) | req/s | 2xx/s | **saved/s** | p99 | RSS under load |
+|---|---|---|---|---|---|---|
+| main 1 | 2.54 | 64 237 | 11 355 | **8 021** | 3.68 ms | 150 MiB |
+| branch 1 | 3.49 | 53 245 | 10 795 | **7 629** | 3.75 ms | 151 MiB |
+| main 2 | 3.46 | 64 564 | 12 439 | **9 237** | 3.65 ms | 160 MiB |
+| branch 2 | 3.42 | 53 892 | 10 763 | **7 547** | 3.74 ms | 160 MiB |
+| main 3 | 2.79 | 62 871 | 11 440 | **8 273** | 3.74 ms | 139 MiB |
+| branch 3 | 3.13 | 52 827 | 10 705 | **7 538** | 3.86 ms | 157 MiB |
+| main 4 | 3.43 | 64 135 | 11 377 | **8 053** | 3.75 ms | 157 MiB |
+| branch 4 | 4.04 | 53 010 | 11 078 | **7 910** | 3.77 ms | 152 MiB |
+| **main avg** | | 63 952 | | **8 396** | | |
+| **branch avg** | | 53 244 (83%) | | **7 656 (91.2%)** | | |
+
+Idle RSS: main 81–86 MiB, branch 93–99 MiB (100 000 checks). The first two runs of each
+side (not interleaved, host load ~5) agree: main 8 662 / 8 659, branch 7 611 / 7 534 (87%).
+
+**Result: confirmed regression, under the 95% bar (91.2%). Unresolved; left to the owner.**
+p99 is unchanged. The loss is per-request CPU: the branch answers ~17% fewer requests per
+second (52.8k–53.9k against 62.9k–64.6k, very stable), and on one CPU under overload
+that CPU is taken from the writer.
+
+### Where the per-request cost went
+
+Flat `perf` profiles (builds with symbols, 12 s mid-load, ferroping only) differ mainly in
+kernel wakeups: `__wake_up_sync_key` 4.1% on the branch against 1.8% on main, plus
+`eventfd_write` and `__mod_timer` that only the branch shows. malloc/mmap churn is the same
+on both. A call graph puts the extra wakeups in `writev` on the response socket, called from
+the new `server::serve_listener` loop (the loopback TCP send wakes the load generator).
+
+The branch replaced `axum::serve` with its own accept loop (`server.rs`). Compared with
+main it adds, per connection or per request: `TCP_NODELAY` (main left Nagle on), hyper's
+`header_read_timeout` timer, a `ConnectInfo` insert, and the `security_headers` layer
+(four headers, ~280 bytes, on every response including 503s). Single-change tests, each
+interleaved with main or the unchanged branch on the quiet host:
+
+| Variant of the branch | saved/s | vs main (same session) | req/s vs main |
+|---|---|---|---|
+| unchanged | 6 282 · 6 356 | — | — |
+| no `set_nodelay(true)` | 7 517 · 6 359 (+10% vs unchanged) | — | ~flat vs unchanged |
+| main, for the next two rows | 8 916 · 8 429 | 100% | 68.0k |
+| no `security_headers` layer | 8 144 · 7 898 | **92.5%** | 87.9% |
+| neither | 7 066 · 8 363 | 89.0% | 87.8% |
+
+Neither change reaches 95%, alone or together, so neither was applied. The headers explain
+about a third of the req/s gap; nodelay helps saved/s a little but not req/s. The rest is
+elsewhere in the new serving path. Untested candidates: the per-connection header-read
+timer (removing it on the noisy host gave a meaningless 3 697 saved/s), the `ConnectInfo`
+insert and the `service_fn` router clone per request. Leading hypothesis: the
+hand-written accept loop costs ~10% more per request than `axum::serve`, a third of it in the
+security headers.
+
+### Retention under load
+
+`PREFILL=1 DURATION=600 RETENTION_INTERVAL=60 CHECKS=10000 SAMPLE_SECS=2`: the warm-up
+saved 1 330 043 pings (133 per check) with retention off, then ferroping restarted with
+a 60 s interval and took 600 s of overload. Host load 1.9–3.1.
+
+| req/s | 2xx/s | **saved/s (600 s)** | p99 | idle RSS | RSS under load |
+|---|---|---|---|---|---|
+| 55 903 | 14 333 | **14 166** | 4.47 ms | 53 MiB | 102 MiB |
+
+Saved/s in 20 s windows (from the samples). Retention passes are logged when they end.
+Each heavy pass deleted 1.4–2.2 M pings:
+
+| Window | +0 | +20 | +40 | +60…+160 | +180 | +200…+240 | +260…+320 | +340…+400 | +420…+460 | +480…+540 | +560…+600 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| saved/s | 27.9k | 41.6k | 33.3k | **3.0k–4.0k** | 7.5k | 17.9k–34.0k | **5.0k–6.5k** | 13.7k–36.8k | **5.0k–8.0k** | 14.4k–36.1k | **5.0k–7.4k** |
+
+Passes ended at +13 s (417k deleted), +194 s (2.2 M), +231 s (561k), +344 s (1.49 M),
++381 s (590k), +488 s (1.45 M), +524 s (596k). **While a heavy pass runs, saved/s drops
+by about 85% (to 3k–8k/s) for 60–120 s**. Likely cause (not profiled): retention competes
+with the writer for the one CPU and for SQLite's write lock, 200 checks per transaction.
+Outside passes the same server saves 25k–42k/s. With a 60 s interval under this overload
+(about 4× more requests than the server saves), a pass is running more than half of the
+time. Every ping saved is eventually also deleted, so at a sustained rate retention costs
+about as much as ingestion. The default interval is 300 s and real
+traffic is far below overload, but this is the number to watch: a pass of 1.5 M deletes
+takes ~1.5 min on this host. v0.2 candidates: pace retention (sleep between 200-check
+transactions while the writer queue is non-empty) or delete per merge.
+
+### WAL per batch (arch M6: the `checks` rewrite)
+
+`RATE=20000 SAMPLE_SECS=0.25` at 100 000 checks, creation order and `SHUFFLE=1`
+(host load ~2–2.7):
+
+| Order | req/s | 2xx/s | **saved/s** | p99 | CPU |
+|---|---|---|---|---|---|
+| creation order | 20 001 | 17 019 | **14 822** | 5.06 ms | 92% |
+| shuffled | 20 002 | 16 975 | **14 420** | 5.27 ms | 91% |
+
+The branch did not keep up with 20 000/s on this host (the 2026-12-02 build saved 19 900/s
+paced at 20 000 on the quieter host of that day; see the acceptance section for today's
+per-request regression).
+
+`ferroping_db_wal_size_bytes` is the WAL **file** size. SQLite reuses the file after each
+checkpoint and never shrinks it below `journal_size_limit`, so the metric only shows
+growth until the first checkpoint: after 2–3 batches it plateaus at 36–38 MB in both runs.
+Only the first commits can be read, and they include startup work, so they are an upper
+bound: 31.8 MB for the first 4 672 events in creation order (≈ 6.8 KB per ping), and
+33.6 MB for at most 2 624 events shuffled (≥ 12.8 KB per ping), about twice as much.
+
+A model fills the gap. Each batch updates one `checks` row per event (`UPDATE checks …
+WHERE id = ?`; no indexed column changes, so only table leaf pages are dirtied). In this
+DB `checks` is 1 336 pages of 16 KiB (~75 rows per page, 22 MB). A 5 000-event batch:
+
+- **creation order:** ~67 consecutive pages → **~1.1 MB of WAL per batch**;
+- **random order** (what real traffic looks like): 1 336 × (1 − e^(−5000/1336)) ≈ 1 300
+  pages → **~21 MB of WAL per batch**, almost the whole table, then written again by the
+  checkpoint.
+
+The 36 MB plateau matches the random case: the 16 MB autocheckpoint threshold plus one
+~20 MB batch. At ~3 batches/s that is ~60 MB/s of WAL plus the same again in checkpoints.
+
+**Is it the next bottleneck?** Not on this host: shuffled and ordered saved/s differ by
+2.7% (within noise), because the CPU (the HTTP path above) is the limit, and the Mac's SSD absorbs the
+estimated ~120 MB/s of WAL and checkpoint writes. On a VPS with a slower or IOPS-capped disk it probably will be: the
+`checks` rewrite grows with the number of distinct checks per batch, not with the
+number of pings. v0.2 work (not done here):
+- a WAL-frames counter (`sqlite3_wal_hook`) to measure this directly;
+- moving the per-ping runtime columns (`last_ping_at`, `n_pings`, …) out of `checks`, or
+  writing them only every N batches.
