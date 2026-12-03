@@ -55,10 +55,13 @@ path, the writer or the schema.
   passes without building. Pushes to main and releases always build the image.
 - **Release** (`release.yml`) runs on a `vX.Y.Z` tag:
   - it first runs CI (`workflow_call`) and checks that the tag matches the
-    `Cargo.toml` version;
+    `Cargo.toml` version and that `CHANGELOG.md` has a section for it;
   - then it builds the binaries, the GitHub Release and the ghcr.io image (built from
     those binaries with `Dockerfile.release`).
   - Only Linux binaries (static musl, x86_64 and arm64) are built; there are no macOS builds.
+  - The Release's notes are that version's `CHANGELOG.md` section
+    (`.github/scripts/release-notes.sh`; a pre-release falls back to `[Unreleased]`).
+    So before tagging `vX.Y.Z`, rename `[Unreleased]` to `[X.Y.Z] - <date>`.
 - **Dependabot** sends weekly update PRs.
 
 ## Architecture (the parts that span files)
