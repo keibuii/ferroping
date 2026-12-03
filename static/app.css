@@ -1,13 +1,17 @@
 :root { --fg:#1d2330; --muted:#6b7280; --bg:#f6f7f9; --card:#fff; --line:#e5e7eb; --accent:#b4441a;
+        /* The logo's colour. Not --accent: buttons put white text on --accent,
+           and the lighter dark-theme rust would make that text unreadable. */
+        --brand:#b4441a;
         --up:#15803d; --down:#b91c1c; --new:#475569; --paused:#a16207; }
 @media (prefers-color-scheme: dark) {
-  :root { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; }
+  :root { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --brand:#e8743f; }
 }
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
 a { color:var(--accent); }
 header.top { display:flex; align-items:center; justify-content:space-between; padding:.75rem 1.5rem; border-bottom:1px solid var(--line); background:var(--card); }
-.brand { font-weight:700; text-decoration:none; color:var(--fg); letter-spacing:.02em; }
+.brand { display:inline-flex; align-items:center; gap:.45rem; font-weight:700; text-decoration:none; color:var(--fg); letter-spacing:.02em; }
+.brand-mark { width:1.4rem; height:1.4rem; stroke:var(--brand); flex:none; }
 nav { display:flex; gap:1rem; align-items:center; }
 main { max-width:1100px; margin:0 auto; padding:1.5rem; }
 h1 { font-size:1.4rem; margin:0; } h2 { font-size:1.05rem; margin-top:0; }

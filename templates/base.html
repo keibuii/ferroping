@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}ferroping{% endblock %}</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/app.css">
   <!-- The CSP forbids inline styles, which htmx would inject for its indicators
        (app.css has the same rules), and eval, which htmx needs only for `js:` filters. -->
@@ -13,7 +14,12 @@
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="/">ferroping</a>
+    <a class="brand" href="/">
+      <!-- The mark alone, no tile: its colour comes from --brand in app.css, so it
+           follows the light/dark theme. Presentation attributes only: the CSP forbids inline styles. -->
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true" fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"><path d="M25 56V23C25 13.5 30 9 38 9H45"/><path d="M11 31H33L37.5 20L42.5 42L46.5 31H54"/></svg>
+      ferroping
+    </a>
     {% block nav %}
     <nav>
       <a href="/">Checks</a>

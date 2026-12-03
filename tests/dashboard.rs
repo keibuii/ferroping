@@ -390,6 +390,33 @@ async fn static_htmx_served() {
 }
 
 #[tokio::test]
+async fn favicon_served_as_svg_and_linked_from_pages() {
+    let app = TestApp::spawn(|_| {}).await;
+    let res = app
+        .client
+        .get(app.url("/static/favicon.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()["content-type"], "image/svg+xml");
+    assert!(res.text().await.unwrap().starts_with("<svg"));
+
+    // The login page is the one page everybody sees, signed in or not.
+    let html = app
+        .client
+        .get(app.url("/login"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains(r#"<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">"#));
+    assert!(html.contains(r#"class="brand-mark""#));
+}
+
+#[tokio::test]
 async fn login_lockout_renders_page_with_429() {
     let app = TestApp::spawn(|_| {}).await;
     for _ in 0..10 {
