@@ -50,7 +50,9 @@ path, the writer or the schema.
 ### CI and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs only for `main`: pushes to it and pull requests
-  into it.
+  into it. On a pull request the Docker image job builds only when the PR changes a
+  Dockerfile, `.dockerignore`, `Cargo.toml`, `Cargo.lock` or `ci.yml`; otherwise it
+  passes without building. Pushes to main and releases always build the image.
 - **Release** (`release.yml`) runs on a `vX.Y.Z` tag:
   - it first runs CI (`workflow_call`) and checks that the tag matches the
     `Cargo.toml` version;
