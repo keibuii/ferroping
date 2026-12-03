@@ -75,7 +75,7 @@ cargo install --git https://github.com/KeiBuii/ferroping
 FERROPING_ADMIN_PASSWORD=change-me ferroping
 ```
 
-File chạy đọc chứng chỉ CA của hệ điều hành để gửi thông báo qua HTTPS, và không chịu khởi động nếu thiếu chúng ("No CA certificates were loaded from the system"). Hầu hết các bản Linux đều có sẵn (gói `ca-certificates`); trên máy tối giản, hãy cài gói đó hoặc trỏ `SSL_CERT_FILE` tới một file chứng chỉ CA. Image Docker đã có sẵn.
+File chạy gửi thông báo qua HTTPS bằng chứng chỉ CA của hệ điều hành. Trên máy không có chứng chỉ nào, nó dùng bộ chứng chỉ CA của Mozilla gói sẵn trong file chạy và ghi một cảnh báo lúc khởi động: bộ này chỉ mới bằng thời điểm phát hành, nên hãy cài gói `ca-certificates` hoặc trỏ `SSL_CERT_FILE` tới một file chứng chỉ CA. Image Docker đã có sẵn.
 
 `ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi in mỗi cảnh báo trên một dòng `warning:` cho các thiết lập hợp lệ nhưng có thể sai (ví dụ chưa đặt `admin_password` hay `api_key`, hoặc `base_url` là loopback trong khi `listen` mở ra ngoài). Lệnh thoát với mã 1 nếu cấu hình không hợp lệ.
 

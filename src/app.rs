@@ -276,11 +276,26 @@ pub async fn build_with(
 
     // Notification client: no proxy, a DNS resolver that drops blocked
     // addresses and a redirect policy that checks every hop (`notify::target`).
-    let http_client = crate::notify::target::client_builder(cfg.target_policy())
-        .user_agent(concat!("ferroping/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(10))
-        .build()
+    // It trusts the system's CA certificates, or the bundled ones on a host
+    // that has none (`notify::ca_roots`).
+    let policy = cfg.target_policy();
+    let notify_client = || {
+        crate::notify::target::client_builder(policy)
+            .user_agent(concat!("ferroping/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(10))
+    };
+    let (http_client, ca_roots) =
+        crate::notify::ca_roots::build_with_fallback(notify_client(), || {
+            notify_client().tls_certs_only(crate::notify::ca_roots::bundled())
+        })
         .context("building HTTP client")?;
+    if let crate::notify::ca_roots::CaRoots::Bundled { system_error } = ca_roots {
+        tracing::warn!(
+            reason = %system_error,
+            "no usable system CA certificates; alerts use the CA certificates bundled in ferroping, \
+             which are only as recent as this release (install ca-certificates or set SSL_CERT_FILE)"
+        );
+    }
 
     let session_epoch = db::settings::get_u64(&pool, crate::http::dashboard::auth::EPOCH_KEY)
         .await?
