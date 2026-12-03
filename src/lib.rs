@@ -2,11 +2,18 @@
 //!
 //! Suggested reading order for learning the code base: see `docs/architecture.md`.
 //!
-//! This file only declares the modules (one per concern: `http` for the
-//! routes, `state` for the in-memory registry, `writer` for the only code that
-//! writes to SQLite, `scheduler`, `notify`, `retention`, `db`, `service` for
-//! logic shared by the API and the dashboard, ...) and two process-wide
-//! set-up helpers. The binary in `main.rs` and the integration tests both use it.
+//! This file only declares the modules and two process-wide set-up helpers.
+//! The binary in `main.rs` and the integration tests both use it.
+//!
+//! - `domain`: checks, schedules, status transitions and the in-memory
+//!   registry; no database or HTTP.
+//! - `tasks`: the background tasks (`writer`, the only code that writes to
+//!   SQLite; `scheduler`; `retention`).
+//! - `http`: the listeners (`http::server`) and every route.
+//! - `service`: the operations shared by the REST API and the dashboard.
+//! - `db`, `notify`: SQLite access, and alerts with their dispatcher.
+//! - `common`: the configuration, clock and metrics that every layer uses.
+//! - `app`: wires all of it together; start reading there.
 //!
 //! Rust concepts shown here:
 //! - A library crate next to a binary crate: `pub mod` makes a module part of
@@ -15,23 +22,15 @@
 //!   (`init_tracing`, `install_crypto_provider`).
 
 pub mod app;
-pub mod clock;
-pub mod config;
+pub mod common;
 pub mod db;
+pub mod domain;
 pub mod http;
-pub mod metrics;
-pub mod model;
 pub mod notify;
-pub mod ops_client;
-pub mod retention;
-pub mod schedule;
-pub mod scheduler;
-pub mod server;
 pub mod service;
-pub mod state;
-pub mod writer;
+pub mod tasks;
 
-use config::LogFormat;
+use common::config::LogFormat;
 use tracing_subscriber::EnvFilter;
 
 /// Install structured logging. `RUST_LOG` controls the level (default `info`).

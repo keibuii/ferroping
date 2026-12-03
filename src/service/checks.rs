@@ -32,10 +32,10 @@ use uuid::Uuid;
 use super::ServiceError;
 use crate::app::AppState;
 use crate::db;
-use crate::model::{ChannelId, Check, CheckId, PingKey, Schedule};
-use crate::schedule::{self, parse_cron, validate_grace, validate_period};
-use crate::state::{ListFilter, ListKey};
-use crate::writer::WriteEvent;
+use crate::domain::model::{ChannelId, Check, CheckId, PingKey, Schedule};
+use crate::domain::schedule::{self, parse_cron, validate_grace, validate_period};
+use crate::domain::state::{ListFilter, ListKey};
+use crate::tasks::writer::WriteEvent;
 
 pub const DEFAULT_PERIOD_SECS: i64 = 86_400;
 pub const DEFAULT_GRACE_SECS: i64 = 3_600;

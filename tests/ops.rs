@@ -185,12 +185,12 @@ async fn readyz_stays_ok_with_unreadable_checks() {
 #[tokio::test]
 async fn probe_succeeds_against_running_app() {
     let app = TestApp::spawn(|_| {}).await;
-    ferroping::ops_client::probe(&app.url("/livez"))
+    ferroping::http::ops_client::probe(&app.url("/livez"))
         .await
         .unwrap();
     // A 503 from /readyz is a failed probe.
     set_writer_failing(&app);
-    let err = ferroping::ops_client::probe(&app.url("/readyz"))
+    let err = ferroping::http::ops_client::probe(&app.url("/readyz"))
         .await
         .unwrap_err();
     assert!(err.contains("503"), "{err}");
@@ -204,7 +204,7 @@ async fn probe_fails_on_connection_refused() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let err = ferroping::ops_client::probe(&format!("http://127.0.0.1:{port}/livez"))
+    let err = ferroping::http::ops_client::probe(&format!("http://127.0.0.1:{port}/livez"))
         .await
         .unwrap_err();
     assert!(err.contains("connect"), "{err}");
@@ -212,7 +212,7 @@ async fn probe_fails_on_connection_refused() {
 
 #[tokio::test]
 async fn probe_rejects_https_urls() {
-    let err = ferroping::ops_client::probe("https://127.0.0.1:8000/livez")
+    let err = ferroping::http::ops_client::probe("https://127.0.0.1:8000/livez")
         .await
         .unwrap_err();
     assert!(err.contains("https"), "{err}");
@@ -226,7 +226,7 @@ async fn probe_unix_socket_serves_livez() {
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
     let router = ferroping::http::router(app.state.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let result = ferroping::ops_client::probe_unix(&sock, "/livez").await;
+    let result = ferroping::http::ops_client::probe_unix(&sock, "/livez").await;
     // The router holds a clone of the state (and so of the writer's sender); stop it
     // first or `shutdown` waits for the writer until its timeout.
     server.abort();
@@ -237,7 +237,7 @@ async fn probe_unix_socket_serves_livez() {
 #[tokio::test]
 async fn probe_fails_on_404() {
     let app = TestApp::spawn(|_| {}).await;
-    let err = ferroping::ops_client::probe(&app.url("/nope"))
+    let err = ferroping::http::ops_client::probe(&app.url("/nope"))
         .await
         .unwrap_err();
     assert!(err.contains("404"), "{err}");
@@ -256,7 +256,7 @@ async fn probe_times_out_on_silent_server() {
         }
     });
     let started = std::time::Instant::now();
-    let err = ferroping::ops_client::probe(&format!("http://127.0.0.1:{port}/livez"))
+    let err = ferroping::http::ops_client::probe(&format!("http://127.0.0.1:{port}/livez"))
         .await
         .unwrap_err();
     assert!(err.contains("timed out"), "{err}");
@@ -281,7 +281,7 @@ async fn probe_works_over_ipv6_loopback() {
         .await
         .unwrap()
     });
-    let result = ferroping::ops_client::probe(&format!("http://[::1]:{port}/livez")).await;
+    let result = ferroping::http::ops_client::probe(&format!("http://[::1]:{port}/livez")).await;
     server.abort();
     result.unwrap();
     app.shutdown().await;

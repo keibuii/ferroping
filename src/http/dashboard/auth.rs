@@ -23,7 +23,7 @@ use base64::Engine;
 use sha2::{Digest, Sha256};
 
 use crate::app::AppState;
-use crate::config::Config;
+use crate::common::config::Config;
 
 pub const COOKIE_NAME: &str = "ferroping_session";
 const SESSION_DAYS: i64 = 7;

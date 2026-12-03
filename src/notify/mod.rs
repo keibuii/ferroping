@@ -22,9 +22,9 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::clock::Clock;
+use crate::common::clock::Clock;
 use crate::db::channels::ChannelKind;
-use crate::model::{CheckId, Status};
+use crate::domain::model::{CheckId, Status};
 pub use target::{TargetPolicy, check_url};
 
 /// What happened, in a form every channel can render.
@@ -177,7 +177,7 @@ async fn post_json(
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| parse_retry_after(v, crate::clock::SystemClock.now().into()));
+            .and_then(|v| parse_retry_after(v, crate::common::clock::SystemClock.now().into()));
         // Telegram sends the wait in its JSON body instead of the header.
         // That is the only body we ever read, and only its first few KiB.
         let retry_after = match header {

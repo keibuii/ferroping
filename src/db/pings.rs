@@ -1,4 +1,4 @@
-//! Reading ping logs and flips (writing happens in `writer.rs`), plus the
+//! Reading ping logs and flips (writing happens in `tasks/writer.rs`), plus the
 //! staged-ping merge that both the writer and retention run.
 //!
 //! Pings are stored in two tables (`pings_new`, `pings_main`) and read through
@@ -13,8 +13,8 @@
 //!   rows into domain values and stop at the first decode error.
 
 use super::{DbResult, SqlitePool, parse_enum, parse_ts};
-use crate::model::{CheckId, Flip, PingKind};
-use crate::state::PingRecord;
+use crate::domain::model::{CheckId, Flip, PingKind};
+use crate::domain::state::PingRecord;
 use sqlx::Sqlite;
 
 /// Newest first.

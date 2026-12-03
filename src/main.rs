@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ferroping::config::Config;
+use ferroping::common::config::Config;
 
 /// Lightweight, high-throughput heartbeat monitor.
 #[derive(Parser)]
@@ -66,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Healthcheck { url }) => {
             // Config only supplies `listen`; the DB is never opened.
-            match ferroping::ops_client::run(&cfg, url.as_deref()).await {
+            match ferroping::http::ops_client::run(&cfg, url.as_deref()).await {
                 Ok(()) => Ok(()),
                 Err(msg) => {
                     eprintln!("healthcheck failed: {msg}");

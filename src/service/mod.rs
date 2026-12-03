@@ -20,8 +20,8 @@ pub mod channels;
 pub mod checks;
 
 use crate::db::DbError;
+use crate::domain::schedule::ScheduleError;
 use crate::notify::NotifyError;
-use crate::schedule::ScheduleError;
 
 /// Why a service call failed. Front ends map each variant to a status code.
 #[derive(Debug, thiserror::Error)]

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferroping::app::{self, AppState, Background, WriterMode};
-use ferroping::clock::SystemClock;
-use ferroping::config::Config;
+use ferroping::common::clock::SystemClock;
+use ferroping::common::config::Config;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 use uuid::Uuid;

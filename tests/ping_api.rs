@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use common::{TestApp, eventually};
 use ferroping::app::WriterMode;
-use ferroping::model::Status;
+use ferroping::domain::model::Status;
 
 const T: Duration = Duration::from_secs(3);
 

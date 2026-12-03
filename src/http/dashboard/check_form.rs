@@ -20,8 +20,8 @@ use super::views::ChannelOption;
 use super::{parse_id, render_status};
 use crate::app::AppState;
 use crate::db;
+use crate::domain::model::{Check, Schedule};
 use crate::http::error::DashboardError;
-use crate::model::{Check, Schedule};
 use crate::service::ServiceError;
 use crate::service::checks::{
     CheckChanges, DEFAULT_GRACE_SECS, DEFAULT_PERIOD_SECS, NewCheck, ScheduleInput, create_check,

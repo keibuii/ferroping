@@ -26,11 +26,11 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::task::JoinHandle;
 
-use crate::clock::Clock;
+use crate::common::clock::Clock;
+use crate::common::metrics::Metrics;
 use crate::db::{DbResult, ts};
-use crate::metrics::Metrics;
-use crate::model::{CheckId, Status};
-use crate::state::Registry;
+use crate::domain::model::{CheckId, Status};
+use crate::domain::state::Registry;
 
 #[derive(Debug, Clone, Copy)]
 pub struct RetentionConfig {
@@ -79,7 +79,7 @@ pub async fn run_once(
     // logged, not returned: trimming old rows must keep working, and the staged
     // rows are only left out of the count for this pass.
     if !changed.is_empty() {
-        crate::writer::merge_or_warn(pool, metrics).await;
+        crate::tasks::writer::merge_or_warn(pool, metrics).await;
     }
     let ping_offset = i64::from(cfg.pings_kept.max(1)) - 1;
     let flip_offset = i64::from(cfg.flips_kept.max(1)) - 1;
@@ -171,8 +171,8 @@ pub fn spawn_retention(
 mod tests {
     use super::*;
     use crate::db::{self, checks, ts};
-    use crate::model::{Check, Status};
-    use crate::schedule::period_secs;
+    use crate::domain::model::{Check, Status};
+    use crate::domain::schedule::period_secs;
     use chrono::{Duration as CDuration, TimeZone, Utc};
     use std::sync::atomic::Ordering;
     use uuid::Uuid;

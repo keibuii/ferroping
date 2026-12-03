@@ -18,8 +18,8 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
+use crate::domain::model::ChannelId;
 use crate::http::error::ApiError;
-use crate::model::ChannelId;
 use crate::service::channels::{
     ChannelChanges, NewChannel, create_channel, delete_channel, test_channel, update_channel,
 };

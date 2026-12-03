@@ -21,7 +21,7 @@ use chrono::{DateTime, Utc};
 
 use super::channels::{ChannelRow, row_to_channel};
 use super::{DbError, DbResult, SqlitePool, opt_ts, parse_enum, parse_ts, parse_uuid, ts};
-use crate::model::Flip;
+use crate::domain::model::Flip;
 
 /// A notification waiting to be sent, joined with everything needed to send it.
 #[derive(Debug, Clone, PartialEq)]

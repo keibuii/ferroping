@@ -35,12 +35,12 @@ use sqlx::{Sqlite, SqlitePool};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::clock::Clock;
+use crate::common::clock::Clock;
+use crate::common::metrics::{Metrics, add};
 use crate::db::pings::merge_staged;
 use crate::db::ts;
-use crate::metrics::{Metrics, add};
-use crate::model::{CheckId, Flip};
-use crate::state::{PingRecord, RuntimeSnapshot};
+use crate::domain::model::{CheckId, Flip};
+use crate::domain::state::{PingRecord, RuntimeSnapshot};
 
 /// Something the writer must persist.
 #[derive(Debug, Clone)]
@@ -637,9 +637,9 @@ pub(crate) const SHUTDOWN_RETRY_BUDGET: Duration = Duration::from_secs(8);
 mod tests {
     use super::*;
     use crate::db::{self, channels, checks};
-    use crate::model::{Check, Flip, PingKind, Status};
-    use crate::schedule::period_secs;
-    use crate::state::{PingRecord, RuntimeSnapshot};
+    use crate::domain::model::{Check, Flip, PingKind, Status};
+    use crate::domain::schedule::period_secs;
+    use crate::domain::state::{PingRecord, RuntimeSnapshot};
     use chrono::{Duration as CDuration, TimeZone, Utc};
     use uuid::Uuid;
 
@@ -763,7 +763,7 @@ mod tests {
             cfg(Duration::from_secs(60)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             no_drain(),
         );
         for i in 0..10 {
@@ -799,7 +799,7 @@ mod tests {
         let (pool, _d) = db::tests::test_pool().await;
         let c = make_check(&pool, 0).await;
         let metrics = Arc::new(Metrics::default());
-        let clock = Arc::new(crate::clock::JumpClock::new(Utc::now()));
+        let clock = Arc::new(crate::common::clock::JumpClock::new(Utc::now()));
         let mut wdb = writer_db(&pool, metrics.clone(), clock.clone()).await;
         let failing = || {
             metrics
@@ -849,7 +849,7 @@ mod tests {
         let mut wdb = writer_db(
             &pool,
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
         )
         .await;
         sqlx::query("ALTER TABLE pings_new RENAME TO pings_gone")
@@ -879,7 +879,12 @@ mod tests {
         let (pool, _d) = db::tests::test_pool().await;
         let c = make_check(&pool, 0).await;
         let metrics = Arc::new(Metrics::default());
-        let mut wdb = writer_db(&pool, metrics.clone(), Arc::new(crate::clock::SystemClock)).await;
+        let mut wdb = writer_db(
+            &pool,
+            metrics.clone(),
+            Arc::new(crate::common::clock::SystemClock),
+        )
+        .await;
         let errors = || metrics.writer_errors_total.load(Ordering::Relaxed);
         sqlx::query("ALTER TABLE pings_new RENAME TO pings_gone")
             .execute(&pool)
@@ -920,7 +925,7 @@ mod tests {
             cfg(Duration::from_millis(10)),
             Arc::new(Notify::new()),
             metrics.clone(),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             no_drain(),
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))
@@ -1090,7 +1095,7 @@ mod tests {
             cfg(Duration::from_millis(5)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             no_drain(),
         );
         for n in 1..=30 {
@@ -1208,7 +1213,7 @@ mod tests {
             },
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             drain_rx,
         );
         for n in 1..=40 {
@@ -1242,7 +1247,7 @@ mod tests {
             cfg(Duration::from_secs(60)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             drain_rx,
         );
         let late = tx.clone();
@@ -1278,7 +1283,7 @@ mod tests {
             cfg(Duration::from_millis(5)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             drain_rx,
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))
@@ -1331,7 +1336,7 @@ mod tests {
             cfg(Duration::from_secs(60)),
             Arc::new(Notify::new()),
             Arc::new(Metrics::default()),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             no_drain(),
         );
         for i in 0..10 {
@@ -1355,7 +1360,7 @@ mod tests {
             cfg(Duration::from_secs(10)),
             wake.clone(),
             metrics.clone(),
-            Arc::new(crate::clock::SystemClock),
+            Arc::new(crate::common::clock::SystemClock),
             no_drain(),
         );
         tx.send(flip_event(&c, Status::Up, Status::Down))

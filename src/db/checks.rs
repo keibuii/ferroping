@@ -17,8 +17,8 @@ use chrono::Duration;
 use std::collections::HashMap;
 
 use super::{DbError, DbResult, SqlitePool, opt_ts, parse_enum, parse_ts, parse_uuid, ts};
-use crate::model::{ChannelId, Check, CheckId, Schedule};
-use crate::schedule::{MAX_SECS, compile_cron};
+use crate::domain::model::{ChannelId, Check, CheckId, Schedule};
+use crate::domain::schedule::{MAX_SECS, compile_cron};
 
 /// Columns derived from a `Schedule`: (kind, period_secs, cron_expr, timezone).
 fn schedule_columns(s: &Schedule) -> (&'static str, Option<i64>, Option<String>, String) {
