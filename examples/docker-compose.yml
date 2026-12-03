@@ -13,8 +13,10 @@ services:
       FERROPING_BASE_URL: "https://ping.example.com"
       FERROPING_ACME_DOMAINS: "ping.example.com"
       FERROPING_ACME_EMAIL: "you@example.com"
-      FERROPING_ADMIN_PASSWORD: "change-me"
-      FERROPING_API_KEY: "change-me-too"
+      # From your shell or a .env file next to this one; Compose refuses to start
+      # without them, so no placeholder password ever goes live.
+      FERROPING_ADMIN_PASSWORD: "${FERROPING_ADMIN_PASSWORD:?set FERROPING_ADMIN_PASSWORD}"
+      FERROPING_API_KEY: "${FERROPING_API_KEY:?set FERROPING_API_KEY}"
     volumes:
       - ferroping-data:/data
     healthcheck:

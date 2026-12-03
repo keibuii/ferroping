@@ -149,9 +149,10 @@ session, and it survives restarts.
 says the writer runs and saves and the database answers; unreadable check rows
 (`checks_unreadable`) are deliberately not part of it.
 
-**Listeners.** `server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. TLS uses a
-hand-written accept loop (tokio-rustls + hyper-util), gated by the default `tls` Cargo
-feature. Config comes from `config.rs` (figment): defaults ← TOML ← `FERROPING_*` env.
+**Listeners.** `server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. Every mode,
+and the HTTP → HTTPS redirect listener, runs on one hand-written accept loop
+(`serve_listener`, hyper-util: header timeout, connection cap, bounded drain); TLS adds
+a tokio-rustls handshake, gated by the default `tls` Cargo feature. Config comes from `config.rs` (figment): defaults ← TOML ← `FERROPING_*` env.
 When you add a config field, also add it to both READMEs' config tables (`README.md`
 and `README.vi.md`).
 

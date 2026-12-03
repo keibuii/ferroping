@@ -86,7 +86,7 @@ write queue adds ~40 MB. The Docker image is 18.6 MB.
 
 | Target (design §8) | Result |
 |---|---|
-| ≥ 20k pings/s plain HTTP, 1 CPU | **Met**: 32.6k/s saved with 10k checks; 23.5k/s sustained with 100k checks hit round-robin. |
+| ≥ 20k pings/s plain HTTP, 1 CPU | **Met before hardening** (2026-12-02): 32.6k/s saved with 10k checks; 23.5k/s sustained with 100k checks hit round-robin. **Not shown for the hardened v0.1.0 build:** paced at 20 000/s with 100k checks it saved 14 420–14 822/s on 2026-12-03, on a host that ran about half as fast as on 12-02 (main itself: 8.0–9.2k saved/s overload against 16.7k). On the same host and compiler, the hardened build saves 84–91% of main's saved/s. Accepted for v0.1 by the owner (2026-12-03); see "Regression status" below. |
 | Idle RSS < 30 MB | **Met with 10k checks** (14.9 MB). Not met with 100k checks (~66 MB): the registry keeps every check in RAM. |
 | 100k checks in memory | **Met**: 100k checks load, work, and survive restarts. |
 
@@ -305,7 +305,9 @@ Four interleaved pairs (main, branch, main, branch, …), stock release builds:
 Idle RSS: main 81–86 MiB, branch 93–99 MiB (100 000 checks). The first two runs of each
 side (not interleaved, host load ~5) agree: main 8 662 / 8 659, branch 7 611 / 7 534 (87%).
 
-**Result: confirmed regression, under the 95% bar (91.2%). Unresolved; left to the owner.**
+**Result: confirmed regression, under the 95% bar (91.2%).** *Owner decision 2026-12-03:
+accepted for v0.1; optimising `server::serve_listener` is planned for v0.2.* See
+"Regression status" below.
 The compiler difference does not explain it: see "Same compiler" below.
 p99 is unchanged. The loss is per-request CPU: the branch answers ~17% fewer requests per
 second (52.8k–53.9k against 62.9k–64.6k, very stable), and on one CPU under overload
@@ -380,9 +382,17 @@ lower in every pair.
 and build image, the branch is still clearly behind: 84% of main's saved/s and 81% of
 its req/s, with the same per-request signature. The two sessions are not directly
 comparable (different host load), so this does not show that the branch got slower on
-1.100. It does show that the gap is in the code. **Regression status: confirmed,
-unresolved, left to the owner.** Leading cause unchanged: the new accept loop in
-`server.rs`, about a third of it in the `security_headers` layer.
+1.100. It does show that the gap is in the code. Leading cause unchanged: the new accept
+loop in `server.rs`, about a third of it in the `security_headers` layer.
+
+### Regression status
+
+**Accepted for v0.1 (owner decision, 2026-12-03).** The hardened build saves 84–91% of
+`main`'s pings per second and answers ~81–87% of its requests per second, same compiler,
+same host. The cause is the hand-written accept loop (`server::serve_listener`), about a
+third of it in the `security_headers` layer. The security headers stay. Optimising
+`serve_listener` is planned for v0.2. The CHANGELOG lists this under "Known limitations",
+and the README's performance table says which numbers were measured before hardening.
 
 ### Retention under load
 
@@ -472,3 +482,15 @@ work (not done here):
 - if that confirms the model: move the per-ping runtime columns (`last_ping_at`,
   `n_pings`, …) out of `checks`, or write them only every N batches;
 - a WAL run on a slow disk.
+
+## 2026-12-03: final review fixes (not benchmarked)
+
+Two changes after the runs above touch the serving path. Neither was measured.
+
+- **Ping body deadline.** `http::read_body` reads the ping body (and the `/login` form)
+  with a 10 s deadline, answering `408` past it, so a client that sends headers and then
+  stalls the body cannot hold a connection slot. The read is polled once first. An empty
+  body (`GET`/`HEAD`, the benchmark's workload) is complete at that poll, so no timer is
+  armed. A `POST` whose body has not reached the handler yet arms one tokio timer.
+- **Redirect listener.** The optional HTTP → HTTPS listener now runs on
+  `serve_listener` too. It is off the ping path.

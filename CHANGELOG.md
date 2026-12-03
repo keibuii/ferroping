@@ -18,8 +18,12 @@ All notable changes to this project are documented here. The format follows
 - **Listen modes**: plain HTTP, Unix socket, TLS from files, and automatic TLS
   with Let's Encrypt (TLS-ALPN-01). An optional HTTP → HTTPS redirect.
   Proxy-aware client IPs through `trusted_proxies`.
-- **Operations**: `/healthz` (fails while database writes are failing) and
-  `/metrics` (Prometheus).
+- **Operations**: `/livez` (the process is up) and `/readyz` (the database
+  answers and the writer is saving pings; `/healthz` is an alias), and
+  `/metrics` (Prometheus), optionally behind a bearer token (`metrics_token`).
+  `ferroping healthcheck` probes a running server for container health checks
+  (the images have no `curl`). Example Prometheus alert rules:
+  [`examples/prometheus-alerts.yml`](examples/prometheus-alerts.yml).
 - **Backup**: `ferroping backup <DEST>` writes a consistent copy of the database
   (`VACUUM INTO`) while the server runs, without migrating or locking, with mode 0600.
 - **Operations guide** [`docs/operations.md`](docs/operations.md): what to back up,
@@ -28,8 +32,17 @@ All notable changes to this project are documented here. The format follows
 - **Retention**: keeps the last N pings and status changes per check.
 - **API versioning**: the REST API is mounted once under `/api/v1`, and webhook
   JSON carries `"version": 1`. The compatibility policy is in the README.
+- **Security**: each check has a public `id` and a separate secret ping key;
+  webhook targets are checked against SSRF rules (private addresses only with
+  `allow_private_targets`; cloud metadata, unspecified, multicast and broadcast
+  addresses never); 10 wrong dashboard passwords or API keys in 15 minutes lock
+  an IP out for 15 minutes; dashboard forms are refused from another origin;
+  security headers (CSP, `nosniff`, `X-Frame-Options`, `Referrer-Policy`) on
+  every response.
 - **Hardening**: a 10 s header read timeout and a cap on open connections
-  (`max_connections`) on every listener, and a bounded shutdown drain; empty
+  (`max_connections`) on every listener, the HTTP → HTTPS redirect listener
+  included; a 10 s deadline on the request bodies read before authentication
+  (pings and the login form; `408` past it); a bounded shutdown drain; empty
   `api_key`, `admin_password` and `secret_key` are refused at startup; a lock
   file stops two instances from sharing one `data_dir`; if a background task
   (writer, scheduler, dispatcher, retention) stops, the process exits non-zero
@@ -61,6 +74,32 @@ All notable changes to this project are documented here. The format follows
 - Every check is kept in memory: about 500–600 bytes each.
 - While merging staged pings (about every 1.5 s at full load), ferroping holds
   SQLite's write lock for up to about 0.5 s. Other writes wait for it.
+- **Throughput is 10–15% below the pre-hardening build.** On the same host and
+  compiler, v0.1.0 saves 84–91% of the pings per second of the build measured on
+  2026-12-02, and answers ~81–87% of its requests per second. The cost is in
+  the new accept loop (`server::serve_listener`), about a third of it in the
+  security headers. Accepted for v0.1; optimising the accept loop is planned for
+  v0.2. See "Regression status" in [`bench/RESULTS.md`](bench/RESULTS.md).
+- **A heavy retention pass cuts saved pings/s by about 85% for 60–120 s** under
+  overload (measured with a 60 s interval and 1.5–2 M deletes per pass; the
+  default interval is 300 s). Pacing retention is a v0.2 candidate. See
+  "Retention under load" in [`bench/RESULTS.md`](bench/RESULTS.md).
+- Each retention transaction trims 200 checks. On a slow disk one can hold the
+  write lock for longer than the 5 s `busy_timeout` of other writers.
+- The cost of rewriting `checks` rows in the WAL on every batch is only
+  modelled, not measured. See "WAL per batch" in
+  [`bench/RESULTS.md`](bench/RESULTS.md).
+- Notifications are delivered **at least once**: an alert whose delivery
+  succeeded but was not recorded (crash, timeout) is sent again. Webhook JSON v1
+  carries no event id to de-duplicate on.
+- SSRF guard: IPv4 addresses embedded in IPv6 are unwrapped for IPv4-mapped,
+  IPv4-compatible, 6to4 and NAT64 (`64:ff9b::/96`, and `64:ff9b:1::/48` read
+  from its low 32 bits only). Teredo and ISATAP addresses are not unwrapped.
+- After the wall clock steps backwards, the hold on `down` alerts can last
+  longer than one grace period, by up to the size of the step. On the very first
+  start with ACME, the time spent obtaining the first certificate is not covered
+  by the restart hold, so overdue checks may go `down` before pings can reach
+  ferroping.
 - Ideas measured and set aside for now (see `bench/RESULTS.md`):
   - a writer on rusqlite;
   - an LSM store (fjall) for pings;

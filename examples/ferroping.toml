@@ -31,12 +31,21 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # Redirect plain HTTP to HTTPS:
 # http_redirect_listen = "0.0.0.0:80"
 
-# Body bytes that may wait in the write queue (beyond that: 503).
+# Bytes of a ping body that are stored.
+# ping_body_limit = 10240
+
+# The writer: events per transaction, longest wait before a write, and how many
+# pings and body bytes may wait in its queue (beyond either: 503).
+# writer_batch_max = 5000
+# writer_flush_ms = 150
+# writer_queue_capacity = 100000
 writer_queue_bytes = 67108864
 
 # History kept per check.
 pings_kept_per_check = 100
 flips_kept_per_check = 100
+# How often old history is trimmed, in seconds.
+# retention_interval_secs = 300
 
 # SQLite page cache in MiB (per connection). Raise it if you run many checks.
 sqlite_cache_mb = 16

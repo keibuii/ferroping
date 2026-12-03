@@ -41,7 +41,8 @@ on one CPU.
 ### Docker
 
 ```sh
-docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
+docker run -d --name ferroping --restart unless-stopped --stop-timeout 30 \
+  -p 8000:8000 -v ferroping-data:/data \
   -e FERROPING_BASE_URL=http://localhost:8000 \
   -e FERROPING_ADMIN_PASSWORD=change-me \
   -e FERROPING_API_KEY=change-me-too \
@@ -49,6 +50,16 @@ docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
 ```
 
 Open <http://localhost:8000>, log in, create a check, and copy its ping URL.
+
+`--stop-timeout 30` gives ferroping time to write the pings still queued when it
+stops (Docker's default is 10 s). The image runs as user `65532`, not root. A named
+volume (as above) gets the right owner by itself. To use a host directory instead,
+give it to that user first:
+
+```sh
+sudo mkdir -p /srv/ferroping && sudo chown 65532:65532 /srv/ferroping
+docker run ... -v /srv/ferroping:/data ...
+```
 
 For this local trial, ferroping logs two warnings at startup, and both are expected:
 `base_url` points at this machine (loopback) while the container listens on all
@@ -167,7 +178,7 @@ variables.
 | `FERROPING_WRITER_BATCH_MAX` | `5000` | Events per database transaction |
 | `FERROPING_WRITER_FLUSH_MS` | `150` | Longest time a ping waits before it is written |
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Pings that may wait for the database; beyond that, `503` |
-| `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Body bytes that may wait for the database (64 MiB); beyond that, `503` |
+| `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Body bytes that may wait for the database (64 MiB); beyond that, `503`. The bytes are released when the writer takes a ping off the queue, not when it is saved: while database writes are failing, the batch being retried holds its bodies too, so body memory can approach twice this value |
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check |
 | `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old history is trimmed |
@@ -177,7 +188,7 @@ variables.
 | `FERROPING_ACME_DOMAINS` | empty | Get certificates from Let's Encrypt for these domains |
 | `FERROPING_ACME_EMAIL` | unset | Contact address for Let's Encrypt |
 | `FERROPING_ACME_STAGING` | `false` | Use the Let's Encrypt staging server (for testing) |
-| `FERROPING_HTTP_REDIRECT_LISTEN` | unset | With TLS on, also listen here (e.g. `0.0.0.0:80`) and redirect to HTTPS |
+| `FERROPING_HTTP_REDIRECT_LISTEN` | unset | With TLS on, also listen here (e.g. `0.0.0.0:80`) and redirect every request to the same path on `base_url`'s host, which must then be `https://` (the client's `Host` header is not used) |
 | `FERROPING_MAX_CONNECTIONS` | `10000` | Most client connections open at once; more wait in the OS accept queue. Keep it below the process's file-descriptor limit |
 | `FERROPING_METRICS_ENABLED` | `true` | Serve `/metrics` |
 | `FERROPING_METRICS_TOKEN` | unset | When set, `/metrics` requires `Authorization: Bearer <token>`. Must not be empty |
@@ -210,6 +221,10 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 - `docker-compose.yml`: standalone with Let's Encrypt;
 - `docker-compose.caddy.yml` with a `Caddyfile`, and `nginx.conf`: behind a proxy;
 - `ferroping.service`: a hardened systemd unit.
+
+The Compose files read the admin password (and, for `docker-compose.yml`, the API
+key) from your shell or an `.env` file next to them, and refuse to start without
+them: `FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`.
 
 ### Health endpoints
 
@@ -309,6 +324,11 @@ Then link it to checks and press **Test**.
 Each alert includes the check name, its new status, the last ping time, and a
 link to the dashboard. Delivery works like this:
 
+- **At least once.** An alert is marked sent only after the endpoint accepted
+  it. If ferroping stops (or the request times out) after the endpoint got it
+  but before that is recorded, the alert is sent again. Webhook JSON v1 carries
+  no event id; a receiver that must not act twice can de-duplicate on
+  `check_id`, `status` and `at`.
 - **Retried for about a day.** A failed delivery is retried with exponential
   backoff (10 s, 30 s, 90 s, … then once an hour), for about a day (30
   attempts). After that it counts as failed in the logs and in `/metrics`.
@@ -444,6 +464,12 @@ Measured in a Docker container limited to **1 CPU**, with 100 000 checks pinged
 round-robin (the database's worst case). Details and method:
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
+**These numbers were measured on 2026-12-02, before the pre-release hardening.**
+v0.1.0 (connection limits, header and body timeouts, security headers) saves about
+10–15% fewer pings per second: 84–91% of the earlier build's rate on the same host and
+compiler. Optimising this is planned for v0.2. On a later, slower host day, the
+hardened build saved 14 400–14 800 pings/s when paced at 20 000/s with 100 000 checks.
+
 | Scenario | Accepted pings/s | Saved pings/s | p99 latency |
 |---|---|---|---|
 | Plain HTTP, 25 000/s offered | 25 000 | **23 500** | 3.0 ms |
@@ -451,7 +477,8 @@ round-robin (the database's worst case). Details and method:
 | TLS (cert files), overload | 18 300 | 15 200 | 3.9 ms |
 | Behind Caddy on the same CPU | 8 200 | 8 100 | 21.6 ms |
 
-Memory: ~15 MB idle with 10 000 checks; 70–100 MB with 100 000 checks.
+Memory: ~15 MB idle with 10 000 checks; 70–100 MB with 100 000 checks
+(113–160 MB under overload with the hardened build).
 
 ## Roadmap
 

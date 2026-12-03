@@ -113,8 +113,13 @@ event written. Then it merges the staged pings and closes its connection.
 ### Listeners
 
 `server.rs` supports plain TCP, Unix sockets, TLS from files and ACME
-(Let's Encrypt, TLS-ALPN-01). The TLS modes use its own accept loop on
-`tokio-rustls`. TLS code is behind the default `tls` Cargo feature.
+(Let's Encrypt, TLS-ALPN-01). Every mode, and the optional HTTP → HTTPS
+redirect listener, runs on one hand-written accept loop (`serve_listener`,
+hyper-util): a 10 s header read timeout, a cap on open connections
+(`max_connections`) and a bounded shutdown drain. The TLS modes add a
+`tokio-rustls` handshake in front of it. TLS code is behind the default `tls`
+Cargo feature. The request bodies read before authentication (pings, the login
+form) have their own 10 s deadline (`http::read_body`).
 
 ## Design decisions worth knowing
 

@@ -28,8 +28,25 @@ a password store.
 ferroping backup /backups/ferroping-$(date +%F).db
 ```
 
-(In Docker: `docker exec <container> ferroping backup /data/backup.db`, then copy it
-out.)
+In Docker, the binary is `/ferroping` (it is not on `PATH`). Write the backup inside
+the data volume, then copy it out:
+
+```sh
+docker exec <container> /ferroping backup /data/backup-$(date +%F).db
+docker cp <container>:/data/backup-$(date +%F).db .
+```
+
+The image has no shell and no `rm`: remove old copies from the volume through any
+other container that mounts it (for example `docker run --rm -v ferroping-data:/data
+alpine rm /data/backup-2026-01-01.db`).
+
+With systemd and `DynamicUser=yes` (as in `examples/ferroping.service`) there is no
+fixed service user to run it as. Run it as root **while the service is running**, so
+the `-wal` and `-shm` files already exist and stay owned by the service:
+
+```sh
+sudo ferroping --config /etc/ferroping/ferroping.toml backup /var/backups/ferroping-$(date +%F).db
+```
 
 - It writes a consistent, compacted copy with SQLite's `VACUUM INTO`. This is safe
   while the server runs: the database is in WAL mode, so the backup reads a snapshot

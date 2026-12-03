@@ -41,7 +41,8 @@ trên một CPU.
 ### Docker
 
 ```sh
-docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
+docker run -d --name ferroping --restart unless-stopped --stop-timeout 30 \
+  -p 8000:8000 -v ferroping-data:/data \
   -e FERROPING_BASE_URL=http://localhost:8000 \
   -e FERROPING_ADMIN_PASSWORD=change-me \
   -e FERROPING_API_KEY=change-me-too \
@@ -49,6 +50,16 @@ docker run -d --name ferroping -p 8000:8000 -v ferroping-data:/data \
 ```
 
 Mở <http://localhost:8000>, đăng nhập, tạo một check và sao chép URL ping của nó.
+
+`--stop-timeout 30` cho ferroping đủ thời gian ghi nốt các ping còn trong hàng đợi khi
+dừng (mặc định của Docker là 10 s). Image chạy dưới user `65532`, không phải root. Volume
+có tên (như trên) tự có đúng chủ sở hữu. Nếu muốn dùng một thư mục trên máy host, hãy
+giao nó cho user đó trước:
+
+```sh
+sudo mkdir -p /srv/ferroping && sudo chown 65532:65532 /srv/ferroping
+docker run ... -v /srv/ferroping:/data ...
+```
 
 Khi chạy thử cục bộ như vậy, ferroping ghi hai cảnh báo lúc khởi động và cả hai đều bình thường: `base_url` trỏ về chính máy này (loopback) trong khi container lắng nghe trên mọi địa chỉ, và cookie phiên không được đặt cờ `Secure` vì `base_url` là `http://` thuần. Cả hai biến mất khi `FERROPING_BASE_URL` là một URL `https://` thật, như trong triển khai thực tế (xem [Triển khai](#triển-khai)).
 
@@ -160,7 +171,7 @@ bằng dấu phẩy.
 | `FERROPING_WRITER_BATCH_MAX` | `5000` | Số sự kiện trong một transaction |
 | `FERROPING_WRITER_FLUSH_MS` | `150` | Thời gian tối đa một ping chờ trước khi được ghi |
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Số ping được phép chờ ghi; vượt quá thì trả `503` |
-| `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Số byte body được phép chờ ghi (64 MiB); vượt quá thì trả `503` |
+| `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Số byte body được phép chờ ghi (64 MiB); vượt quá thì trả `503`. Số byte được trả lại khi writer lấy ping ra khỏi hàng đợi, không phải khi đã lưu: trong lúc ghi cơ sở dữ liệu đang lỗi, lô đang được thử lại cũng giữ body của nó, nên bộ nhớ dành cho body có thể lên gần gấp đôi giá trị này |
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check |
 | `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn lịch sử cũ một lần |
@@ -170,7 +181,7 @@ bằng dấu phẩy.
 | `FERROPING_ACME_DOMAINS` | trống | Lấy chứng chỉ Let's Encrypt cho các domain này |
 | `FERROPING_ACME_EMAIL` | chưa đặt | Email liên hệ cho Let's Encrypt |
 | `FERROPING_ACME_STAGING` | `false` | Dùng server staging của Let's Encrypt (để thử) |
-| `FERROPING_HTTP_REDIRECT_LISTEN` | chưa đặt | Khi bật TLS, nghe thêm ở đây (ví dụ `0.0.0.0:80`) và chuyển hướng sang HTTPS |
+| `FERROPING_HTTP_REDIRECT_LISTEN` | chưa đặt | Khi bật TLS, nghe thêm ở đây (ví dụ `0.0.0.0:80`) và chuyển hướng mọi request tới cùng đường dẫn trên host của `base_url`, khi đó `base_url` phải là `https://` (header `Host` của client không được dùng) |
 | `FERROPING_MAX_CONNECTIONS` | `10000` | Số kết nối client mở cùng lúc tối đa; kết nối vượt quá sẽ chờ trong hàng đợi accept của hệ điều hành. Nên đặt thấp hơn giới hạn file descriptor của process |
 | `FERROPING_METRICS_ENABLED` | `true` | Bật `/metrics` |
 | `FERROPING_METRICS_TOKEN` | chưa đặt | Khi đặt, `/metrics` yêu cầu `Authorization: Bearer <token>`. Không được để trống |
@@ -203,6 +214,10 @@ Thư mục [`examples/`](examples/) có:
 - `docker-compose.yml`: chạy độc lập với Let's Encrypt;
 - `docker-compose.caddy.yml` kèm `Caddyfile`, và `nginx.conf`: chạy sau proxy;
 - `ferroping.service`: unit systemd đã được siết bảo mật.
+
+Các file Compose đọc mật khẩu admin (và, với `docker-compose.yml`, cả API key) từ
+shell hoặc từ file `.env` nằm cạnh chúng, và không chịu khởi động nếu thiếu:
+`FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`.
 
 ### Endpoint sức khỏe
 
@@ -301,6 +316,11 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 Mỗi cảnh báo gồm tên check, trạng thái mới, thời điểm ping cuối và link tới
 dashboard. Cách gửi cảnh báo:
 
+- **Ít nhất một lần.** Cảnh báo chỉ được đánh dấu đã gửi sau khi endpoint nhận
+  nó. Nếu ferroping dừng (hoặc request hết thời gian chờ) sau khi endpoint đã
+  nhận nhưng trước khi việc đó được ghi lại, cảnh báo sẽ được gửi lại. JSON
+  webhook v1 không có id sự kiện; bên nhận không được xử lý hai lần có thể lọc
+  trùng theo `check_id`, `status` và `at`.
 - **Thử lại trong khoảng một ngày.** Gửi lỗi thì được thử lại với backoff tăng
   dần (10 s, 30 s, 90 s, … rồi mỗi giờ một lần), trong khoảng một ngày (30
   lần). Sau đó cảnh báo được tính là thất bại trong log và trong `/metrics`.
@@ -434,6 +454,12 @@ và chạy bản cũ. Xem [`docs/operations.md`](docs/operations.md#upgrading-an
 lượt (trường hợp tệ nhất cho cơ sở dữ liệu). Chi tiết và cách đo:
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
+**Các số dưới đây đo ngày 2026-12-02, trước đợt gia cố bảo mật trước phát hành.**
+v0.1.0 (giới hạn kết nối, timeout cho header và body, header bảo mật) lưu được ít hơn
+khoảng 10–15% ping mỗi giây: 84–91% tốc độ của bản trước, cùng máy và cùng trình biên
+dịch. Việc tối ưu được lên kế hoạch cho v0.2. Vào một ngày máy chậm hơn, bản đã gia cố
+lưu được 14.400–14.800 ping/s khi gửi đều 20.000/s với 100.000 check.
+
 | Kịch bản | Ping nhận/s | Ping lưu/s | Độ trễ p99 |
 |---|---|---|---|
 | HTTP thường, gửi 25.000/s | 25.000 | **23.500** | 3,0 ms |
@@ -441,7 +467,8 @@ lượt (trường hợp tệ nhất cho cơ sở dữ liệu). Chi tiết và c
 | TLS (file chứng chỉ), quá tải | 18.300 | 15.200 | 3,9 ms |
 | Sau Caddy chạy trên cùng CPU | 8.200 | 8.100 | 21,6 ms |
 
-Bộ nhớ: khoảng 15 MB lúc rảnh với 10.000 check; 70–100 MB với 100.000 check.
+Bộ nhớ: khoảng 15 MB lúc rảnh với 10.000 check; 70–100 MB với 100.000 check
+(113–160 MB khi quá tải với bản đã gia cố).
 
 ## Lộ trình
 
