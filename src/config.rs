@@ -182,6 +182,18 @@ impl Config {
                 "base_url must start with http:// or https://".into(),
             ));
         }
+        // Checked here, not only when the listener starts, so that
+        // `check-config` rejects it too. `Redirect::new` keeps its own check.
+        if self.http_redirect_listen.is_some()
+            && !self
+                .base_url
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        {
+            return Err(ConfigError::Invalid(
+                "http_redirect_listen needs an https:// base_url to redirect to".into(),
+            ));
+        }
         // An empty secret is almost always a missing variable (`${API_KEY}`
         // with API_KEY unset), and an empty api_key would match an empty
         // header. Refuse it loudly instead of silently turning auth off or on.
@@ -403,6 +415,19 @@ mod tests {
         assert_eq!(c.pings_kept_per_check, 100);
         assert!(c.trusted_proxies.is_empty());
         assert!(!c.allow_private_targets);
+    }
+
+    #[test]
+    fn redirect_listener_needs_an_https_base_url() {
+        let with = |base_url: &str| {
+            let mut c = Config::from_figment(Config::figment_defaults()).unwrap();
+            c.http_redirect_listen = Some("0.0.0.0:80".into());
+            c.base_url = base_url.into();
+            c.validate()
+        };
+        let err = with("http://ping.example.com").unwrap_err().to_string();
+        assert!(err.contains("http_redirect_listen"), "{err}");
+        assert!(with("https://ping.example.com").is_ok());
     }
 
     #[test]
