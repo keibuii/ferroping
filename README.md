@@ -142,6 +142,14 @@ start, so even endless 503s cannot silence alerts. The trade-off: after ferropin
 impaired, a real outage is reported at most one grace period late. A check that was
 already `down` stays `down` across a restart and is not alerted again.
 
+**Cron schedules across a daylight-saving change.** On the spring-forward day a run
+whose time falls in the skipped hour (say `30 2 * * *` in `Europe/Berlin`) is expected
+at 03:00 local, right after the jump, as Vixie cron and cronie run it. On the
+fall-back day a repeated time counts once, at its first occurrence. A host scheduler
+that skips the missing hour instead of running the job after the jump sends no ping
+that day, which means one false DOWN a year. Use a larger grace, or avoid scheduling
+between 02:00 and 03:00 local time.
+
 ### Migrating from Healthchecks
 
 Only the ping URLs are compatible; the REST API is ferroping's own.
@@ -304,7 +312,8 @@ be at least 60 and at most 31536000 (one year), as in Healthchecks; anything els
 a `400`. Optional fields:
 
 - `ping_key`: keep an existing ping URL's UUID (default: a new random one).
-  Another check already using it gives `409 conflict`;
+  It must not equal another check's `ping_key` or `id`; otherwise the answer is
+  `409 conflict`;
 - `description`, `tags`;
 - `channels`: a list of channel ids to notify.
 

@@ -71,6 +71,12 @@ All notable changes to this project are documented here. The format follows
   among them is the one alert that can be lost. On power loss, the last
   ping-only batches can also roll back; status changes and their alerts are
   flushed to disk.
+- A cron time in the hour skipped by a spring-forward jump (for example
+  `30 2 * * *` in `Europe/Berlin`) is expected at 03:00 local, right after the
+  jump; a repeated fall-back time counts once. A host scheduler that skips the
+  missing hour instead of running the job after the jump sends no ping that day,
+  which gives one false DOWN a year: use a larger grace or avoid scheduling
+  between 02:00 and 03:00 local time.
 - Every check is kept in memory: about 500–600 bytes each.
 - While merging staged pings (about every 1.5 s at full load), ferroping holds
   SQLite's write lock for up to about 0.5 s. Other writes wait for it.

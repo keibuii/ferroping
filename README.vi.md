@@ -135,6 +135,14 @@ cảnh báo. Đánh đổi: sau khi ferroping gặp sự cố, một sự cố t
 khoảng ân hạn. Check đã `down` từ trước vẫn giữ `down` sau khi khởi động lại và không bị
 báo lại.
 
+**Lịch cron khi chuyển giờ mùa hè.** Vào ngày đồng hồ nhảy tới, một lần chạy có giờ rơi
+vào khoảng bị bỏ qua (ví dụ `30 2 * * *` ở `Europe/Berlin`) được kỳ vọng lúc 03:00 giờ
+địa phương, ngay sau lúc nhảy, giống cách Vixie cron và cronie chạy nó. Vào ngày đồng hồ
+lùi lại, giờ lặp hai lần chỉ được tính một lần, ở lần xuất hiện đầu tiên. Nếu bộ lập
+lịch trên máy chủ bỏ qua giờ không tồn tại thay vì chạy tác vụ sau lúc nhảy, ngày đó sẽ
+không có ping và bạn nhận một báo DOWN giả mỗi năm. Hãy đặt ân hạn lớn hơn, hoặc tránh
+lập lịch trong khoảng 02:00 đến 03:00 giờ địa phương.
+
 ### Chuyển từ Healthchecks sang
 
 Chỉ URL ping là tương thích; REST API là thiết kế riêng của ferroping.
@@ -297,7 +305,8 @@ Phản hồi có `id` công khai của check (do server chọn; gửi `id` lên 
 đến 31536000 (một năm), giống Healthchecks; giá trị khác bị trả `400`. Các trường tùy chọn:
 
 - `ping_key`: giữ UUID của một URL ping có sẵn (mặc định: một UUID ngẫu nhiên
-  mới). Nếu check khác đã dùng nó thì trả `409 conflict`;
+  mới). Nó không được trùng `ping_key` hoặc `id` của check khác, nếu không sẽ trả
+  `409 conflict`;
 - `description`, `tags`;
 - `channels`: danh sách id kênh cần báo.
 
