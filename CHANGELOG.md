@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-03
 
 ### Added
 
@@ -15,6 +15,8 @@ All notable changes to this project are documented here. The format follows
 - **Notifications** via Telegram, Slack, Discord and webhooks, through a durable
   outbox with retries.
 - **Web dashboard** (askama + HTMX) and REST API `/api/v1` with API-key auth.
+  The dashboard shows the ferroping icon in its header, and serves it as an SVG
+  favicon, a `favicon.ico` and an `apple-touch-icon.png`.
 - **Listen modes**: plain HTTP, Unix socket, TLS from files, and automatic TLS
   with Let's Encrypt (TLS-ALPN-01). An optional HTTP → HTTPS redirect.
   Proxy-aware client IPs through `trusted_proxies`.
