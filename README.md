@@ -1,3 +1,5 @@
+<img src="static/favicon.svg" width="96" height="96" alt="ferroping logo">
+
 # ferroping
 
 **Lightweight, high-throughput heartbeat monitor written in Rust 🦀**

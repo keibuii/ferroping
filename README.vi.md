@@ -1,3 +1,5 @@
+<img src="static/favicon.svg" width="96" height="96" alt="Logo ferroping">
+
 # ferroping
 
 **Công cụ giám sát heartbeat nhẹ, chịu tải cao, viết bằng Rust 🦀**
