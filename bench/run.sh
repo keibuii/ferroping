@@ -178,9 +178,13 @@ if [ "$PREFILL" = "1" ]; then
   start_ferroping http://fpb-ferroping:8000/healthz
   FP_ENV=("${FP_SAVE[@]}")
   log "prefill: $want pings"
-  while :; do
+  # Bounded: 20 rounds of 30 s is far more than any sane prefill needs.
+  for try in $(seq 1 21); do
     have=$(metric ferroping_writer_events_total)
     [ "${have:-0}" -ge "$want" ] && break
+    if [ "$try" = 21 ]; then
+      echo "!! prefill: only ${have:-0} of $want events saved after 20 rounds" >&2; exit 1
+    fi
     loadgen run --base http://fpb-ferroping:8000 --ids /out/ids.txt --concurrency "$CONCURRENCY" \
       --duration 30 --rate 0 > /dev/null
   done
@@ -195,6 +199,7 @@ run_scenario() { # name base container-to-measure...
   local idle_cg; idle_cg=$(cgmem fpb-ferroping)
   local w0; w0=$(metric ferroping_writer_events_total)
   start_sampler "$name"
+  local t0; t0=$(date +%s)
   log "$name: load for ${DURATION}s at concurrency $CONCURRENCY rate ${RATE:-max} (idle RSS $idle)"
   loadgen run --base "$base" --ids /out/ids.txt --concurrency "$CONCURRENCY" \
     --duration "$DURATION" --rate "$RATE" --insecure > "$OUT/$name.txt" &
@@ -206,6 +211,7 @@ run_scenario() { # name base container-to-measure...
   local extra=""
   for c in "$@"; do extra="$extra $c-rss=$(rss "$c") $c-cpu=$(cpu "$c")"; done
   wait $pid
+  local t1; t1=$(date +%s)
   stop_sampler
   local w1; w1=$(metric ferroping_writer_events_total)
   local errors; errors=$(metric ferroping_writer_errors_total)
@@ -222,10 +228,14 @@ run_scenario() { # name base container-to-measure...
     [ -n "$extra" ] && echo "extra        $extra"
     if [ -s "$OUT/$name.samples" ]; then
       # saved/s between consecutive samples: shows dips (e.g. retention passes).
-      awk 'NR == 1 { next } NR > 2 && $3 != "" && p != "" && $2 > t {
+      # Only intervals inside the load window count (1 s margin at each end, for
+      # clock skew between this host and the Docker VM); the samples file keeps all.
+      awk -v t0="$((t0 + 1))" -v t1="$((t1 - 1))" '
+           NR == 1 { next }
+           $3 != "" && p != "" && $2 > t && pe >= t0 && $1 <= t1 {
              r = ($3 - p) / ($2 - t); if (n == 0 || r < lo) lo = r; if (r > hi) hi = r; n++ }
-           $3 != "" { p = $3; t = $2 }
-           END { if (n) printf "sampled       %d intervals, saved/s min %.0f max %.0f\n", n, lo, hi }' \
+           $3 != "" { p = $3; t = $2; pe = $1 }
+           END { if (n) printf "sampled       %d intervals under load, saved/s min %.0f max %.0f\n", n, lo, hi }' \
         "$OUT/$name.samples"
     fi
   } >> "$OUT/$name.txt"
