@@ -64,7 +64,7 @@ impl SchedulerHandle {
 /// heap entry whose time differs from it is stale and skipped when popped, so
 /// repeated rescheduling cannot make the heap grow without bound.
 #[derive(Debug, Default)]
-pub struct DeadlineQueue {
+pub(crate) struct DeadlineQueue {
     heap: BinaryHeap<Reverse<(DateTime<Utc>, CheckId)>>,
     scheduled: HashMap<CheckId, DateTime<Utc>>,
 }
@@ -111,10 +111,6 @@ impl DeadlineQueue {
     /// Number of checks scheduled.
     pub fn len(&self) -> usize {
         self.scheduled.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.scheduled.is_empty()
     }
 }
 

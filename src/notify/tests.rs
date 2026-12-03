@@ -895,9 +895,9 @@ async fn per_channel_batch_is_capped() {
     assert_eq!(server.received_requests().await.unwrap().len(), 15);
 }
 
-/// The per-channel cap is applied inside the query, not after it: a dead
-/// channel with more due rows than the whole window (100) must not fill it,
-/// or every healthy channel's alerts would wait behind it.
+/// The per-channel cap is applied per channel in `due()`, not to the whole
+/// window: a dead channel with more due rows than the whole window (100) must
+/// not fill it, or every healthy channel's alerts would wait behind it.
 #[tokio::test]
 async fn dead_channel_does_not_starve_others() {
     let dead = MockServer::start().await;

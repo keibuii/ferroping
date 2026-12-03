@@ -61,7 +61,7 @@ impl PingRequest {
 
 /// A timestamped ping, as `on_ping` consumes it.
 #[derive(Debug, Clone)]
-pub struct PingInput {
+pub(crate) struct PingInput {
     pub kind: PingKind,
     pub rid: Option<String>,
     pub at: DateTime<Utc>,
@@ -146,7 +146,7 @@ fn reason_for(kind: PingKind) -> String {
 }
 
 /// Apply one ping to a check.
-pub fn on_ping(check: &mut Check, input: PingInput) -> PingOutcome {
+pub(crate) fn on_ping(check: &mut Check, input: PingInput) -> PingOutcome {
     check.n_pings += 1;
     let mut duration_ms = None;
     let mut flip = None;

@@ -54,14 +54,16 @@ const CHECKS_PER_TX: usize = 200;
 ///
 /// Both lookups walk the `(check_seq, id)` index on `pings_main`, so the cost depends on that
 /// check's rows only — never on the size of the whole table.
-pub const TRIM_PINGS_SQL: &str = "WITH c AS (SELECT seq FROM checks WHERE id = ?1) \
+pub(crate) const TRIM_PINGS_SQL: &str = "WITH c AS (SELECT seq FROM checks WHERE id = ?1) \
      DELETE FROM pings_main WHERE check_seq = (SELECT seq FROM c) AND id < \
      (SELECT id FROM pings_main WHERE check_seq = (SELECT seq FROM c) ORDER BY id DESC LIMIT 1 OFFSET ?2)";
 
 /// Same for flips, never removing one that still has a pending notification.
+/// `NOT EXISTS` looks each candidate up through the `outbox_flip` index;
+/// `NOT IN (SELECT ...)` would first collect every pending outbox row.
 const TRIM_FLIPS_SQL: &str = "DELETE FROM flips WHERE check_id = ?1 AND id < \
      (SELECT id FROM flips WHERE check_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2) \
-     AND id NOT IN (SELECT flip_id FROM outbox WHERE state = 'pending')";
+     AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.flip_id = flips.id AND state = 'pending')";
 
 /// One retention pass over `changed` checks, plus old outbox rows.
 pub async fn run_once(
@@ -117,7 +119,7 @@ pub type Seen = (i64, Status);
 
 /// Checks whose ping count or status moved since the last pass. Updates
 /// `seen` and forgets checks that no longer exist.
-pub fn changed_checks(
+pub(crate) fn changed_checks(
     current: Vec<(CheckId, Seen)>,
     seen: &mut HashMap<CheckId, Seen>,
 ) -> Vec<CheckId> {
@@ -384,6 +386,26 @@ mod tests {
         let plan = plan.join(" | ");
         assert!(plan.contains("pings_check"), "{plan}");
         assert!(!plan.contains("SCAN pings"), "{plan}");
+    }
+
+    /// The pending-outbox guard on the flip trim is a lookup through
+    /// `outbox_flip` per candidate flip, not a list of every pending row.
+    #[tokio::test]
+    async fn flip_trim_uses_the_outbox_flip_index() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {TRIM_FLIPS_SQL}"
+        )))
+        .bind("x")
+        .bind(99i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let plan: Vec<String> = rows.into_iter().map(|r| r.3).collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("outbox_flip"), "{plan}");
+        assert!(plan.contains("flips_check_id"), "{plan}");
+        assert!(!plan.contains("SCAN outbox"), "{plan}");
     }
 
     /// A merge that keeps failing must not stop retention: old rows in

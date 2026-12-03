@@ -35,7 +35,7 @@ use crate::writer::WriteEvent;
 
 /// Requests larger than this are rejected outright (stored bodies are truncated
 /// much earlier, to `ping_body_limit`).
-pub const MAX_REQUEST_BODY: usize = 1 << 20;
+pub(crate) const MAX_REQUEST_BODY: usize = 1 << 20;
 
 pub fn routes() -> Router<AppState> {
     let methods = MethodFilter::GET
@@ -103,7 +103,7 @@ fn not_found() -> Response {
 }
 
 /// Keep at most `limit` bytes, cutting on a UTF-8 character boundary.
-pub fn truncate_body(bytes: &[u8], limit: usize) -> String {
+pub(crate) fn truncate_body(bytes: &[u8], limit: usize) -> String {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(limit.saturating_add(4))]);
     if text.len() <= limit {
         return text.into_owned();

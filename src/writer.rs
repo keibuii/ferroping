@@ -200,8 +200,11 @@ async fn update_runtimes(
     Ok(())
 }
 
-/// Persist a batch of events in one transaction.
-pub async fn write_batch(
+/// Persist a batch of events in one transaction, on a connection taken from
+/// the pool. Only tests use it: the writer keeps its own connection and calls
+/// `write_batch_on`.
+#[cfg(test)]
+pub(crate) async fn write_batch(
     pool: &SqlitePool,
     events: &[WriteEvent],
 ) -> Result<BatchStats, sqlx::Error> {
