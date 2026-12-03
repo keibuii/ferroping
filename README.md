@@ -466,8 +466,8 @@ round-robin (the database's worst case). Details and method:
 
 **These numbers were measured on 2026-12-02, before the pre-release hardening.**
 v0.1.0 (connection limits, header and body timeouts, security headers) saves about
-10–15% fewer pings per second: 84–91% of the earlier build's rate on the same host and
-compiler. Optimising this is planned for v0.2. On a later, slower host day, the
+10–15% fewer pings per second: 84% of the earlier build's rate on the same host with the same
+compiler (91% in an earlier run where the earlier build used a newer compiler). Optimising this is planned for v0.2. On a later, slower host day, the
 hardened build saved 14 400–14 800 pings/s when paced at 20 000/s with 100 000 checks.
 
 | Scenario | Accepted pings/s | Saved pings/s | p99 latency |

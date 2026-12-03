@@ -86,7 +86,7 @@ write queue adds ~40 MB. The Docker image is 18.6 MB.
 
 | Target (design §8) | Result |
 |---|---|
-| ≥ 20k pings/s plain HTTP, 1 CPU | **Met before hardening** (2026-12-02): 32.6k/s saved with 10k checks; 23.5k/s sustained with 100k checks hit round-robin. **Not shown for the hardened v0.1.0 build:** paced at 20 000/s with 100k checks it saved 14 420–14 822/s on 2026-12-03, on a host that ran about half as fast as on 12-02 (main itself: 8.0–9.2k saved/s overload against 16.7k). On the same host and compiler, the hardened build saves 84–91% of main's saved/s. Accepted for v0.1 by the owner (2026-12-03); see "Regression status" below. |
+| ≥ 20k pings/s plain HTTP, 1 CPU | **Met before hardening** (2026-12-02): 32.6k/s saved with 10k checks; 23.5k/s sustained with 100k checks hit round-robin. **Not shown for the hardened v0.1.0 build:** paced at 20 000/s with 100k checks it saved 14 420–14 822/s on 2026-12-03, on a host that ran about half as fast as on 12-02 (main itself: 8.0–9.2k saved/s overload against 16.7k). On the same host, the hardened build saves 84% of main's saved/s with the same compiler (91% in an earlier run where main used a newer compiler). Accepted for v0.1 by the owner (2026-12-03); see "Regression status" below. |
 | Idle RSS < 30 MB | **Met with 10k checks** (14.9 MB). Not met with 100k checks (~66 MB): the registry keeps every check in RAM. |
 | 100k checks in memory | **Met**: 100k checks load, work, and survive restarts. |
 
@@ -387,8 +387,9 @@ loop in `server.rs`, about a third of it in the `security_headers` layer.
 
 ### Regression status
 
-**Accepted for v0.1 (owner decision, 2026-12-03).** The hardened build saves 84–91% of
-`main`'s pings per second and answers ~81–87% of its requests per second, same compiler,
+**Accepted for v0.1 (owner decision, 2026-12-03).** The hardened build saves 84% of
+`main`'s pings per second with the same compiler (91% in an earlier run where `main`
+used rustc 1.100.1 and the branch 1.94) and answers ~81–83% of its requests per second,
 same host. The cause is the hand-written accept loop (`server::serve_listener`), about a
 third of it in the `security_headers` layer. The security headers stay. Optimising
 `serve_listener` is planned for v0.2. The CHANGELOG lists this under "Known limitations",

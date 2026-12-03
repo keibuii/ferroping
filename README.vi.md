@@ -456,8 +456,8 @@ lượt (trường hợp tệ nhất cho cơ sở dữ liệu). Chi tiết và c
 
 **Các số dưới đây đo ngày 2026-12-02, trước đợt gia cố bảo mật trước phát hành.**
 v0.1.0 (giới hạn kết nối, timeout cho header và body, header bảo mật) lưu được ít hơn
-khoảng 10–15% ping mỗi giây: 84–91% tốc độ của bản trước, cùng máy và cùng trình biên
-dịch. Việc tối ưu được lên kế hoạch cho v0.2. Vào một ngày máy chậm hơn, bản đã gia cố
+khoảng 10–15% ping mỗi giây: 84% tốc độ của bản trước, cùng máy và cùng trình biên
+dịch (91% ở một lần đo trước đó, khi bản trước dùng trình biên dịch mới hơn). Việc tối ưu được lên kế hoạch cho v0.2. Vào một ngày máy chậm hơn, bản đã gia cố
 lưu được 14.400–14.800 ping/s khi gửi đều 20.000/s với 100.000 check.
 
 | Kịch bản | Ping nhận/s | Ping lưu/s | Độ trễ p99 |

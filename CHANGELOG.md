@@ -74,9 +74,10 @@ All notable changes to this project are documented here. The format follows
 - Every check is kept in memory: about 500–600 bytes each.
 - While merging staged pings (about every 1.5 s at full load), ferroping holds
   SQLite's write lock for up to about 0.5 s. Other writes wait for it.
-- **Throughput is 10–15% below the pre-hardening build.** On the same host and
-  compiler, v0.1.0 saves 84–91% of the pings per second of the build measured on
-  2026-12-02, and answers ~81–87% of its requests per second. The cost is in
+- **Throughput is 10–15% below the pre-hardening build.** Against `main`
+  on the same host, v0.1.0 saves 84% of its pings per second with the same
+  compiler (91% in an earlier run where `main` used a newer compiler), and
+  answers ~81–83% of its requests per second. The cost is in
   the new accept loop (`server::serve_listener`), about a third of it in the
   security headers. Accepted for v0.1; optimising the accept loop is planned for
   v0.2. See "Regression status" in [`bench/RESULTS.md`](bench/RESULTS.md).
