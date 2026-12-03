@@ -1,4 +1,4 @@
-//! Reading ping logs and flips (writing happens in `tasks/writer.rs`), plus the
+//! Reading ping logs and flips (writing happens in `tasks/writer/`), plus the
 //! staged-ping merge that both the writer and retention run.
 //!
 //! Pings are stored in two tables (`pings_new`, `pings_main`) and read through

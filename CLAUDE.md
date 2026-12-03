@@ -90,7 +90,7 @@ Put a new module in the folder of its layer; keep the root to those three files.
 Status is authoritative in memory. The DB is the durable copy, reloaded at startup
 (`app::build_with`).
 
-**Single writer.** `tasks/writer.rs` is the only code that writes pings, flips and runtime
+**Single writer.** `tasks/writer/` is the only code that writes pings, flips and runtime
 state.
 - It runs on its own thread: under a multi-thread runtime, `spawn_blocking` starts a
   `current_thread` runtime; under a `current_thread` runtime (tests) it runs inline.
@@ -177,8 +177,8 @@ required: the `scratch` Docker image has no `/tmp`, and without it SQLite fails 
 ## Testing patterns
 
 - **Unit tests** live in `#[cfg(test)] mod tests` beside the code, or in
-  `src/db/tests.rs` and `src/notify/tests.rs`. `db::tests::test_pool()` gives a
-  migrated pool on a temp file.
+  `src/db/tests.rs`, `src/notify/tests.rs` and `src/tasks/writer/tests.rs`.
+  `db::tests::test_pool()` gives a migrated pool on a temp file.
 - **Integration tests** (`tests/*.rs`) use `tests/common/mod.rs`:
   - `TestApp::spawn(|cfg| …)` starts the full app in-process;
   - `WriterMode::Paused` keeps the queue undrained, to test 503s and backpressure;

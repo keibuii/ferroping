@@ -2,7 +2,7 @@
 //!
 //! The database is the durable copy; the in-memory `Registry` is the fast copy.
 //! Runtime columns of `checks` are written only by the writer task (see
-//! `tasks/writer.rs`); everything here writes configuration or reads.
+//! `tasks/writer/`); everything here writes configuration or reads.
 //!
 //! Rust concepts shown here: `async fn`, the `?` operator for error propagation,
 //! `From` impls that let `?` convert one error type into another, and sqlx's

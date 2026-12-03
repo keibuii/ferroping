@@ -62,7 +62,7 @@ an in-memory registry of checks and one SQLite file.
    moment the status is correct, even before anything is on disk.
 4. **Hand off.** The handler sends a `WriteEvent` (the ping record, a snapshot of
    the check, and a flip if the status changed) and answers `200 OK`.
-5. **Write.** The writer (`tasks/writer.rs`) commits up to 5 000 events per
+5. **Write.** The writer (`tasks/writer/`) commits up to 5 000 events per
    transaction, or every 150 ms. A flip forces a commit of the current batch
    instead of waiting for the timer; if a merge of staged pings is already
    running, the commit waits for it (about 0.5 s at full load). Each flip and

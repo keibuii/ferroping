@@ -25,7 +25,7 @@ module starts with a `//!` doc listing "Rust concepts shown here"; comments expl
    module, and outbound payloads (webhook JSON) carry a version field. Flag any new
    public endpoint without a version, and any version string repeated by hand.
 3. **Logic.** Read the core files line by line: `http/ping.rs`, `domain/state.rs`,
-   `tasks/writer.rs`, `tasks/scheduler.rs`, `domain/schedule.rs`, `tasks/retention.rs`, `notify/dispatcher.rs`,
+   `tasks/writer/`, `tasks/scheduler.rs`, `domain/schedule.rs`, `tasks/retention.rs`, `notify/dispatcher.rs`,
    `http/api/v1/checks.rs`, `service/checks.rs`, `common/config.rs`. Look for: wrong edge cases (grace/timeout
    boundaries, cron/timezone, DST, zero/negative values), integer overflow / casts,
    error swallowing (`let _ =`, `.ok()`), lock held across `.await`, panics in
