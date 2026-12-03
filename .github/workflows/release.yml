@@ -108,7 +108,11 @@ jobs:
       - name: Write SHA256SUMS
         working-directory: release
         run: sha256sum ferroping-*.tar.gz > SHA256SUMS
+      # GitHub refuses to store attestations for a private repository owned by a
+      # user ("Feature not available for user-owned private repositories"). Skip
+      # it there, so a release still works; it turns on once the repo is public.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: ${{ !github.event.repository.private }}
         with:
           subject-path: |
             release/ferroping-*.tar.gz
