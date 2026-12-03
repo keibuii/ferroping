@@ -627,7 +627,7 @@ async fn pause_with_full_writer_queue_returns_503_and_changes_nothing() {
     assert_eq!(res.1["code"], "busy");
     assert_eq!(
         app.state.registry.get(&id).unwrap().status,
-        ferroping::model::Status::Up
+        ferroping::domain::model::Status::Up
     );
 }
 

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferroping::app;
-use ferroping::clock::SystemClock;
-use ferroping::server::{ListenMode, Redirect, serve};
+use ferroping::common::clock::SystemClock;
+use ferroping::http::server::{ListenMode, Redirect, serve};
 use tokio::sync::oneshot;
 
 fn free_addr() -> SocketAddr {
@@ -23,11 +23,11 @@ async fn start(
     let dir = tempfile::tempdir().unwrap();
     let cfg = common::test_config(&dir);
     let (router, state, _bg) = app::build(cfg, Arc::new(SystemClock)).await.unwrap();
-    let check = ferroping::model::Check::new(
+    let check = ferroping::domain::model::Check::new(
         uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4(),
         "c",
-        ferroping::schedule::period_secs(60),
+        ferroping::domain::schedule::period_secs(60),
         chrono::Duration::seconds(10),
         chrono::Utc::now(),
     );

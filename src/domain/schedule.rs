@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Duration, Utc};
 use croner::parser::{CronParser, Seconds};
 
-use crate::model::{Check, Schedule, Status};
+use crate::domain::model::{Check, Schedule, Status};
 
 /// Largest allowed period / grace: one year.
 pub const MAX_SECS: i64 = 31_536_000;
@@ -129,7 +129,7 @@ pub fn deadline(check: &Check) -> Option<DateTime<Utc>> {
                 // it, and expire grace after the last ping so it goes DOWN.
                 let expected = next_expected(&check.schedule, p).unwrap_or_else(|e| {
                     tracing::error!(check = %check.id, error = %e, "cannot evaluate schedule; falling back to last ping + grace");
-                    crate::metrics::SCHEDULE_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    crate::common::metrics::SCHEDULE_ERRORS_TOTAL.fetch_add(1, Ordering::Relaxed);
                     p
                 });
                 expected + check.grace
@@ -152,7 +152,7 @@ pub fn period_secs(secs: i64) -> Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Check, Schedule, Status};
+    use crate::domain::model::{Check, Schedule, Status};
     use chrono::{Datelike, Duration, TimeZone, Timelike, Utc};
 
     fn t(h: u32, m: u32, s: u32) -> DateTime<Utc> {
@@ -362,9 +362,9 @@ mod tests {
         c.last_ping_at = Some(t(12, 0, 0));
         // The counter is process-wide and tests run in parallel, so only
         // assert that it grew.
-        let before = crate::metrics::SCHEDULE_ERRORS_TOTAL.load(Relaxed);
+        let before = crate::common::metrics::SCHEDULE_ERRORS_TOTAL.load(Relaxed);
         assert_eq!(deadline(&c), Some(t(12, 1, 0)));
-        assert!(crate::metrics::SCHEDULE_ERRORS_TOTAL.load(Relaxed) > before);
+        assert!(crate::common::metrics::SCHEDULE_ERRORS_TOTAL.load(Relaxed) > before);
     }
 
     #[test]

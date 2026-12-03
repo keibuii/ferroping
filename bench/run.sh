@@ -114,7 +114,7 @@ start_ferroping() { # healthz-url extra-docker-args...
 FP_ENV=(-e RUST_LOG=warn)
 if [ -n "$RETENTION_INTERVAL" ]; then
   FP_ENV=(-e "FERROPING_RETENTION_INTERVAL_SECS=$RETENTION_INTERVAL"
-          -e "RUST_LOG=warn,ferroping::retention=debug")
+          -e "RUST_LOG=warn,ferroping::tasks::retention=debug")
 fi
 AUTH=()
 if [ -n "$METRICS_TOKEN" ]; then

@@ -7,8 +7,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::*;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::db::{self, channels, checks};
-use crate::model::{Check, Flip, Status};
-use crate::schedule::period_secs;
+use crate::domain::model::{Check, Flip, Status};
+use crate::domain::schedule::period_secs;
 
 fn t0() -> chrono::DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
@@ -294,10 +294,10 @@ async fn outbox_fixture(url: String) -> (db::SqlitePool, tempfile::TempDir, i64)
         at: t0(),
         reason: "deadline missed".into(),
     };
-    let snap = crate::state::RuntimeSnapshot::from(&c);
-    crate::writer::write_batch(
+    let snap = crate::domain::state::RuntimeSnapshot::from(&c);
+    crate::tasks::writer::write_batch(
         &pool,
-        &[crate::writer::WriteEvent::Flip {
+        &[crate::tasks::writer::WriteEvent::Flip {
             flip,
             snapshot: snap,
         }],
@@ -314,7 +314,7 @@ async fn outbox_fixture(url: String) -> (db::SqlitePool, tempfile::TempDir, i64)
 /// A clock that always reads the same time.
 struct FixedClock(DateTime<Utc>);
 
-impl crate::clock::Clock for FixedClock {
+impl crate::common::clock::Clock for FixedClock {
     fn now(&self) -> DateTime<Utc> {
         self.0
     }
@@ -326,7 +326,7 @@ fn ctx_at(pool: db::SqlitePool, clock_now: DateTime<Utc>) -> dispatcher::Dispatc
         pool,
         http: client(),
         base_url: "https://ping.example.com".into(),
-        metrics: std::sync::Arc::new(crate::metrics::Metrics::default()),
+        metrics: std::sync::Arc::new(crate::common::metrics::Metrics::default()),
         clock: std::sync::Arc::new(FixedClock(clock_now)),
         pauses: Default::default(),
         target_policy: ALLOW_PRIVATE,
@@ -528,9 +528,9 @@ async fn add_check_with_down(pool: &db::SqlitePool, channel_ids: Vec<Uuid>) -> C
 }
 
 async fn write_flip(pool: &db::SqlitePool, c: &Check, from: Status, to: Status) {
-    crate::writer::write_batch(
+    crate::tasks::writer::write_batch(
         pool,
-        &[crate::writer::WriteEvent::Flip {
+        &[crate::tasks::writer::WriteEvent::Flip {
             flip: Flip {
                 check_id: c.id,
                 from,
@@ -538,7 +538,7 @@ async fn write_flip(pool: &db::SqlitePool, c: &Check, from: Status, to: Status) 
                 at: t0(),
                 reason: "test".into(),
             },
-            snapshot: crate::state::RuntimeSnapshot::from(c),
+            snapshot: crate::domain::state::RuntimeSnapshot::from(c),
         }],
     )
     .await

@@ -45,9 +45,9 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::{Notification, NotifyError, TargetPolicy, build_notifier};
-use crate::clock::Clock;
+use crate::common::clock::Clock;
+use crate::common::metrics::{Metrics, add};
 use crate::db::{DbResult, outbox};
-use crate::metrics::{Metrics, add};
 
 /// Failed sends before a row is given up on. With [`backoff`] that is about a
 /// day of retrying, so an endpoint that is down overnight still gets the alert.

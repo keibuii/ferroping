@@ -21,13 +21,13 @@ use sqlx::SqlitePool;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::clock::{Clock, SystemClock};
-use crate::config::Config;
-use crate::metrics::Metrics;
+use crate::common::clock::{Clock, SystemClock};
+use crate::common::config::Config;
+use crate::common::metrics::Metrics;
+use crate::domain::state::Registry;
 use crate::notify::dispatcher::{Dispatcher, spawn_dispatcher};
-use crate::scheduler::{SchedulerHandle, spawn_scheduler};
-use crate::state::Registry;
-use crate::writer::{WriteEvent, WriterConfig, spawn_writer};
+use crate::tasks::scheduler::{SchedulerHandle, spawn_scheduler};
+use crate::tasks::writer::{WriteEvent, WriterConfig, spawn_writer};
 use crate::{db, http};
 
 /// Everything a request handler or background task may need.
@@ -269,7 +269,7 @@ pub async fn build_with(
         metrics.clone(),
     );
     for c in registry.list() {
-        if let Some(d) = crate::schedule::deadline(&c) {
+        if let Some(d) = crate::domain::schedule::deadline(&c) {
             scheduler.schedule(c.id, d);
         }
     }
@@ -318,9 +318,9 @@ pub async fn build_with(
         state.outbox_wake.clone(),
         state.clock.clone(),
     );
-    let retention = crate::retention::spawn_retention(
+    let retention = crate::tasks::retention::spawn_retention(
         state.pool.clone(),
-        crate::retention::RetentionConfig {
+        crate::tasks::retention::RetentionConfig {
             pings_kept: state.cfg.pings_kept_per_check,
             flips_kept: state.cfg.flips_kept_per_check,
             interval: Duration::from_secs(state.cfg.retention_interval_secs.max(1)),
@@ -371,7 +371,7 @@ pub async fn shutdown_signal() {
 /// or this timeout would fire first and leave the database open.
 pub(crate) const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 const _: () = assert!(
-    crate::writer::SHUTDOWN_RETRY_BUDGET.as_millis() < WRITER_JOIN_TIMEOUT.as_millis(),
+    crate::tasks::writer::SHUTDOWN_RETRY_BUDGET.as_millis() < WRITER_JOIN_TIMEOUT.as_millis(),
     "the writer's shutdown retry budget must be below the join timeout"
 );
 
@@ -380,7 +380,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     crate::init_tracing(cfg.log_format);
     crate::install_crypto_provider();
     // Validate the listen settings before touching the database.
-    let mode = crate::server::ListenMode::from_config(&cfg)?;
+    let mode = crate::http::server::ListenMode::from_config(&cfg)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "starting ferroping");
     // `Config`'s Debug impl redacts every secret, so this is safe to log.
     tracing::debug!(config = ?cfg, "effective configuration");
@@ -394,7 +394,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
             let addr = a
                 .parse::<SocketAddr>()
                 .with_context(|| format!("invalid http_redirect_listen {a}"))?;
-            crate::server::Redirect::new(addr, &cfg.base_url)
+            crate::http::server::Redirect::new(addr, &cfg.base_url)
         })
         .transpose()?;
     let (router, state, background) = build(cfg, Arc::new(SystemClock)).await?;
@@ -408,8 +408,8 @@ pub async fn run_until(
     router: Router,
     state: AppState,
     mut background: Background,
-    mode: crate::server::ListenMode,
-    redirect: Option<crate::server::Redirect>,
+    mode: crate::http::server::ListenMode,
+    redirect: Option<crate::http::server::Redirect>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let (died_tx, died_rx) = tokio::sync::oneshot::channel::<()>();
@@ -424,7 +424,8 @@ pub async fn run_until(
     // TLS files) can be slow: restart the hold from when pings can arrive.
     let (metrics, clock) = (state.metrics.clone(), state.clock.clone());
     let on_listening = move || metrics.start_episode(clock.now());
-    let server = crate::server::serve(router, mode, redirect, max_connections, stop, on_listening);
+    let server =
+        crate::http::server::serve(router, mode, redirect, max_connections, stop, on_listening);
     tokio::pin!(server);
     let mut died = None;
     let served = tokio::select! {
@@ -450,7 +451,7 @@ pub async fn run_until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::ListenMode;
+    use crate::http::server::ListenMode;
 
     async fn test_app(dir: &tempfile::TempDir) -> (Router, AppState, Background) {
         test_app_with(dir, |_| {}).await
@@ -468,20 +469,20 @@ mod tests {
     }
 
     /// A check in the database, and a ping event for it as the handler would queue it.
-    async fn check_and_ping(pool: &SqlitePool) -> (crate::model::Check, WriteEvent) {
-        let c = crate::model::Check::new(
+    async fn check_and_ping(pool: &SqlitePool) -> (crate::domain::model::Check, WriteEvent) {
+        let c = crate::domain::model::Check::new(
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             "c",
-            crate::schedule::period_secs(300),
+            crate::domain::schedule::period_secs(300),
             chrono::Duration::seconds(60),
             chrono::Utc::now(),
         );
         db::checks::insert(pool, &c).await.unwrap();
         let ev = WriteEvent::Ping {
-            record: crate::state::PingRecord {
+            record: crate::domain::state::PingRecord {
                 check_id: c.id,
-                kind: crate::model::PingKind::Success,
+                kind: crate::domain::model::PingKind::Success,
                 rid: None,
                 at: chrono::Utc::now(),
                 method: "GET".into(),
@@ -490,7 +491,7 @@ mod tests {
                 body: String::new(),
                 duration_ms: None,
             },
-            snapshot: crate::state::RuntimeSnapshot::from(&c),
+            snapshot: crate::domain::state::RuntimeSnapshot::from(&c),
             flip: None,
         };
         (c, ev)
@@ -577,11 +578,11 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = tempfile::tempdir().unwrap();
         let (router, state, _background) = test_app(&dir).await;
-        let c = crate::model::Check::new(
+        let c = crate::domain::model::Check::new(
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             "c",
-            crate::schedule::period_secs(300),
+            crate::domain::schedule::period_secs(300),
             chrono::Duration::seconds(60),
             chrono::Utc::now(),
         );
@@ -593,7 +594,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(crate::server::serve(
+        let server = tokio::spawn(crate::http::server::serve(
             router,
             ListenMode::Tcp(addr),
             None,
@@ -682,17 +683,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tightening_a_directory_we_do_not_own_is_not_an_error() {
+        use std::os::unix::fs::MetadataExt;
         // Never proceed when unsure: as root the chmod on "/" would succeed
-        // and actually change it. Ask the OS for the effective uid.
-        let uid = std::process::Command::new("id").arg("-u").output();
-        let non_root = matches!(
-            &uid,
-            Ok(o) if o.status.success()
-                && std::str::from_utf8(&o.stdout)
-                    .ok()
-                    .and_then(|t| t.trim().parse::<u32>().ok())
-                    .is_some_and(|n| n != 0)
-        );
+        // and actually change it. A file we just created belongs to our
+        // effective uid.
+        //
+        // Not `Command::new("id")`: a child process gets a copy of every open
+        // file, including another test's `ferroping.lock`, and an flock lasts
+        // until every copy is closed. That test then saw its own data_dir as
+        // "already in use" when it restarted the app.
+        let probe = tempfile::NamedTempFile::new().unwrap();
+        let non_root = probe.as_file().metadata().is_ok_and(|m| m.uid() != 0);
         if !non_root {
             return;
         }
@@ -721,11 +722,11 @@ mod tests {
     async fn app_starts_with_an_unreadable_check() {
         let dir = tempfile::tempdir().unwrap();
         let (router, state, background) = test_app(&dir).await;
-        let c = crate::model::Check::new(
+        let c = crate::domain::model::Check::new(
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4(),
             "bad",
-            crate::schedule::period_secs(300),
+            crate::domain::schedule::period_secs(300),
             chrono::Duration::seconds(60),
             chrono::Utc::now(),
         );

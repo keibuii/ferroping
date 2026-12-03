@@ -32,11 +32,11 @@ use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::clock::Clock;
-use crate::metrics::Metrics;
-use crate::model::CheckId;
-use crate::state::Registry;
-use crate::writer::WriteEvent;
+use crate::common::clock::Clock;
+use crate::common::metrics::Metrics;
+use crate::domain::model::CheckId;
+use crate::domain::state::Registry;
+use crate::tasks::writer::WriteEvent;
 
 /// Cheap, cloneable handle used to tell the scheduler about deadlines.
 #[derive(Debug, Clone)]
@@ -238,11 +238,11 @@ pub(crate) async fn expire_due(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::TokioClock;
-    use crate::model::{Check, PingKind, Status};
-    use crate::schedule::period_secs;
-    use crate::state::PingRequest;
-    use crate::writer::WriteEvent;
+    use crate::common::clock::TokioClock;
+    use crate::domain::model::{Check, PingKind, Status};
+    use crate::domain::schedule::period_secs;
+    use crate::domain::state::PingRequest;
+    use crate::tasks::writer::WriteEvent;
     use chrono::{Duration as CDuration, TimeZone, Utc};
     use std::time::Duration;
 
@@ -323,7 +323,7 @@ mod tests {
         }
     }
 
-    fn expect_down(ev: WriteEvent) -> crate::model::Flip {
+    fn expect_down(ev: WriteEvent) -> crate::domain::model::Flip {
         match ev {
             WriteEvent::Flip { flip, snapshot } => {
                 assert_eq!(flip.to, Status::Down);
@@ -347,8 +347,8 @@ mod tests {
         let id = c.id;
         registry.insert(c);
         let (tx, mut rx) = mpsc::channel(1);
-        let snap = crate::state::RuntimeSnapshot::from(&registry.get(&id).unwrap());
-        let filler = crate::model::Flip {
+        let snap = crate::domain::state::RuntimeSnapshot::from(&registry.get(&id).unwrap());
+        let filler = crate::domain::model::Flip {
             check_id: id,
             from: Status::New,
             to: Status::Up,
@@ -400,11 +400,11 @@ mod tests {
         let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);
         c.last_ping_at = Some(t0());
         let id = c.id;
-        let snap = crate::state::RuntimeSnapshot::from(&c);
+        let snap = crate::domain::state::RuntimeSnapshot::from(&c);
         registry.insert(c);
         handle.schedule(id, registry.deadline_of(&id).unwrap());
         // Fill the only writer slot so the scheduler has to wait.
-        let filler = crate::model::Flip {
+        let filler = crate::domain::model::Flip {
             check_id: id,
             from: Status::New,
             to: Status::Up,
@@ -617,7 +617,7 @@ mod tests {
     async fn wall_clock_jump_marks_impaired() {
         let registry = Arc::new(Registry::new());
         let (tx, mut rx) = mpsc::channel(16);
-        let clock = Arc::new(crate::clock::JumpClock::new(t0()));
+        let clock = Arc::new(crate::common::clock::JumpClock::new(t0()));
         let metrics = Arc::new(Metrics::default());
         let (handle, _join) = spawn_scheduler(registry.clone(), tx, clock.clone(), metrics.clone());
         let mut c = Check::new_for_test(period_secs(60), CDuration::seconds(10), Status::Up);

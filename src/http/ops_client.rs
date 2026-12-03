@@ -28,8 +28,8 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 
-use crate::config::Config;
-use crate::server::ListenMode;
+use crate::common::config::Config;
+use crate::http::server::ListenMode;
 
 /// Total time for one probe. Below Docker's 5 s `HEALTHCHECK --timeout`, so we
 /// report our own error instead of being killed.

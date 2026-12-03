@@ -24,14 +24,14 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::db;
+use crate::domain::model::{ChannelId, Check, CheckId, Flip, PingKey, Schedule, Status};
+use crate::domain::schedule;
+use crate::domain::state::{ListFilter, PingRecord};
 use crate::http::error::ApiError;
-use crate::model::{ChannelId, Check, CheckId, Flip, PingKey, Schedule, Status};
-use crate::schedule;
 use crate::service::checks::{
     CheckChanges, NewCheck, ScheduleInput, create_check, delete_check, list_page, pause_check,
     update_check,
 };
-use crate::state::{ListFilter, PingRecord};
 
 const MAX_LIST: u32 = 100;
 /// Checks per page of `GET /checks` when `limit` is absent, and its cap.

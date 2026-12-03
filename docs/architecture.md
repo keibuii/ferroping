@@ -57,12 +57,12 @@ an in-memory registry of checks and one SQLite file.
    is exceeded, it answers `503 Retry-After: 1`. Load is shed instead of using
    unbounded memory.
 3. **Apply in memory.** The handler applies the ping to the check in memory
-   (`state.rs`): status, last ping, run duration, next deadline. The ping's time
+   (`domain/state.rs`): status, last ping, run duration, next deadline. The ping's time
    is read under the check's lock, so `last_ping_at` never goes backwards. From this
    moment the status is correct, even before anything is on disk.
 4. **Hand off.** The handler sends a `WriteEvent` (the ping record, a snapshot of
    the check, and a flip if the status changed) and answers `200 OK`.
-5. **Write.** The writer (`writer.rs`) commits up to 5 000 events per
+5. **Write.** The writer (`tasks/writer.rs`) commits up to 5 000 events per
    transaction, or every 150 ms. A flip forces a commit of the current batch
    instead of waiting for the timer; if a merge of staged pings is already
    running, the commit waits for it (about 0.5 s at full load). Each flip and
@@ -77,7 +77,7 @@ an in-memory registry of checks and one SQLite file.
 
 ### The scheduler
 
-`scheduler.rs` keeps a min-heap of `(deadline, check)` and, per check, the
+`tasks/scheduler.rs` keeps a min-heap of `(deadline, check)` and, per check, the
 deadline currently in force. It sleeps until the earliest deadline, re-checks
 that check in the registry, and emits a `down` flip through the same writer
 channel. When a ping moves a deadline, a new entry is pushed and the old one is
@@ -112,7 +112,7 @@ event written. Then it merges the staged pings and closes its connection.
 
 ### Listeners
 
-`server.rs` supports plain TCP, Unix sockets, TLS from files and ACME
+`http/server.rs` supports plain TCP, Unix sockets, TLS from files and ACME
 (Let's Encrypt, TLS-ALPN-01). Every mode, and the optional HTTP → HTTPS
 redirect listener, runs on one hand-written accept loop (`serve_listener`,
 hyper-util): a 10 s header read timeout, a cap on open connections

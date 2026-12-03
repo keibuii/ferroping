@@ -25,8 +25,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
 use crate::app::AppState;
+use crate::common::metrics::KIND_LABELS;
 use crate::http::rate_limit::secrets_match;
-use crate::metrics::KIND_LABELS;
 
 pub fn routes(metrics_enabled: bool) -> Router<AppState> {
     let r = Router::new()
@@ -166,7 +166,7 @@ pub async fn render(state: &AppState) -> String {
         &mut out,
         "ferroping_schedule_errors_total",
         "Cron schedules that could not be evaluated (the check falls back to last ping + grace).",
-        crate::metrics::SCHEDULE_ERRORS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        crate::common::metrics::SCHEDULE_ERRORS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
     );
     counter(
         &mut out,
@@ -390,6 +390,6 @@ pub async fn render(state: &AppState) -> String {
 }
 
 /// Note that a series was left out of this scrape because its query failed.
-fn scrape_error(m: &crate::metrics::Metrics) {
+fn scrape_error(m: &crate::common::metrics::Metrics) {
     m.scrape_errors_total.fetch_add(1, Ordering::Relaxed);
 }
