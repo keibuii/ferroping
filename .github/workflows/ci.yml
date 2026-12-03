@@ -104,5 +104,7 @@ jobs:
           # Reuse layers between runs (GitHub Actions cache). The Dockerfile
           # builds dependencies in their own layer, so only ferroping itself
           # is recompiled unless Cargo.toml / Cargo.lock change.
+          # Only main saves layers (several GB with mode=max), like rust-cache's
+          # save-if above: a PR reads main's layers but cannot share its own.
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
