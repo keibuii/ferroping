@@ -683,17 +683,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tightening_a_directory_we_do_not_own_is_not_an_error() {
+        use std::os::unix::fs::MetadataExt;
         // Never proceed when unsure: as root the chmod on "/" would succeed
-        // and actually change it. Ask the OS for the effective uid.
-        let uid = std::process::Command::new("id").arg("-u").output();
-        let non_root = matches!(
-            &uid,
-            Ok(o) if o.status.success()
-                && std::str::from_utf8(&o.stdout)
-                    .ok()
-                    .and_then(|t| t.trim().parse::<u32>().ok())
-                    .is_some_and(|n| n != 0)
-        );
+        // and actually change it. A file we just created belongs to our
+        // effective uid.
+        //
+        // Not `Command::new("id")`: a child process gets a copy of every open
+        // file, including another test's `ferroping.lock`, and an flock lasts
+        // until every copy is closed. That test then saw its own data_dir as
+        // "already in use" when it restarted the app.
+        let probe = tempfile::NamedTempFile::new().unwrap();
+        let non_root = probe.as_file().metadata().is_ok_and(|m| m.uid() != 0);
         if !non_root {
             return;
         }
