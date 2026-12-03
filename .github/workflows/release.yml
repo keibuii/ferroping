@@ -36,6 +36,10 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
             exit 1
           fi
+      # Fail before building anything if CHANGELOG.md has no entry for this
+      # version: it becomes the Release's notes (see the release job).
+      - name: CHANGELOG.md has an entry
+        run: .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > /dev/null
 
   # Linux only (static musl binaries, also used for the container image).
   binaries:
@@ -208,6 +212,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The notes are this version's CHANGELOG.md section, not a list of pull
+      # requests: users want what changed, not how the repository got there.
+      - name: Release notes
+        run: .github/scripts/release-notes.sh "${GITHUB_REF_NAME#v}" > release-notes.md
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{release-*,checksums}"
@@ -218,5 +227,5 @@ jobs:
           files: |
             release/ferroping-*.tar.gz
             release/SHA256SUMS
-          generate_release_notes: true
+          body_path: release-notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
