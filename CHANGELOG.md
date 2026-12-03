@@ -68,6 +68,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Known limitations and possible follow-ups
 
+- The release binaries need the system's CA certificates and do not start
+  without them (the Docker images include them). On a minimal host, install
+  `ca-certificates` or set `SSL_CERT_FILE`.
 - A crash loses pings still waiting in the write queue: normally one batch
   (150 ms), under heavy load up to `writer_queue_capacity` events. A `fail` ping
   among them is the one alert that can be lost. On power loss, the last
