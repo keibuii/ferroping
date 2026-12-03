@@ -7,6 +7,7 @@
 //! - `#[async_trait]`: async methods in a trait that must be usable as `dyn`.
 //! - `serde` to turn the stored JSON config into a typed struct per kind.
 
+pub mod ca_roots;
 pub mod dispatcher;
 pub mod target;
 

@@ -51,6 +51,7 @@ tower-service = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+webpki-root-certs = "1.0.12"
 
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["test", "env", "toml"] }

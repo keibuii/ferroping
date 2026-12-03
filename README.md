@@ -79,11 +79,11 @@ cargo install --git https://github.com/KeiBuii/ferroping
 FERROPING_ADMIN_PASSWORD=change-me ferroping
 ```
 
-The binary reads the system's CA certificates to send alerts over HTTPS, and
-refuses to start without them ("No CA certificates were loaded from the
-system"). Most Linux distributions ship them (the `ca-certificates` package); on
-a minimal host, install that package or point `SSL_CERT_FILE` at a CA bundle.
-The Docker images include one.
+The binary sends alerts over HTTPS with the system's CA certificates. On a
+host that has none, it uses Mozilla's CA certificates compiled into it and logs
+a warning at startup: those are only as recent as the release, so install the
+`ca-certificates` package or point `SSL_CERT_FILE` at a CA bundle. The Docker
+images include one.
 
 `ferroping check-config` prints the effective configuration (secrets redacted)
 and one `warning:` line for each setting that is valid but probably wrong

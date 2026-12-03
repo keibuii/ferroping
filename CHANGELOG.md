@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The release binaries start on a host without CA certificates. They used to
+  exit with "No CA certificates were loaded from the system"; they now fall back
+  to Mozilla's CA certificates compiled into the binary and log a warning. The
+  system's certificates still come first when there are any.
+
 ## [0.1.0] - 2026-12-03
 
 ### Added
