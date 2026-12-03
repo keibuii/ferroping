@@ -40,6 +40,7 @@ button.danger { background:var(--down); border-color:var(--down); }
 form.inline { display:inline; }
 .actions { display:flex; gap:.4rem; }
 .error { color:var(--down); } .notice { background:var(--card); border-left:3px solid var(--accent); padding:.5rem .8rem; }
+.notice.warning { border-left-color:var(--down); margin-bottom:1rem; }
 .copy { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.9rem; }
 pre { background:var(--bg); padding:.5rem .7rem; border-radius:6px; overflow:auto; }

@@ -163,7 +163,8 @@ A crashed process releases the lock by itself; there is nothing to delete.
 At startup some `checks` rows could not be decoded and were skipped (log: `check
 could not be loaded; skipping it`, with the check id). Those checks receive no pings
 (a ping to them returns 404) and raise no alerts. `/readyz` stays green on purpose,
-so this is visible only in the metric and the log. Take a backup, inspect the rows
+so this is visible only in the metric, the log and a warning banner above the
+check list on the dashboard. Take a backup, inspect the rows
 named in the log with the `sqlite3` shell, fix or delete them, and restart. The metric
 is set once at startup, so it clears only after a restart.
 

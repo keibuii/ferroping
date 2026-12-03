@@ -10,6 +10,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Deserialize;
+use std::sync::atomic::Ordering;
 
 use super::auth::Session;
 use super::render;
@@ -172,6 +173,10 @@ struct ChecksPage {
     counts: Vec<(&'static str, usize)>,
     /// `(value, selected)` for the status filter's options.
     statuses: Vec<(&'static str, bool)>,
+    /// Check rows skipped at startup (the `ferroping_checks_unreadable`
+    /// metric). It is fixed for the process's life, so the banner lives in the
+    /// full page and not in the table fragment that HTMX refreshes.
+    unreadable: u64,
 }
 
 #[derive(Template)]
@@ -196,10 +201,12 @@ pub(super) async fn index(
         .iter()
         .map(|s| (s.as_str(), s.as_str() == list.status))
         .collect();
+    let unreadable = state.metrics.checks_unreadable.load(Ordering::Relaxed);
     Ok(render(&ChecksPage {
         list,
         counts,
         statuses,
+        unreadable,
     }))
 }
 

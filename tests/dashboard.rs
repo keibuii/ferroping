@@ -808,3 +808,34 @@ async fn bad_list_query_is_an_html_error() {
         assert!(body.contains("Back to the checks"), "{path}: {body}");
     }
 }
+
+/// A row that cannot be decoded at startup is skipped; the list page says so,
+/// above the auto-refreshed table so the 5 s refresh never duplicates it.
+#[tokio::test]
+async fn list_warns_when_check_rows_could_not_be_loaded() {
+    const BANNER: &str = "could not be loaded at startup";
+    let app = TestApp::spawn(|_| {}).await;
+    let id = api_create(&app, "will-break").await;
+    let cookie = login(&app).await;
+    let (_, body) = get(&app, "/", &cookie).await;
+    assert!(!body.contains(BANNER), "no banner when the count is 0");
+
+    sqlx::query("UPDATE checks SET schedule_kind = 'cron', cron_expr = 'not a cron' WHERE id = ?")
+        .bind(&id)
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    let dir = app.shutdown().await;
+    let app = TestApp::spawn_in(dir, ferroping::app::WriterMode::Normal, |_| {}).await;
+    let cookie = login(&app).await;
+    let (status, body) = get(&app, "/", &cookie).await;
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("1 check could not be loaded at startup and receives no pings"),
+        "{body}"
+    );
+    assert!(body.contains("docs/operations.md"));
+    // The refreshed fragment replaces only the table, so it carries no banner.
+    let (_, partial) = get(&app, "/partials/checks", &cookie).await;
+    assert!(!partial.contains(BANNER));
+}

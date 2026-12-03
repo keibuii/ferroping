@@ -8,6 +8,9 @@
   </div>
   <a class="button" href="/checks/new">New check</a>
 </div>
+{% if unreadable > 0 %}
+<p class="notice warning" role="alert">{{ unreadable }} check{% if unreadable != 1 %}s{% endif %} could not be loaded at startup and {% if unreadable == 1 %}receives{% else %}receive{% endif %} no pings. See the log and docs/operations.md.</p>
+{% endif %}
 <form class="filters" method="get" action="/">
   <input type="search" name="q" value="{{ list.q }}" placeholder="Search name or tag" aria-label="Search">
   <select name="status" aria-label="Status">
