@@ -43,6 +43,11 @@ jobs:
     needs: [ci, version]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The same compiler as the Docker build image (Dockerfile's rust:1.100.1),
+    # so the release binaries and a source-built image match. The env var
+    # beats rust-toolchain.toml (which says `stable`) for every cargo call.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +58,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, no release tags
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

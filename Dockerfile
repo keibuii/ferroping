@@ -3,9 +3,10 @@
 #   docker run -p 8000:8000 -v ferroping-data:/data -e FERROPING_ADMIN_PASSWORD=change-me ferroping
 
 # Base images are pinned by digest (the multi-arch index, so amd64 and arm64 both work).
-# Dependabot's docker ecosystem proposes bumps. The image builds on current stable Rust, like
-# rust-toolchain.toml and the release workflow; Cargo.toml's rust-version (the MSRV) is only
-# checked by CI's msrv job.
+# Dependabot's docker ecosystem proposes bumps. The Rust version is pinned: the release
+# workflow's binaries job builds with the same one (RUSTUP_TOOLCHAIN there), so keep the two
+# in step when bumping. rust-toolchain.toml says `stable` for local work; Cargo.toml's
+# rust-version (the MSRV) is only checked by CI's msrv job.
 FROM rust:1.100.1-alpine3.22@sha256:419cec9d3164c20ff947f01dc63ac3f0c826d8dadb04946099353b05526ebfb5 AS build
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
