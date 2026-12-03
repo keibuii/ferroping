@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <!-- Source of social-preview.png (GitHub: Settings > General > Social preview).
+       Re-render at 1280x640 after editing (any browser screenshot works); the PNG
+       uses the fonts of the machine that rendered it. -->
+  <rect width="1280" height="640" fill="#f6f7f9"/>
+  <rect x="0" y="616" width="1280" height="24" fill="#b4441a"/>
+  <g transform="translate(120 200)">
+    <rect width="240" height="240" rx="52.5" fill="#b4441a"/>
+    <g transform="scale(3.75) translate(6 6) scale(0.8125)" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M25 56V23C25 13.5 30 9 38 9H45"/>
+      <path d="M11 31H33L37.5 20L42.5 42L46.5 31H54"/>
+    </g>
+  </g>
+  <g font-family="'SF Pro Display', 'Helvetica Neue', Helvetica, Arial, sans-serif" fill="#1d2330">
+    <text x="420" y="318" font-size="104" font-weight="700" letter-spacing="-1">ferroping</text>
+    <text x="424" y="384" font-size="34" fill="#4b5160">Lightweight, high-throughput heartbeat monitor</text>
+    <text x="424" y="430" font-size="34" fill="#4b5160">written in Rust</text>
+    <text x="424" y="490" font-size="24" font-weight="600" fill="#b4441a" letter-spacing="1">HEALTHCHECKS-COMPATIBLE · ONE BINARY · SQLITE</text>
+  </g>
+</svg>
