@@ -414,6 +414,27 @@ async fn favicon_served_as_svg_and_linked_from_pages() {
         .unwrap();
     assert!(html.contains(r#"<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">"#));
     assert!(html.contains(r#"class="brand-mark""#));
+    assert!(html.contains(r#"<link rel="icon" href="/favicon.ico" sizes="32x32">"#));
+    assert!(html.contains(r#"<link rel="apple-touch-icon" href="/apple-touch-icon.png">"#));
+}
+
+/// Browsers and iOS ask for these at the site root even when a page links
+/// nothing, so they are served there, without a session.
+#[tokio::test]
+async fn root_icons_served_with_their_formats() {
+    let app = TestApp::spawn(|_| {}).await;
+    // (path, content type, the file's first bytes: its format's "magic number")
+    let cases: [(&str, &str, &[u8]); 2] = [
+        ("/favicon.ico", "image/x-icon", &[0, 0, 1, 0]),
+        ("/apple-touch-icon.png", "image/png", b"\x89PNG"),
+    ];
+    for (path, mime, magic) in cases {
+        let res = app.client.get(app.url(path)).send().await.unwrap();
+        assert_eq!(res.status(), 200, "{path}");
+        assert_eq!(res.headers()["content-type"], mime, "{path}");
+        let body = res.bytes().await.unwrap();
+        assert!(body.starts_with(magic), "{path} is not a {mime}");
+    }
 }
 
 #[tokio::test]

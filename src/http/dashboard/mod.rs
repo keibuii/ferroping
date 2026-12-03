@@ -60,6 +60,8 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/channels", get(channels::channels_page))
         .route("/channels/new", get(channels::new_channel_page))
         .route("/static/{file}", get(assets::static_file))
+        .route("/favicon.ico", get(assets::favicon_ico))
+        .route("/apple-touch-icon.png", get(assets::apple_touch_icon))
 }
 
 pub(super) fn render<T: Template>(t: &T) -> Response {
