@@ -1,0 +1,3 @@
+<div class="counts" id="status-counts"{% if oob %} hx-swap-oob="true"{% endif %}>
+  {% for (status, n) in counts %}<a class="badge {{ status }}" href="/?status={{ status }}">{{ status }} {{ n }}</a>{% endfor %}
+</div>

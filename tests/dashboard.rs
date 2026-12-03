@@ -839,3 +839,32 @@ async fn list_warns_when_check_rows_could_not_be_loaded() {
     let (_, partial) = get(&app, "/partials/checks", &cookie).await;
     assert!(!partial.contains(BANNER));
 }
+
+/// The status badges sit next to the list, so the 5 s refresh has to carry
+/// them too: the partial answers with the table plus an out-of-band badge
+/// block, and the full page has the block exactly once.
+#[tokio::test]
+async fn partial_refreshes_status_counts() {
+    let app = TestApp::spawn(|_| {}).await;
+    let id = api_create(&app, "counted").await;
+    let cookie = login(&app).await;
+    let (_, before) = get(&app, "/partials/checks", &cookie).await;
+    assert!(before.contains("new 1"), "{before}");
+    assert!(before.contains("up 0"), "{before}");
+    let key = app.ping_key(id.parse().unwrap());
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{key}")))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+    let (_, after) = get(&app, "/partials/checks", &cookie).await;
+    assert!(after.contains("hx-swap-oob=\"true\""), "{after}");
+    assert!(after.contains("up 1"), "{after}");
+    assert!(after.contains("new 0"), "{after}");
+    assert!(after.contains("href=\"/?status=up\""), "{after}");
+    let (_, full) = get(&app, "/", &cookie).await;
+    assert_eq!(full.matches("id=\"status-counts\"").count(), 1);
+    assert!(!full.contains("hx-swap-oob"), "{full}");
+}

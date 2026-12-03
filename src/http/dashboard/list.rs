@@ -171,6 +171,8 @@ fn list_view(state: &AppState, params: ListParams) -> Result<ListView, ServiceEr
 struct ChecksPage {
     list: ListView,
     counts: Vec<(&'static str, usize)>,
+    /// `status_counts.html` is shared with the partial; here it stays in place.
+    oob: bool,
     /// `(value, selected)` for the status filter's options.
     statuses: Vec<(&'static str, bool)>,
     /// Check rows skipped at startup (the `ferroping_checks_unreadable`
@@ -180,9 +182,22 @@ struct ChecksPage {
 }
 
 #[derive(Template)]
-#[template(path = "checks_table.html")]
-struct ChecksTable {
+#[template(path = "checks_partial.html")]
+struct ChecksPartial {
     list: ListView,
+    counts: Vec<(&'static str, usize)>,
+    /// The badges are outside the swapped element, so the partial sends them
+    /// as an out-of-band swap that HTMX applies by their `id`.
+    oob: bool,
+}
+
+fn status_counts(state: &AppState) -> Vec<(&'static str, usize)> {
+    state
+        .registry
+        .count_by_status()
+        .iter()
+        .map(|(s, n)| (s.as_str(), *n))
+        .collect()
 }
 
 pub(super) async fn index(
@@ -191,12 +206,7 @@ pub(super) async fn index(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Response, DashboardError> {
     let list = list_view(&state, query_params(params)?)?;
-    let counts = state
-        .registry
-        .count_by_status()
-        .iter()
-        .map(|(s, n)| (s.as_str(), *n))
-        .collect();
+    let counts = status_counts(&state);
     let statuses = Status::ALL
         .iter()
         .map(|s| (s.as_str(), s.as_str() == list.status))
@@ -205,6 +215,7 @@ pub(super) async fn index(
     Ok(render(&ChecksPage {
         list,
         counts,
+        oob: false,
         statuses,
         unreadable,
     }))
@@ -216,5 +227,9 @@ pub(super) async fn checks_partial(
     params: Result<Query<ListParams>, QueryRejection>,
 ) -> Result<Response, DashboardError> {
     let list = list_view(&state, query_params(params)?)?;
-    Ok(render(&ChecksTable { list }))
+    Ok(render(&ChecksPartial {
+        list,
+        counts: status_counts(&state),
+        oob: true,
+    }))
 }

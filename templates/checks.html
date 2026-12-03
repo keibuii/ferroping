@@ -3,9 +3,7 @@
 {% block content %}
 <div class="bar">
   <h1>Checks</h1>
-  <div class="counts">
-    {% for (status, n) in counts %}<a class="badge {{ status }}" href="/?status={{ status }}">{{ status }} {{ n }}</a>{% endfor %}
-  </div>
+  {% include "status_counts.html" %}
   <a class="button" href="/checks/new">New check</a>
 </div>
 {% if unreadable > 0 %}
