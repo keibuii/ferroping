@@ -145,8 +145,8 @@ said "ok". Three fixes followed:
   `fetch_max`, plus a clock read) so DOWN flips are held for one grace period. Accepted
   pings are unchanged. Not benchmarked yet; the final pre-release run covers it.
 
-These items and the three "not yet benchmarked" entries at the end of this file were
-measured together by the pre-release run: see
+These items and the three "not benchmarked on its own" entries further down were
+measured together, not one by one, by the pre-release run: see
 "2026-12-03: pre-release run (hardened build)" below.
 
 ## Reproduce
@@ -232,16 +232,20 @@ with a 0-byte WAL.
 
 Branch `fix/review-findings` at `35344501b085dd413182fedcf477caefbba87dcc` against `main`
 at `7d4c79b563addc6f0f2721a9fbf0fbe6c6f5bd9e`. The `bench/run.sh` used for every run is the
-one committed together with this section; it was uncommitted while the runs were made
-(`meta.txt` lists it as the only uncommitted file). Same host and Docker layout as above,
+one committed with this section in `4aa169c`; it was uncommitted while the runs were made
+(`meta.txt` lists it as the only uncommitted file). `32876cc` changed it after the runs:
+the prefill retry loop is now bounded, and the sampled min/max summary only counts
+intervals under load. The sampled minimum quoted under "Retention under load" was
+recomputed offline from the saved samples with that new filter. Same host and Docker layout as above,
 but Docker now runs in a Colima VM (2 CPUs, 2 GiB). Unless a section says otherwise, the
 runs use 100 000 checks, overload (`RATE=0`), 30 s and a fresh volume.
 
 **Compiler confounder.** Each side was built from its own `Dockerfile`. Main uses
 `rust:1-alpine`, which today is rustc 1.100.1 (`rust@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915`).
-The branch pins `rust:1.94-alpine3.22`. Part of any difference could come from the
+The branch pinned `rust:1.94-alpine3.22`. Part of any difference could come from the
 compiler. It is unlikely to explain a gap that the profile places in kernel network
-wakeups, but this run cannot rule it out.
+wakeups, but this run cannot rule it out. *Since settled:* see "Same compiler" below.
+Rebuilt on the same rust 1.100.1 image, the branch is still behind (84%).
 
 Image ids (`docker image inspect --format '{{.Id}}'`, from `bench/out/meta.txt` and each
 run's log):
@@ -302,6 +306,7 @@ Idle RSS: main 81–86 MiB, branch 93–99 MiB (100 000 checks). The first two r
 side (not interleaved, host load ~5) agree: main 8 662 / 8 659, branch 7 611 / 7 534 (87%).
 
 **Result: confirmed regression, under the 95% bar (91.2%). Unresolved; left to the owner.**
+The compiler difference does not explain it: see "Same compiler" below.
 p99 is unchanged. The loss is per-request CPU: the branch answers ~17% fewer requests per
 second (52.8k–53.9k against 62.9k–64.6k, very stable), and on one CPU under overload
 that CPU is taken from the writer.
@@ -336,6 +341,48 @@ timer (removing it on the noisy host gave a meaningless 3 697 saved/s), the `Con
 insert and the `service_fn` router clone per request. Leading hypothesis: the
 hand-written accept loop costs ~10% more per request than `axum::serve`, a third of it in the
 security headers.
+
+### Same compiler (2026-12-03, later the same day)
+
+Built with rust 1.94, the branch's image was compiled by an older rustc than main's.
+That pin was a mistake: 1.94 is only the MSRV. The `Dockerfile` now uses
+`rust:1.100.1-alpine3.22@sha256:419cec9d3164c20ff947f01dc63ac3f0c826d8dadb04946099353b05526ebfb5`
+(commit `a1c5dc6`). For this comparison main's `Dockerfile` was edited, in a scratch
+worktree only, to the same image. The reason: main's own `rust:1-alpine` is also rustc
+1.100.1, but on Alpine 3.24 with musl 1.2.6, against Alpine 3.22 with musl 1.2.5. musl
+(and its malloc) is linked into the binary. With the same image, only the code differs.
+
+| | |
+|---|---|
+| main | `7d4c79b563addc6f0f2721a9fbf0fbe6c6f5bd9e` + build image swapped; ferroping `sha256:9d3a81d7b70e997c74650c914d5d338af73eada68048a0f02769586eca8fef6d` |
+| branch | `a1c5dc6c8af280996d37868c9937956ae815fb37`, no uncommitted files; ferroping `sha256:41e0ec7a36ad85b20e42ef3de3fb177529131aaf256590463993b83079cd54a3` |
+| both | rustc 1.100.1 (20ddd0171 2026-11-25), `bench/run.sh` from `32876cc`, settings as in the acceptance runs |
+
+Three interleaved pairs, host load checked before each run (the script stops above 5):
+
+| Run | Host load (1 min) | req/s | 2xx/s | **saved/s** | p99 | idle RSS | RSS under load |
+|---|---|---|---|---|---|---|---|
+| main 1 | 3.90 | 67 258 | 11 410 | **8 244** | 3.60 ms | 83 MiB | 144 MiB |
+| branch 1 | 3.91 | 51 204 | 9 926 | **6 760** | 3.98 ms | 94 MiB | 139 MiB |
+| main 2 | 3.76 | 56 957 | 9 524 | **6 191** | 4.23 ms | 86 MiB | 157 MiB |
+| branch 2 | 4.49 | 49 729 | 9 564 | **6 398** | 4.04 ms | 88 MiB | 152 MiB |
+| main 3 | 4.93 | 65 224 | 12 749 | **9 583** | 3.64 ms | 88 MiB | 146 MiB |
+| branch 3 | 3.95 | 52 737 | 10 197 | **7 030** | 3.77 ms | 94 MiB | 157 MiB |
+| **main avg** | | 63 146 | | **8 006** | | | |
+| **branch avg** | | 51 223 (**81.1%**) | | **6 729 (84.1%)** | | | |
+
+Host load was 3.8–4.9, higher than in the acceptance pairs (2.5–4.0). Main's runs spread
+widely (6 191–9 583 saved/s); the branch's runs are tight. Pair by pair, the branch's
+saved/s is 82%, 103% and 73% of the main run before it. Its req/s is 76%, 87% and 81%,
+lower in every pair.
+
+**Conclusion: the compiler explains none of the 91.2%.** With the same compiler, musl
+and build image, the branch is still clearly behind: 84% of main's saved/s and 81% of
+its req/s, with the same per-request signature. The two sessions are not directly
+comparable (different host load), so this does not show that the branch got slower on
+1.100. It does show that the gap is in the code. **Regression status: confirmed,
+unresolved, left to the owner.** Leading cause unchanged: the new accept loop in
+`server.rs`, about a third of it in the `security_headers` layer.
 
 ### Retention under load
 
@@ -391,12 +438,14 @@ shutdown checkpoint truncates the WAL), grow to 31.8 MB (creation order) and 33.
 dominated by something else: every check is new, so its first ping flips it `new → up`.
 In these runs the DB holds 100 000 such flips, one per check. Each flip inserts a `flips`
 row and an entry in `flips_check_id`, an index keyed by the check's UUID text, so the
-entry lands on a random page in either order (the index has 326 pages). A batch with a
-flip also commits with `synchronous = FULL`. During the first ~5 s at 20 000/s, every batch
-carries thousands of flips, so both orders write tens of MB per commit. I am fairly
-confident this is most of the 31.8 MB in creation order: the WAL started at 0 bytes, so it
-is not left over from creating the checks, and no merge had run yet (batch 5). I have not
-broken it down page by page. The plateau is the largest pre-checkpoint span ever reached,
+entry lands on a random page in either order. That index has only 326 pages (~5.3 MB),
+so it bounds the flip-index part at about 5 MB per batch. Add ~1 MB of `checks` pages in
+creation order and the `flips` row appends, and the first 3 commits (batches 3–5) are
+explained up to roughly 20 MB of the 31.8 MB. **The rest, about 10 MB, is not explained.**
+`synchronous = FULL` on flip batches changes when SQLite fsyncs, not how many bytes it
+writes to the WAL, so it does not add to the size. What I am confident of: the WAL
+started at 0 bytes, so nothing is left over from creating the checks, and no merge had
+run yet (batch 5). I have not broken it down page by page. The plateau is the largest pre-checkpoint span ever reached,
 set in this flip phase. It is the same for both orders, so it says nothing about the
 steady-state cost of each order.
 
