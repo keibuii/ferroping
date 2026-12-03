@@ -4,8 +4,8 @@ use chrono::{Duration, TimeZone, Utc};
 use uuid::Uuid;
 
 use super::*;
-use crate::model::{Check, Flip, Status};
-use crate::schedule::{compile_cron, period_secs};
+use crate::domain::model::{Check, Flip, Status};
+use crate::domain::schedule::{compile_cron, period_secs};
 
 pub(crate) async fn test_pool() -> (SqlitePool, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
@@ -228,7 +228,7 @@ async fn pings_and_flips_list_newest_first() {
     }
     let p = pings::list_for_check(&pool, c.id, 10).await.unwrap();
     assert_eq!(p.len(), 2);
-    assert_eq!(p[0].kind, crate::model::PingKind::Success);
+    assert_eq!(p[0].kind, crate::domain::model::PingKind::Success);
     assert_eq!(p[0].body, "hi");
     assert_eq!(
         pings::list_for_check(&pool, c.id, 1).await.unwrap().len(),
@@ -372,7 +372,7 @@ async fn connect_applies_page_cache_size() {
         .await
         .unwrap();
     assert_eq!(kib, -32 * 1024, "negative = KiB");
-    assert_eq!(crate::config::Config::default().sqlite_cache_mb, 16);
+    assert_eq!(crate::common::config::Config::default().sqlite_cache_mb, 16);
 }
 
 /// Temp tables/indexes live in memory: the container image has no /tmp, and
@@ -506,7 +506,7 @@ async fn deleting_a_channel_uses_indexes() {
 }
 
 /// The retention pass deletes finished outbox rows by `(state, updated_at)`.
-/// The SQL here is copied from `retention.rs`, so the test covers the real query.
+/// The SQL here is copied from `tasks/retention.rs`, so the test covers the real query.
 #[tokio::test]
 async fn outbox_cleanup_uses_index() {
     let (pool, _d) = test_pool().await;

@@ -24,9 +24,9 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 
-use crate::metrics::Impairment;
-use crate::model::{Check, CheckId, Flip, PingKey, PingKind, Status};
-use crate::schedule::{deadline, is_running};
+use crate::common::metrics::Impairment;
+use crate::domain::model::{Check, CheckId, Flip, PingKey, PingKind, Status};
+use crate::domain::schedule::{deadline, is_running};
 
 /// A ping as received by the HTTP layer, before it has a timestamp.
 ///
@@ -493,8 +493,8 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Check, Status};
-    use crate::schedule::{deadline, period_secs};
+    use crate::domain::model::{Check, Status};
+    use crate::domain::schedule::{deadline, period_secs};
     use chrono::{Duration, TimeZone, Utc};
 
     fn t0() -> DateTime<Utc> {

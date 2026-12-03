@@ -43,7 +43,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Semaphore;
 use tower_service::Service;
 
-use crate::config::Config;
+use crate::common::config::Config;
 
 /// Where and how to accept connections.
 #[derive(Debug, Clone)]

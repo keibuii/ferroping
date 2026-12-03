@@ -21,8 +21,10 @@ pub mod client_ip;
 pub mod dashboard;
 pub mod error;
 pub mod ops;
+pub mod ops_client;
 pub mod ping;
 pub mod rate_limit;
+pub mod server;
 
 use std::future::Future;
 use std::task::Poll;
@@ -39,7 +41,7 @@ use crate::app::AppState;
 /// The same budget as for the headers: hyper's header timeout ends when the
 /// headers arrive, so without this a client could send headers, then trickle
 /// (or never send) the body and hold a connection slot forever.
-pub(crate) const BODY_READ_TIMEOUT: Duration = crate::server::HEADER_READ_TIMEOUT;
+pub(crate) const BODY_READ_TIMEOUT: Duration = crate::http::server::HEADER_READ_TIMEOUT;
 
 /// Read a request body of at most `limit` bytes within [`BODY_READ_TIMEOUT`].
 ///

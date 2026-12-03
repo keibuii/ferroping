@@ -17,7 +17,7 @@ use super::ServiceError;
 use crate::app::AppState;
 use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
-use crate::model::ChannelId;
+use crate::domain::model::ChannelId;
 use crate::notify::{build_notifier, send_test};
 
 /// Input for [`create_channel`].

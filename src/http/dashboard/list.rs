@@ -16,11 +16,11 @@ use super::auth::Session;
 use super::render;
 use super::views::CheckRow;
 use crate::app::AppState;
+use crate::domain::model::Status;
+use crate::domain::state::ListFilter;
 use crate::http::error::DashboardError;
-use crate::model::Status;
 use crate::service::ServiceError;
 use crate::service::checks::list_page;
-use crate::state::ListFilter;
 use askama::Template;
 
 /// A query string that does not parse (say `?q=a&q=b`) shows the dashboard's

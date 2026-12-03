@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{DbError, DbResult, SqlitePool, parse_enum, parse_ts, parse_uuid, ts};
-use crate::model::{ChannelId, ParseEnumError};
+use crate::domain::model::{ChannelId, ParseEnumError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

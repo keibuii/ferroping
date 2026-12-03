@@ -261,7 +261,7 @@ async fn pause_and_delete_via_forms() {
     assert_eq!(res.status(), 303);
     assert_eq!(
         app.state.registry.get(&id.parse().unwrap()).unwrap().status,
-        ferroping::model::Status::Paused
+        ferroping::domain::model::Status::Paused
     );
     let res = app
         .client

@@ -63,8 +63,20 @@ path, the writer or the schema.
 
 ## Architecture (the parts that span files)
 
+**Layout of `src/`.**
+- `domain/`: types, schedule math, status transitions and the `Registry`. No DB, no HTTP.
+- `tasks/`: the background tasks `writer`, `scheduler` and `retention`.
+- `http/`: the listeners (`server.rs`), every route, and the `ferroping healthcheck`
+  client (`ops_client.rs`).
+- `service/`: the operations shared by the REST API and the dashboard.
+- `db/`, `notify/`: SQLite access, and alerts with their dispatcher.
+- `common/`: `config`, `clock` and `metrics`, which every layer uses.
+- At the root only `main.rs`, `lib.rs` and `app.rs` (the wiring; start reading there).
+
+Put a new module in the folder of its layer; keep the root to those three files.
+
 **Hot path.** `http/ping.rs` handles a ping:
-1. looks the ping key up in the in-memory `Registry` (`state.rs`: a `DashMap` holding
+1. looks the ping key up in the in-memory `Registry` (`domain/state.rs`: a `DashMap` holding
    every check, plus a `ping_key → id` index; an unknown key gets a 404 without
    touching the DB). Everything after this step uses the check's public `id`;
 2. reserves a slot in the writer's bounded channel with `try_reserve` and charges the
@@ -78,7 +90,7 @@ path, the writer or the schema.
 Status is authoritative in memory. The DB is the durable copy, reloaded at startup
 (`app::build_with`).
 
-**Single writer.** `writer.rs` is the only code that writes pings, flips and runtime
+**Single writer.** `tasks/writer.rs` is the only code that writes pings, flips and runtime
 state.
 - It runs on its own thread: under a multi-thread runtime, `spawn_blocking` starts a
   `current_thread` runtime; under a `current_thread` runtime (tests) it runs inline.
@@ -117,7 +129,7 @@ state.
   100k checks (see `bench/RESULTS.md`).
 
 **Other background tasks**, all spawned in `app.rs`:
-- **`scheduler.rs`**: a min-heap of deadlines with lazy invalidation (an entry whose
+- **`tasks/scheduler.rs`**: a min-heap of deadlines with lazy invalidation (an entry whose
   time no longer matches the check's current deadline is skipped), fed through an
   unbounded mailbox channel. It emits `down` flips through the same writer channel.
   After an impairment (a failing writer, a 503 burst, a restart, a wall-clock jump it
@@ -129,7 +141,7 @@ state.
   channel) only the oldest pending row is sent. The writer wakes it through a `Notify`
   after commits that created outbox rows. Targets are checked against SSRF rules in
   `notify/target.rs`.
-- **`retention.rs`**: every `retention_interval_secs`, trims history only for checks
+- **`tasks/retention.rs`**: every `retention_interval_secs`, trims history only for checks
   whose `(n_pings, status)` changed since the last pass. It works per check through
   the `(check_seq, id)` index, 200 checks per transaction. It also deletes `sent` and
   `failed` outbox rows older than 7 days.
@@ -151,10 +163,10 @@ session, and it survives restarts.
 says the writer runs and saves and the database answers; unreadable check rows
 (`checks_unreadable`) are deliberately not part of it.
 
-**Listeners.** `server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. Every mode,
+**Listeners.** `http/server.rs` has `ListenMode` {Tcp, Unix, TlsFiles, Acme}. Every mode,
 and the HTTP → HTTPS redirect listener, runs on one hand-written accept loop
 (`serve_listener`, hyper-util: header timeout, connection cap, bounded drain); TLS adds
-a tokio-rustls handshake, gated by the default `tls` Cargo feature. Config comes from `config.rs` (figment): defaults ← TOML ← `FERROPING_*` env.
+a tokio-rustls handshake, gated by the default `tls` Cargo feature. Config comes from `common/config.rs` (figment): defaults ← TOML ← `FERROPING_*` env.
 When you add a config field, also add it to both READMEs' config tables (`README.md`
 and `README.vi.md`).
 

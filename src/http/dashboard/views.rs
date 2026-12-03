@@ -10,8 +10,8 @@
 use chrono::{DateTime, Utc};
 
 use crate::db::channels::{ChannelKind, ChannelRow};
-use crate::model::{Check, Schedule};
-use crate::schedule;
+use crate::domain::model::{Check, Schedule};
+use crate::domain::schedule;
 
 /// "5m", "3h", "2d" — compact human durations.
 pub(super) fn human(secs: i64) -> String {

@@ -158,8 +158,8 @@ fn from_ms(ms: i64) -> DateTime<Utc> {
 }
 
 /// Index of a ping kind in `Metrics::pings_by_kind`.
-pub fn kind_index(kind: crate::model::PingKind) -> usize {
-    use crate::model::PingKind::*;
+pub fn kind_index(kind: crate::domain::model::PingKind) -> usize {
+    use crate::domain::model::PingKind::*;
     match kind {
         Success => 0,
         Start => 1,

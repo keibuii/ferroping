@@ -27,11 +27,11 @@ use axum::routing::on;
 use tokio::sync::mpsc::error::TrySendError;
 
 use crate::app::AppState;
+use crate::common::metrics::{add, kind_index};
+use crate::domain::model::{PingKey, PingKind, mask_id};
+use crate::domain::state::PingRequest;
 use crate::http::client_ip::client_ip;
-use crate::metrics::{add, kind_index};
-use crate::model::{PingKey, PingKind, mask_id};
-use crate::state::PingRequest;
-use crate::writer::WriteEvent;
+use crate::tasks::writer::WriteEvent;
 
 /// Requests larger than this are rejected outright (stored bodies are truncated
 /// much earlier, to `ping_body_limit`).
