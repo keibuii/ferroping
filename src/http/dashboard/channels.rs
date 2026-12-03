@@ -9,7 +9,7 @@
 
 use askama::Template;
 use axum::Form;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -31,14 +31,30 @@ struct ChannelsPage {
     flash: Option<String>,
 }
 
+/// `?test=ok|failed`, set by the redirect after a channel test. Only these
+/// two values are known; anything else is ignored, so no query text is ever
+/// reflected into the page.
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct ChannelsQuery {
+    test: Option<String>,
+}
+
 pub(super) async fn channels_page(
     _s: Session,
     State(state): State<AppState>,
+    Query(q): Query<ChannelsQuery>,
 ) -> Result<Response, DashboardError> {
+    let flash = match q.test.as_deref() {
+        Some("ok") => Some("Test notification sent.".to_string()),
+        Some("failed") => {
+            Some("Test failed: the notification could not be delivered. See the server log.".into())
+        }
+        _ => None,
+    };
     let channels = db::channels::list(&state.pool).await?;
     Ok(render(&ChannelsPage {
         channels: channels.iter().map(ChannelItem::from).collect(),
-        flash: None,
+        flash,
     }))
 }
 
@@ -138,14 +154,15 @@ pub(super) async fn test_channel_form(
     Path(id): Path<String>,
 ) -> Result<Response, DashboardError> {
     let id = parse_id(&id).ok_or(ServiceError::NotFound)?;
-    let flash = match test_channel(&state, id).await {
-        Ok(()) => "Test notification sent.".to_string(),
+    // Post/Redirect/Get: answering with a page here would leave the URL at
+    // `/channels/{id}/test`, and a reload would send another notification.
+    let outcome = match test_channel(&state, id).await {
+        Ok(()) => "ok",
         Err(ServiceError::NotFound) => return Err(ServiceError::NotFound.into()),
-        Err(e) => format!("Test failed: {e}"),
+        Err(e) => {
+            tracing::warn!(channel = %id, error = %e, "channel test failed");
+            "failed"
+        }
     };
-    let channels = db::channels::list(&state.pool).await?;
-    Ok(render(&ChannelsPage {
-        channels: channels.iter().map(ChannelItem::from).collect(),
-        flash: Some(flash),
-    }))
+    Ok(Redirect::to(&format!("/channels?test={outcome}")).into_response())
 }

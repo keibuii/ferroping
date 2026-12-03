@@ -868,3 +868,88 @@ async fn partial_refreshes_status_counts() {
     assert_eq!(full.matches("id=\"status-counts\"").count(), 1);
     assert!(!full.contains("hx-swap-oob"), "{full}");
 }
+
+/// Testing a channel redirects (POST/Redirect/Get), so a reload of the
+/// resulting page cannot send a second test notification.
+#[tokio::test]
+async fn channel_test_redirects_and_shows_result() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
+    let cookie = login(&app).await;
+    let res = app
+        .client
+        .post(app.url("/channels"))
+        .header(COOKIE, &cookie)
+        .form(&[
+            ("name", "hook"),
+            ("kind", "webhook"),
+            ("url", server.uri().as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let ch = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap()[0]
+        .id
+        .to_string();
+    let res = app
+        .client
+        .post(app.url(&format!("/channels/{ch}/test")))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let loc = res.headers()[LOCATION].to_str().unwrap().to_string();
+    assert!(loc.starts_with("/channels?"), "{loc}");
+    let (s, body) = get(&app, &loc, &cookie).await;
+    assert_eq!(s, 200);
+    assert!(body.contains("Test notification sent."), "{body}");
+    // The plain page and an unknown value show no message.
+    let (_, plain) = get(&app, "/channels", &cookie).await;
+    assert!(!plain.contains("Test notification sent."));
+    let (_, junk) = get(&app, "/channels?test=%3Cb%3Ex", &cookie).await;
+    assert!(!junk.contains("<b>x"), "{junk}");
+}
+
+#[tokio::test]
+async fn channel_test_failure_shows_error_after_redirect() {
+    // Nothing listens on port 9, so the delivery fails.
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
+    let cookie = login(&app).await;
+    app.client
+        .post(app.url("/channels"))
+        .header(COOKIE, &cookie)
+        .form(&[
+            ("name", "dead"),
+            ("kind", "webhook"),
+            ("url", "http://127.0.0.1:9/"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    let ch = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap()[0]
+        .id
+        .to_string();
+    let res = app
+        .client
+        .post(app.url(&format!("/channels/{ch}/test")))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let loc = res.headers()[LOCATION].to_str().unwrap().to_string();
+    let (_, body) = get(&app, &loc, &cookie).await;
+    assert!(body.contains("Test failed"), "{body}");
+    assert!(!body.contains("Test notification sent."), "{body}");
+}
