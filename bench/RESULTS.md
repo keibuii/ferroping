@@ -201,6 +201,12 @@ RATE=20000 SAMPLE_SECS=0.25 SHUFFLE=1 bench/run.sh plain
   An LSM engine such as fjall removes the random-page-write limit. It would come at the cost of a second
   store whose writes are not atomic with SQLite's, losing one-transaction flips and alerts.
   It is the candidate if real deployments ever need more than ~15k pings/s sustained.
+- **Merging staged pings less often.** Merging every 20 batches instead of 10, or
+  skipping the merge while a full batch is queued (up to 150 000 staged rows), saved
+  99.1–99.8% of the every-10 rate when saturated (all n.s.), not the hoped-for +1%.
+  A merge costs ~7 µs per row however large it is, so fewer, bigger merges only hold
+  the write lock longer: ~0.8 s and ~1.05 s instead of ~0.45 s. See "merge cadence
+  spike" (2026-12-05).
 
 ## 2026-12-03: writer queue bounded by bytes (not benchmarked on its own)
 
@@ -1422,3 +1428,135 @@ figure of 96.1% (`RATE=0`, 3 runs each) is not repeated here: paced at 30k, 5 ru
 each, the ratio is 98.5%. p99 latency is not worse on HEAD (3.3–3.4 ms against
 3.4–3.5 ms). CPU differs by at most 1.2 points, not the 3 points of the single
 readings above.
+
+## 2026-12-05: merge cadence spike (every 10 / 20 batches, defer on backlog)
+
+The headroom section above found HEAD about 1.2% slower than pre-0002 main when the
+writer is saturated, and guessed that the cause is `merge_staged` stalling the writer
+every 10 batches. This spike tests whether merging less often, or not merging while
+the writer is behind, buys back more than 1% of saturated saved/s, while keeping the
+merge's hold on the write lock (and so the delay of a flip that arrives meanwhile)
+under about 0.9 s.
+
+**Spike build (throwaway, not committed).** One image from `2d9e229` with two changes
+in `tasks/writer/mod.rs`: the merge cadence read from environment variables, and one
+log line per merge with its duration (time inside `merge_staged`), rows moved, rows
+staged since the last merge, queue length, and the largest flip commit wait since the
+previous merge. Three configurations, each a one-line image on top of it (`ENV` only):
+
+| | cadence | image |
+|---|---|---|
+| A | every 10 batches (same as `main`) | `sha256:17f0dcd7e79e417cf16233076a9b4b2ed1af83e93d924916faa3760efdd3bf27` |
+| B | every 20 batches | `sha256:5b0b506665662205fbea6553a9fdd03b867ef24e4f0daef20a1efe883f971642` |
+| C | every 10 batches, but skipped while a full batch (≥ `writer_batch_max`, 5 000 events) is already queued, unless 150 000 pings are staged | `sha256:56b1b35683d00458da8382cf017984170cc6cafe649eb5fd19728e5a9cff4d09` |
+| loadgen | | `sha256:f57e3815feb37ab9106294ae40bbeb24e0a98565737c6d222ea7d29af83f9df0` |
+
+C re-checks after every batch once 10 have passed, so under a constant backlog it
+merges only at the cap (every ~30 batches). A fourth configuration (every 40) was
+planned only if B looked promising; it did not, so it was not run.
+
+**Runs.** Same host and layout as the headroom section. `RATE=<r> DURATION=60
+FLIP_CHECKS=100 SAMPLE_SECS=2 WARMUP=1 bench/run.sh plain`, 100 000 checks, fresh
+volume per run, 5 runs per configuration per rate, interleaved in the order
+A B C, B C A, C A B, A B C, B C A. `DURATION=60` (not 30) halves the ~167/s step that
+full 5 000-event batches put on saved/s. Merge figures count only merges logged inside
+the load window. "Flip wait max" is the largest commit wait of a flip in the window
+(the first in-window merge's figure is left out: it still covers the warm-up's 100 000
+`new → up` flips). Under backlog it is dominated by the queue, not by the merge.
+Write errors, merge errors and ping-number conflicts: 0 in all 33 runs (plus one
+30 s smoke run of C, not counted).
+
+### Per run
+
+| Rate | Run | config | host load | saved/s | adj. saved/s | 503s | CPU | queue max | merges | merge mean / max | flip wait max |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 22k | 1 | A | 2.51 | 21 069 | 20 987 | 0 | 90.8% | 60 856 | 25 | 343 / 420 ms | 2.9 s |
+| 22k | 2 | B | 2.82 | 20 903 | 20 741 | 0 | 90.4% | 75 629 | 12 | 682 / 752 ms | 3.4 s |
+| 22k | 3 | C | 2.08 | 20 572 | 20 413 | 375 | 92.5% | 94 902 | 9 | 829 / 1021 ms | 4.2 s |
+| 22k | 4 | B | 2.97 | 20 901 | 20 770 | 0 | 90.4% | 73 873 | 12 | 668 / 749 ms | 3.3 s |
+| 22k | 5 | C | 2.65 | 20 991 | 20 840 | 0 | 91.2% | 75 136 | 9 | 796 / 1008 ms | 3.0 s |
+| 22k | 6 | A | 2.25 | 20 823 | 20 740 | 0 | 91.5% | 69 280 | 24 | 345 / 417 ms | 3.0 s |
+| 22k | 7 | C | 1.96 | 20 492 | 20 351 | 2 878 | 93.5% | 96 153 | 9 | 844 / 1018 ms | 4.0 s |
+| 22k | 8 | A | 1.92 | 20 662 | 20 661 | 0 | 91.3% | 80 416 | 24 | 349 / 475 ms | 3.5 s |
+| 22k | 9 | B | 2.49 | 21 068 | 20 892 | 0 | 90.7% | 66 601 | 12 | 678 / 766 ms | 2.9 s |
+| 22k | 10 | A | 3.04 | 20 738 | 20 688 | 0 | 92.7% | 74 256 | 24 | 345 / 419 ms | 3.2 s |
+| 22k | 11 | B | 2.07 | 20 734 | 20 551 | 0 | 92.3% | 86 986 | 12 | 677 / 751 ms | 3.7 s |
+| 22k | 12 | C | 2.09 | 20 569 | 20 427 | 0 | 92.2% | 94 440 | 9 | 851 / 1039 ms | 3.8 s |
+| 22k | 13 | B | 2.83 | 20 487 | 20 359 | 1 288 | 91.0% | 97 266 | 12 | 680 / 742 ms | 4.2 s |
+| 22k | 14 | C | 2.02 | 21 150 | 20 925 | 0 | 92.1% | 67 168 | 10 | 722 / 1015 ms | 2.8 s |
+| 22k | 15 | A | 1.69 | 21 402 | 21 403 | 0 | 89.7% | 38 624 | 25 | 345 / 413 ms | 1.9 s |
+| 30k | 1 | A | 2.69 | 19 758 | 19 759 | 514 513 | 93.7% | 100 000 | 23 | 369 / 447 ms | 5.5 s |
+| 30k | 2 | B | 1.90 | 19 672 | 19 575 | 526 600 | 95.2% | 100 000 | 11 | 694 / 761 ms | 5.3 s |
+| 30k | 3 | C | 2.00 | 19 517 | 19 357 | 538 656 | 91.8% | 100 000 | 7 | 1019 / 1081 ms | 5.6 s |
+| 30k | 4 | B | 2.72 | 19 837 | 19 671 | 519 833 | 95.0% | 100 000 | 11 | 699 / 768 ms | 5.2 s |
+| 30k | 5 | C | 2.00 | 19 589 | 19 466 | 532 082 | 92.1% | 100 000 | 7 | 1011 / 1057 ms | 5.7 s |
+| 30k | 6 | A | 2.27 | 19 502 | 19 420 | 534 927 | 93.1% | 100 000 | 23 | 361 / 427 ms | 5.4 s |
+| 30k | 7 | C | 1.98 | 19 267 | 19 194 | 549 060 | 94.5% | 100 000 | 7 | 1007 / 1042 ms | 5.7 s |
+| 30k | 8 | A | 2.08 | 19 428 | 19 323 | 540 655 | 95.5% | 100 000 | 23 | 346 / 409 ms | 5.4 s |
+| 30k | 9 | B | 2.28 | 17 923 | 17 743 | 635 504 | 97.0% | 100 000 | 10 | 726 / 843 ms | 6.2 s |
+| 30k | 10 | A | 7.13 | 19 175 | 19 090 | 555 272 | 95.3% | 100 000 | 23 | 367 / 440 ms | 5.4 s |
+| 30k | 11 | B | 4.32 | 19 100 | 18 976 | 561 544 | 93.9% | 100 000 | 11 | 703 / 759 ms | 5.5 s |
+| 30k | 12 | C | 6.38 | 19 176 | 19 065 | 556 167 | 92.7% | 100 000 | 7 | 1014 / 1070 ms | 5.8 s |
+| 30k | 13 | B | 3.95 | 19 343 | 19 229 | 546 191 | 95.0% | 100 000 | 11 | 699 / 759 ms | 5.4 s |
+| 30k | 14 | C | 2.85 | 19 002 | 18 836 | 569 905 | 91.3% | 100 000 | 7 | 1015 / 1062 ms | 5.9 s |
+| 30k | 15 | A | 2.94 | 18 845 | 18 846 | 569 278 | 91.7% | 100 000 | 22 | 364 / 434 ms | 5.5 s |
+
+Host load rose to 4–7 during runs 10–13 at 30k (other processes on the Mac); the
+interleaving spreads it over all three configurations.
+
+### Per configuration
+
+Mann-Whitney is exact and two-sided, 5 against 5; the CI is a 95% bootstrap of the
+ratio of means. Merge p99 is over all in-window merges of the 5 runs pooled.
+
+| Rate | config | saved/s mean / median | vs A (mean) | MW p | 95% CI | adj. vs A | merges per run | merge p50 / p99 / max | share of time in merge | flip wait max (mean of runs) | 503s (mean) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 22k | A | 20 939 / 20 823 | | | | | 24.4 | 323 / 420 / 475 ms | 14.0% | 2.9 s | 0 |
+| 22k | B | 20 819 / 20 901 | 99.4% | 0.69 | 98.0–100.8% | 98.9% | 12.0 | 693 / 752 / 766 ms | 13.5% | 3.5 s | 258 |
+| 22k | C | 20 755 / 20 572 | 99.1% | 0.31 | 97.6–100.6% | 98.5% | 9.2 | 953 / 1 039 / 1 039 ms | 12.4% | 3.5 s | 651 |
+| 30k | A | 19 342 / 19 428 | | | | | 22.8 | 343 / 440 / 447 ms | 13.7% | 5.4 s | 542 929 |
+| 30k | B | 19 175 / 19 343 | 99.1% | 1.00 | 95.5–102.2% | 98.7% | 10.8 | 710 / 768 / 843 ms | 12.7% | 5.5 s | 557 934 |
+| 30k | C | 19 310 / 19 267 | 99.8% | 1.00 | 98.2–101.6% | 99.5% | 7.0 | 1 007 / 1 081 / 1 081 ms | 11.8% | 5.8 s | 549 174 |
+
+Pooled over both rates (rate-stratified permutation test, bootstrap CI):
+- B / A: saved/s 99.3% (p ≈ 0.54, CI 97.3–101.0%); adj. 98.8% (p ≈ 0.29).
+- C / A: saved/s 99.5% (p ≈ 0.43, CI 98.3–100.7%); adj. 99.0% (p ≈ 0.15).
+
+**Light load, flip latency.** `PREFILL=1 CHECKS=10000 RATE=10000 FLIP_WATCH=1
+FLIP_INTERVAL_MS=1000 DURATION=120`, one run each. All three save 10 001/s.
+
+| config | timed flips | flip visible p50 / p99 / max | merges | rows per merge | merge p50 / max | flip_commit_delay_max |
+|---|---|---|---|---|---|---|
+| A | 112 | 31 / 236 / 248 ms | 65 | 18 541 | 191 / 227 ms | 0.244 s |
+| B | 107 | 33 / 319 / 320 ms | 32 | 36 753 | 286 / 322 ms | 0.315 s |
+| C | 111 | 32 / 233 / 238 ms | 65 | 18 404 | 184 / 220 ms | 0.231 s |
+
+C never deferred here (the queue never held a full batch), so it behaved as A. B's
+merges are twice as large and its worst flip waits ~70 ms longer: the flip tail is the
+merge.
+
+### What this shows
+
+- **No configuration gains anything.** Every ratio is below 100% (99.1–99.8%), none is
+  significant, and every CI includes 100%. +1% lies inside a CI only at 30k (upper
+  ends 102.2% for B, widened by one slow B run at 17 923/s, and 101.6% for C); pooled,
+  the upper ends are 101.0% (B) and 100.7% (C), with point estimates below 100%.
+- **A merge costs the same per row however large it is.** About 7 µs per moved row in
+  A, B and C (6.5–7.3), so a merge takes ~0.35 s per 50 000 rows, ~0.7 s per 100 000
+  and ~1.0 s per 150 000. Batching merges saves only a little fixed cost: the time
+  spent merging drops from 14.0% to 12.4% (22k) and from 13.7% to 11.8% (30k), but
+  saved/s does not rise with it. Our guess is that the larger `pings_new` (2–3× the
+  rows) makes each batch's insert and the merge's own scans costlier; the spike did
+  not measure that.
+- **Lock time.** A's merges stay at or under 0.48 s. B's reach 0.77–0.84 s, just under
+  the 0.9 s budget. C's 150 000-row merges take 1.0–1.08 s, over it. A lower cap would
+  bring C back under 0.9 s, but then C is B with extra logic.
+- **The deferral makes the queue worse, not better.** At 22k, C's queue max averaged
+  86k against A's 65k, and C and B answered 503s in some runs where A answered none.
+
+### Verdict
+
+**Tried and not kept.** Merging every 20 batches or deferring the merge on a backlog
+does not recover the ~1.2% the 0002 merge costs at saturation (99.1–99.8% of the
+every-10 baseline, all n.s.), and it raises the longest write-lock hold from ~0.45 s to
+~0.8 s (every 20) or ~1.05 s (defer, cap 150k). The merge stays every 10 batches.
