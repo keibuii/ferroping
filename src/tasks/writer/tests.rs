@@ -405,6 +405,33 @@ async fn merge_or_warn_counts_failures_and_recovers() {
     assert!(!metrics.merge_failing.load(Ordering::Relaxed));
 }
 
+/// A ping with a method the schema has no code for is skipped and logged; the
+/// rest of the batch is still written (a failed batch would be retried forever).
+#[tokio::test]
+async fn unknown_method_skips_only_that_ping() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let a = make_check(&pool, 0).await;
+    let mut bad = ping_event(&a, 2);
+    if let WriteEvent::Ping { record, .. } = &mut bad {
+        record.method = "PUT".into();
+    }
+    let stats = write_batch(&pool, &[ping_event(&a, 1), bad, ping_event(&a, 3)])
+        .await
+        .unwrap();
+    assert_eq!(stats.pings, 2);
+    let ns: Vec<i64> = sqlx::query_scalar("SELECT n FROM pings ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ns, vec![1, 3]);
+    // A batch made only of such pings writes nothing and does not fail.
+    let mut only_bad = ping_event(&a, 4);
+    if let WriteEvent::Ping { record, .. } = &mut only_bad {
+        record.method = "PUT".into();
+    }
+    assert_eq!(write_batch(&pool, &[only_bad]).await.unwrap().pings, 0);
+}
+
 /// A staged ping whose number is already stored is counted, not a failure.
 #[tokio::test]
 async fn merge_or_warn_counts_number_conflicts() {

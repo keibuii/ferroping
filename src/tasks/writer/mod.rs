@@ -152,12 +152,24 @@ async fn insert_pings(
     for chunk in records.chunks(CHUNK_ROWS) {
         // Encode first: the method is the only field that can fail, and the
         // `push_values` closure below cannot return an error. `http/ping.rs`
-        // accepts only GET, HEAD and POST, so this error means a bug upstream.
-        let methods = chunk
+        // accepts only GET, HEAD and POST, so a failure means a bug upstream.
+        // That one ping is logged and skipped, never the whole batch: a failed
+        // batch is retried forever, which would stop ingestion for everyone.
+        let rows: Vec<(&PingRecord, i64)> = chunk
             .iter()
-            .map(|r| method_code(&r.method))
-            .collect::<Result<Vec<i64>, _>>()
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            .filter_map(|r| match method_code(&r.method) {
+                Ok(code) => Some((*r, code)),
+                Err(e) => {
+                    // The public check id is fine to log; the ping key never is.
+                    tracing::error!(check_id = %r.check_id, error = %e, "skipping a ping that cannot be stored");
+                    None
+                }
+            })
+            .collect();
+        // `push_values` with no rows would build invalid SQL.
+        if rows.is_empty() {
+            continue;
+        }
         // The address goes in as 4 or 16 raw bytes (column8). Text that is not an
         // IP (cannot come from `on_ping`) is kept as text (column9) rather than lost.
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
@@ -165,7 +177,7 @@ async fn insert_pings(
              SELECT * FROM (SELECT (SELECT seq FROM checks WHERE id = v.column1) AS seq, \
              column2, column3, column4, column5, column6, column7, COALESCE(column8, column9), column10, column11, column12 FROM (",
         );
-        qb.push_values(chunk.iter().zip(methods), |mut row, (r, method)| {
+        qb.push_values(rows, |mut row, (r, method)| {
             let blob = r.remote_addr.as_deref().and_then(addr_to_blob);
             let text = if blob.is_none() {
                 r.remote_addr.clone()
