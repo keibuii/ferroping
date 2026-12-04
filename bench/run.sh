@@ -18,6 +18,16 @@
 #   SHUFFLE=1               ping the checks in random order instead of creation
 #                           order (round-robin then touches scattered `checks` pages)
 #   METRICS_TOKEN=...       sets metrics_token and scrapes /metrics with it
+#   FLIP_CHECKS=100         in the measured runs, pings to the first N checks alternate
+#                           /fail and success, so each of them flips the check
+#                           (exercises flips under load; the prefill never flips)
+#   FP_IMAGE=name:tag       use this ferroping image instead of building ferroping:bench
+#                           from this checkout (e.g. one built from another commit)
+#   LOADGEN_IMAGE=name:tag  tag for the load generator image (default ferroping-loadgen:bench)
+#   VOLUME=name             data volume (default fpbench-data); removed and recreated
+#
+# At the end ferroping is stopped gracefully (WAL checkpointed) and the database
+# files in the volume are listed, for the on-disk size.
 #
 # Layout: ferroping (and Caddy, in the caddy scenario) are pinned to CPU 0;
 # the load generator is pinned to CPU 1, so it does not steal ferroping's CPU.
@@ -44,7 +54,10 @@ PREFILL_PINGS=${PREFILL_PINGS:-120}
 SAMPLE_SECS=${SAMPLE_SECS:-0}
 SHUFFLE=${SHUFFLE:-0}
 METRICS_TOKEN=${METRICS_TOKEN:-}
-VOLUME=fpbench-data
+FLIP_CHECKS=${FLIP_CHECKS:-0}
+FP_IMAGE=${FP_IMAGE:-}
+LOADGEN_IMAGE=${LOADGEN_IMAGE:-ferroping-loadgen:bench}
+VOLUME=${VOLUME:-fpbench-data}
 
 log() { printf '\n== %s\n' "$*" >&2; }
 # Graceful stop: ferroping drains its write queue and checkpoints the WAL.
@@ -56,8 +69,11 @@ cleanup() {
 trap cleanup EXIT
 
 log "building images"
-docker build -q -t ferroping:bench . >/dev/null
-docker build -q -t ferroping-loadgen:bench bench/loadgen >/dev/null
+if [ -z "$FP_IMAGE" ]; then
+  FP_IMAGE=ferroping:bench
+  docker build -q -t "$FP_IMAGE" . >/dev/null
+fi
+docker build -q -t "$LOADGEN_IMAGE" bench/loadgen >/dev/null
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
 
 # What was measured: the commit and the exact images, for RESULTS.md.
@@ -65,11 +81,12 @@ docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/
   echo "date        $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "commit      $(git rev-parse HEAD)"
   echo "uncommitted $(git status --porcelain --untracked-files=no | awk '{print $2}' | tr '\n' ' ')"
-  echo "ferroping   $(docker image inspect --format '{{.Id}}' ferroping:bench)"
-  echo "loadgen     $(docker image inspect --format '{{.Id}}' ferroping-loadgen:bench)"
+  echo "ferroping   $FP_IMAGE $(docker image inspect --format '{{.Id}}' "$FP_IMAGE")"
+  echo "loadgen     $LOADGEN_IMAGE $(docker image inspect --format '{{.Id}}' "$LOADGEN_IMAGE")"
   echo "settings    CHECKS=$CHECKS CONCURRENCY=$CONCURRENCY DURATION=$DURATION RATE=$RATE" \
        "RETENTION_INTERVAL=${RETENTION_INTERVAL:-default} PREFILL=$PREFILL SAMPLE_SECS=$SAMPLE_SECS" \
-       "SHUFFLE=$SHUFFLE"
+       "SHUFFLE=$SHUFFLE FLIP_CHECKS=$FLIP_CHECKS"
+  echo "host load   $(uptime | sed 's/.*load average[s]*: //')"
 } > "$OUT/meta.txt"
 cat "$OUT/meta.txt" >&2
 
@@ -91,7 +108,7 @@ CADDY
 
 loadgen() {
   docker run --rm --network "$NET" --cpuset-cpus="$LOADGEN_CPU" \
-    -v "$PWD/$OUT:/out" ferroping-loadgen:bench "$@"
+    -v "$PWD/$OUT:/out" "$LOADGEN_IMAGE" "$@"
 }
 
 start_ferroping() { # healthz-url extra-docker-args...
@@ -101,9 +118,9 @@ start_ferroping() { # healthz-url extra-docker-args...
     --cpuset-cpus="$SERVER_CPU" --cpus=1 --memory="$MEMORY" \
     -v "$VOLUME":/data -v "$PWD/$OUT:/certs:ro" \
     -e FERROPING_API_KEY=bench -e FERROPING_BASE_URL=http://fpb-ferroping:8000 \
-    "${FP_ENV[@]}" "$@" ferroping:bench >/dev/null
+    "${FP_ENV[@]}" "$@" "$FP_IMAGE" >/dev/null
   for _ in $(seq 1 100); do
-    docker run --rm --network "$NET" --entrypoint wget ferroping-loadgen:bench \
+    docker run --rm --network "$NET" --entrypoint wget "$LOADGEN_IMAGE" \
       -qO- --no-check-certificate "$health" >/dev/null 2>&1 && return 0
     sleep 0.2
   done
@@ -124,7 +141,7 @@ fi
 
 # One counter from ferroping's /metrics.
 metric() {
-  docker run --rm --network "$NET" --entrypoint wget ferroping-loadgen:bench \
+  docker run --rm --network "$NET" --entrypoint wget "$LOADGEN_IMAGE" \
     -qO- --no-check-certificate ${AUTH[@]+"${AUTH[@]}"} "$MURL/metrics" | awk -v m="$1" '$1 == m {print $2}'
 }
 
@@ -135,7 +152,7 @@ start_sampler() { # name
   [ "$SAMPLE_SECS" != "0" ] || return 0
   docker rm -f fpb-sampler >/dev/null 2>&1 || true
   docker run -d --name fpb-sampler --network "$NET" --cpuset-cpus="$LOADGEN_CPU" \
-    -v "$PWD/$OUT:/out" --entrypoint sh ferroping-loadgen:bench -c '
+    -v "$PWD/$OUT:/out" --entrypoint sh "$LOADGEN_IMAGE" -c '
       echo "epoch uptime events batches wal_bytes staged" > "/out/$1.samples"
       while :; do
         m=$(wget -qO- --no-check-certificate ${3:+"$3"} "$2/metrics") || m=
@@ -166,7 +183,7 @@ start_ferroping http://fpb-ferroping:8000/healthz
 log "creating $CHECKS checks"
 loadgen setup --base http://fpb-ferroping:8000 --api-key bench --count "$CHECKS" --out /out/ids.txt
 if [ "$SHUFFLE" = "1" ]; then
-  docker run --rm -v "$PWD/$OUT:/out" --entrypoint sh ferroping-loadgen:bench \
+  docker run --rm -v "$PWD/$OUT:/out" --entrypoint sh "$LOADGEN_IMAGE" \
     -c 'shuf /out/ids.txt > /out/ids.shuf && mv /out/ids.shuf /out/ids.txt'
 fi
 
@@ -202,7 +219,7 @@ run_scenario() { # name base container-to-measure...
   local t0; t0=$(date +%s)
   log "$name: load for ${DURATION}s at concurrency $CONCURRENCY rate ${RATE:-max} (idle RSS $idle)"
   loadgen run --base "$base" --ids /out/ids.txt --concurrency "$CONCURRENCY" \
-    --duration "$DURATION" --rate "$RATE" --insecure > "$OUT/$name.txt" &
+    --duration "$DURATION" --rate "$RATE" --flip-checks "$FLIP_CHECKS" --insecure > "$OUT/$name.txt" &
   local pid=$!
   sleep $((DURATION / 2))
   local load_rss; load_rss=$(rss fpb-ferroping)
@@ -215,6 +232,11 @@ run_scenario() { # name base container-to-measure...
   stop_sampler
   local w1; w1=$(metric ferroping_writer_events_total)
   local errors; errors=$(metric ferroping_writer_errors_total)
+  # Present only on builds that have them (the flip delay since Task 5 of the
+  # 0002 work, the conflict counter with migration 0002).
+  local flip_delay; flip_delay=$(metric ferroping_flip_commit_delay_max_seconds)
+  local conflicts; conflicts=$(metric ferroping_ping_number_conflicts_total)
+  local fails; fails=$(metric 'ferroping_pings_total{kind="fail"}')
   {
     # Rows actually committed to SQLite during the load window: the honest
     # throughput number (2xx/s also counts pings still waiting in the queue).
@@ -225,6 +247,9 @@ run_scenario() { # name base container-to-measure...
     echo "load_rss      $load_rss"
     echo "load_cgroup   $load_cg"
     echo "load_cpu      $load_cpu"
+    [ "$FLIP_CHECKS" != "0" ] && echo "fail_pings    ${fails:-n/a} (since start)"
+    [ -n "$flip_delay" ] && echo "flip_commit_delay_max $flip_delay s"
+    [ -n "$conflicts" ] && echo "ping_number_conflicts $conflicts"
     [ -n "$extra" ] && echo "extra        $extra"
     if [ -s "$OUT/$name.samples" ]; then
       # saved/s between consecutive samples: shows dips (e.g. retention passes).
@@ -268,3 +293,9 @@ for s in $SCENARIOS; do
     *) echo "unknown scenario $s" >&2; exit 64 ;;
   esac
 done
+
+# Graceful stop (WAL checkpointed into the main file), then the on-disk size.
+cleanup
+log "database files in $VOLUME (bytes)"
+docker run --rm -v "$VOLUME":/data --entrypoint sh "$LOADGEN_IMAGE" -c 'ls -l /data; du -sk /data' \
+  | tee "$OUT/db-size.txt"

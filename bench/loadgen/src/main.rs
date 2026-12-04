@@ -3,6 +3,7 @@
 //! ```text
 //! ferroping-loadgen setup --base http://host:8000 --api-key KEY --count 100000 --out ids.txt
 //! ferroping-loadgen run   --base http://host:8000 --ids ids.txt --concurrency 64 --duration 30
+//! ferroping-loadgen run   ... --flip-checks 100   # the first 100 checks flip up/down
 //! ```
 //!
 //! Each worker owns one keep-alive HTTP/1.1 connection and sends requests back
@@ -60,6 +61,11 @@ enum Cmd {
         /// run shows whether a rate is sustainable without any 503s.
         #[arg(long, default_value_t = 0)]
         rate: u64,
+        /// Requests that land on one of the first F ids alternate `/ping/{key}/fail`
+        /// and `/ping/{key}`, so each of them flips its check (down, then up).
+        /// Exercises the writer's flip path under load. 0 = plain pings only.
+        #[arg(long, default_value_t = 0)]
+        flip_checks: usize,
         #[arg(long)]
         insecure: bool,
     },
@@ -264,6 +270,7 @@ async fn run(
     concurrency: usize,
     duration: Duration,
     rate: u64,
+    flip_checks: usize,
 ) -> anyhow::Result<()> {
     // Each worker sends at rate/concurrency; the schedule is absolute, so a slow
     // response is followed by a catch-up burst rather than lost requests.
@@ -271,10 +278,20 @@ async fn run(
     let ids = Arc::new(ids);
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(AtomicU64::new(0));
+    // One toggle per flipping check, shared by all workers: several workers can
+    // hit the same id, and the alternation must hold per check, not per worker.
+    let flip_checks = flip_checks.min(ids.len());
+    let next_fail: Arc<Vec<AtomicBool>> =
+        Arc::new((0..flip_checks).map(|_| AtomicBool::new(true)).collect());
     let mut tasks = Vec::new();
     for w in 0..concurrency {
-        let (target, ids, stop, errors) =
-            (target.clone(), ids.clone(), stop.clone(), errors.clone());
+        let (target, ids, stop, errors, next_fail) = (
+            target.clone(),
+            ids.clone(),
+            stop.clone(),
+            errors.clone(),
+            next_fail.clone(),
+        );
         tasks.push(tokio::spawn(async move {
             let mut hist = Histogram::new();
             let mut statuses = [0u64; 6]; // index = status / 100
@@ -298,9 +315,19 @@ async fn run(
                     }
                 }
                 let s = send.as_mut().unwrap();
-                let id = &ids[i % ids.len()];
+                let idx = i % ids.len();
+                let id = &ids[idx];
                 i += concurrency;
-                let req = Request::get(format!("/ping/{id}"))
+                // `fetch_xor(true)` flips the toggle and returns its old value.
+                let fail = next_fail
+                    .get(idx)
+                    .is_some_and(|t| t.fetch_xor(true, Ordering::Relaxed));
+                let path = if fail {
+                    format!("/ping/{id}/fail")
+                } else {
+                    format!("/ping/{id}")
+                };
+                let req = Request::get(path)
                     .header("host", &host)
                     .body(Full::new(Bytes::new()))
                     .unwrap();
@@ -382,6 +409,7 @@ async fn main() -> anyhow::Result<()> {
             concurrency,
             duration,
             rate,
+            flip_checks,
             insecure,
         } => {
             let ids: Vec<String> = std::fs::read_to_string(&ids)?
@@ -398,6 +426,7 @@ async fn main() -> anyhow::Result<()> {
                 concurrency,
                 Duration::from_secs(duration),
                 rate,
+                flip_checks,
             )
             .await
         }

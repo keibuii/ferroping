@@ -619,3 +619,124 @@ Reproduce (a bigbody run writes a ~2.5 GB database):
 bench/ringbench/run.sh                                    # all strategies x workloads, 90 s each
 STRATEGIES="logical compact" MERGE_GROUP=1000 DURATION=60 bench/ringbench/run.sh
 ```
+
+## 2026-12-04: ping storage 0002 before/after, with flips under load
+
+Spec `docs/superpowers/specs/2026-12-04-ping-storage-0002-design.md` §7. Branch
+`feat/ping-storage-0002` at `3d459057cc734b6bed8dfc2b736c88af76466761` against `main` at
+`1ffff11e2dfc8be365676171bf0008a1fc16b3c6` with the flip-delay metric (`36235fd`)
+cherry-picked onto it in a throwaway worktree (`e0aae750a116e4d5a23b3822a282b8e979e12def`,
+never merged). Both built from their own `Dockerfile`, which use the same build image
+(`rust:1.100.1-alpine3.22@sha256:419cec9d…`); the only difference between the two
+Dockerfiles is the `HEALTHCHECK --start-period`. Same host and layout as the sections
+above (Colima VM, 2 CPUs, ferroping pinned to CPU 0). Host load (1 min) 1.8–3.1.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| main + `36235fd` (`ferroping-bench:baseline-main`) | `sha256:5a8b223e7891843cc38d93f79dc2187b106dae7a689f20ef6d453f70fe507397` |
+| branch (`ferroping-bench:branch-0002`) | `sha256:82221c00fa3cc083539dbe6eac1c37ae2e8691d92084403f1eb459ce55fc0e13` |
+| loadgen, both sides (`ferroping-loadgen:bench-0002`) | `sha256:06001c863118bf309dc83fded474f2f4b648b135a5da4ccbea4f2e7f4ba0dac8` |
+
+**New in the bench (committed with this section).** `loadgen run --flip-checks F`:
+requests that land on one of the first F ids alternate `/ping/{key}/fail` and
+`/ping/{key}` (one toggle per check, shared by all workers), so each of them flips the
+check. `bench/run.sh` passes `FLIP_CHECKS` to the measured runs (not the prefill), prints
+`ferroping_flip_commit_delay_max_seconds`, `ferroping_ping_number_conflicts_total` and the
+fail-ping count when present, lists the database files after the final graceful stop
+(`bench/out/db-size.txt`), and takes `FP_IMAGE`, `LOADGEN_IMAGE` and `VOLUME`, so two
+builds can be measured from one checkout. The run.sh and loadgen used for every run below
+are the committed ones (uncommitted at run time, as `meta.txt` shows). Every run started
+from a fresh volume.
+
+**Flip latency** is `ferroping_flip_commit_delay_max_seconds`: the longest time since
+start from a flip's own time to the commit that stored it. It includes the time the flip
+sat in the writer queue behind other events, so under overload it mostly measures the
+queue's backlog. There is no p99: the metric is a maximum only.
+
+### Retention under load, with flips
+
+`PREFILL=1 DURATION=600 RETENTION_INTERVAL=60 CHECKS=10000 SAMPLE_SECS=2 FLIP_CHECKS=100`,
+one run each.
+
+| | req/s | 2xx/s | **saved/s (600 s)** | p99 | load RSS | flip delay max | DB after stop |
+|---|---|---|---|---|---|---|---|
+| main | 46 935 | 12 317 | **12 158** | 4.55 ms | 151 MiB | **28.04 s** | **224 264 192 B** |
+| branch | 48 657 | 31 868 | **31 701** (2.6×) | 3.82 ms | 90 MiB | **8.22 s** | **79 446 016 B** |
+
+Saved/s in 20 s windows (from the 2 s samples; the first and last sample are dropped):
+
+| | median | min (% of median) | windows below 70% of median |
+|---|---|---|---|
+| main | 10 665 | 3 966 (37%) | 7 of 29: +0, +20, +40, +61, +121, +363, +483 s |
+| branch | 32 338 | 24 602 (**76%**) | **none** |
+
+- main: `4.4k 4.5k 4.0k 4.7k 12.6k 13.4k 6.2k 10.7k 13.4k 9.9k 10.4k 8.7k 10.7k 12.4k 9.9k 17.4k 28.6k 8.7k 5.7k 7.7k 16.6k 16.6k 23.6k 12.7k 5.7k 9.4k 17.4k 11.7k 34.3k`.
+  Nine retention passes deleted 0.58–1.53 M pings each; 111 of 297 2 s intervals saved
+  under 5 000/s. 155 "slow statement" warnings.
+- branch: `33.6k 33.8k 32.0k 33.3k 33.1k 30.6k 32.3k 32.1k 32.8k 24.6k 32.1k 29.3k 31.8k 32.1k 28.8k 32.4k 31.8k 30.6k 32.6k 32.8k 29.6k 32.8k 33.1k 30.1k 32.6k 32.3k 30.6k 32.3k 32.6k`.
+  Retention deletes only flips now (up to 17k per pass, from the flipping checks).
+  3 of 297 2 s intervals saved nothing. `ferroping_ping_number_conflicts_total` 0.
+
+**Confounders.** The prefill runs 30 s rounds until the DB holds 120 pings per check:
+main needed two rounds (2 309 661 pings saved, ~230 per check), the branch one
+(1 270 495, ~127 per check). Main's first retention passes therefore had more to delete,
+which weighs on its first minute and on its final DB size. The branch passes both targets
+by a wide margin, so this does not change the verdict.
+
+**Merge failures on the branch (not on main).** The branch logged 20 `merging staged
+pings failed; will retry` warnings, `database is locked` (18 × code 5 `SQLITE_BUSY`,
+2 × code 517 `SQLITE_BUSY_SNAPSHOT`), in bursts of 1–5 around each 60 s retention pass.
+No write batch failed (`ferroping_writer_errors_total` 0) and the next merge retried, so
+nothing was lost, but `ferroping_merge_failing` was 1 for those seconds. The likely cause,
+not verified: `merge_staged` opens a deferred transaction, reads the main database (the
+conflict count) and then writes to it. If retention holds the write lock or has committed
+since that read, SQLite returns `SQLITE_BUSY` at the upgrade at once, without the busy
+timeout. `BEGIN IMMEDIATE` for the merge would avoid that. Left to the owner (the merge code is
+out of scope for this task).
+
+### Paced 20 000/s, 100 000 checks, with flips
+
+`RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2`, 30 s, ten runs each, interleaved, in this
+order by run number: main 1, branch 1, main 2, branch 2, main 3, branch 3, branch 4,
+main 4, main 5, branch 5, branch 6, main 6, main 7, branch 7, branch 8, main 8, main 9,
+branch 9, branch 10, main 10. Runs 3–10 were added after the first two pairs disagreed
+(main 14 989 / 18 771, branch 14 758 / 14 743).
+
+| Run | main saved/s | main flip max | branch saved/s | branch flip max |
+|---|---|---|---|---|
+| 1 | 14 989 | 9.603 s | 14 758 | 9.376 s |
+| 2 | 18 771 (no 503) | 5.002 s | 14 743 | 9.611 s |
+| 3 | 16 110 | 8.140 s | 16 516 | 7.104 s |
+| 4 | 15 145 | 9.416 s | 14 630 | 9.546 s |
+| 5 | 19 636 (no 503) | 3.994 s | 14 696 | 9.497 s |
+| 6 | 15 286 | 9.539 s | 18 446 (no 503) | 4.327 s |
+| 7 | 17 463 | 6.606 s | 14 625 | 9.622 s |
+| 8 | 15 581 | 9.043 s | 15 454 | 8.949 s |
+| 9 | 15 273 | 9.303 s | 14 769 | 9.607 s |
+| 10 | 14 169 | 9.659 s | 17 085 | 6.232 s |
+| **mean** | **16 242** | 8.03 s | **15 572 (95.9%)** | 8.39 s |
+| **median** | **15 434** | 9.17 s | **14 764 (95.7%)** | 9.44 s |
+| **max** | | **9.659 s** | | **9.622 s** |
+
+p99 2.89–3.70 ms (main) and 2.91–3.16 ms (branch); CPU 88–95% on both.
+
+**The runs are bimodal, on both sides.** The first ping of each of the 100 000 new checks
+flips it `new → up`, and a flip forces a commit with `synchronous = FULL`. For the first
+~10–14 s the writer saves only ~7 400/s, the queue fills and ferroping answers 503s; then
+it saves 20–25k/s. In some runs the flip phase ends after ~4 s and nothing is rejected
+(main runs 2 and 5, branch run 6), and those runs dominate the spread. The flip-delay
+maximum follows the same split (~4–5 s in a fast run, ~9.5 s in a slow one): it is the
+queue wait of the flip phase, not merge time. The 100 `FLIP_CHECKS` add only 200–400
+fail pings per run. Outside the flip phase both builds save the same 20–25k/s.
+
+### Against the §7 targets
+
+| Target | Result |
+|---|---|
+| Retention scenario: no 20 s window below 70% of the run's median saved/s (branch) | **Pass**: min 76% (main: 37%, 7 windows below) |
+| Paced 20 000/s: saved/s within 5% of main | **Pass, narrowly**: 95.9% of the mean, 95.7% of the median (ten runs each; single runs spread 14 169–19 636) |
+| Flip delay max ≤ main + 0.5 s (paced) | **Pass**: 9.622 s against 9.659 s (median of the ten maxima 9.44 s against 9.17 s, +0.27 s) |
+| Flip delay max ≤ main + 0.5 s (retention) | **Pass**: 8.22 s against 28.04 s |
+| DB size at the end of the retention scenario ≤ main | **Pass**: 79.4 MB against 224.3 MB (main prefilled ~1.8× more pings, see above) |
+
+Spec §7 also asks for flip-latency p99. Only the maximum is measured.
