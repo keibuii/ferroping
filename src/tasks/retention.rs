@@ -52,8 +52,9 @@ const CHECKS_PER_TX: usize = 200;
 
 /// Delete one check's pings older than its Nth newest (?2 = N - 1).
 ///
-/// Both lookups walk the `(check_seq, id)` index on `pings_main`, so the cost depends on that
-/// check's rows only — never on the size of the whole table.
+/// Both lookups search the `(check_seq, n)` index on `pings_main` for the check,
+/// so the cost depends on that check's rows only — never on the size of the
+/// whole table. (The merge will take over this trim, by number.)
 pub(crate) const TRIM_PINGS_SQL: &str = "WITH c AS (SELECT seq FROM checks WHERE id = ?1) \
      DELETE FROM pings_main WHERE check_seq = (SELECT seq FROM c) AND id < \
      (SELECT id FROM pings_main WHERE check_seq = (SELECT seq FROM c) ORDER BY id DESC LIMIT 1 OFFSET ?2)";
@@ -79,7 +80,7 @@ pub async fn run_once(
     // logged, not returned: trimming old rows must keep working, and the staged
     // rows are only left out of the count for this pass.
     if !changed.is_empty() {
-        crate::tasks::writer::merge_or_warn(pool, metrics).await;
+        crate::tasks::writer::merge_or_warn(pool, metrics, None).await;
     }
     let ping_offset = i64::from(cfg.pings_kept.max(1)) - 1;
     let flip_offset = i64::from(cfg.flips_kept.max(1)) - 1;
@@ -196,9 +197,10 @@ mod tests {
             );
             checks::insert(&pool, &c).await.unwrap();
             for i in 0..150 {
-                sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET', ?)")
+                sqlx::query("INSERT INTO pings (check_seq, n, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), ?, 0, ?, 0, ?)")
                     .bind(c.id.to_string())
-                    .bind(ts(t0() + CDuration::seconds(i)))
+                    .bind(i + 1)
+                    .bind((t0() + CDuration::seconds(i)).timestamp_millis())
                     .bind(i.to_string())
                     .execute(&pool)
                     .await
@@ -328,9 +330,10 @@ mod tests {
         );
         checks::insert(pool, &c).await.unwrap();
         for i in 0..n {
-            sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET', ?)")
+            sqlx::query("INSERT INTO pings (check_seq, n, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), ?, 0, ?, 0, ?)")
                 .bind(c.id.to_string())
-                .bind(ts(t0() + CDuration::seconds(i)))
+                .bind(i + 1)
+                .bind((t0() + CDuration::seconds(i)).timestamp_millis())
                 .bind(i.to_string())
                 .execute(pool)
                 .await
@@ -368,7 +371,7 @@ mod tests {
         assert_eq!(pings_of(&pool, b).await, 120);
     }
 
-    /// The per-check delete walks the (check_seq, id) index: no table scan, so
+    /// The per-check delete searches the (check_seq, n) index: no table scan, so
     /// each statement holds the write lock only briefly however big pings gets.
     #[tokio::test]
     async fn ping_trim_uses_the_per_check_index() {
@@ -384,7 +387,7 @@ mod tests {
         .unwrap();
         let plan: Vec<String> = rows.into_iter().map(|r| r.3).collect();
         let plan = plan.join(" | ");
-        assert!(plan.contains("pings_check"), "{plan}");
+        assert!(plan.contains("pings_main_check_n"), "{plan}");
         assert!(!plan.contains("SCAN pings"), "{plan}");
     }
 
@@ -415,10 +418,10 @@ mod tests {
         let (pool, _d) = db::tests::test_pool().await;
         let id = check_with_pings(&pool, 120).await;
         // Move the 120 pings to pings_main, then stage one more, so a merge has work to do.
-        crate::db::pings::merge_staged(&pool).await.unwrap();
-        sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET', 'x')")
+        crate::db::pings::merge_staged(&pool, None).await.unwrap();
+        sqlx::query("INSERT INTO pings (check_seq, n, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 121, 0, ?, 0, 'x')")
             .bind(id.to_string())
-            .bind(ts(t0()))
+            .bind(t0().timestamp_millis())
             .execute(&pool)
             .await
             .unwrap();

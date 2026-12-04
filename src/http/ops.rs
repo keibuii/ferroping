@@ -176,6 +176,12 @@ pub async fn render(state: &AppState) -> String {
     );
     counter(
         &mut out,
+        "ferroping_ping_number_conflicts_total",
+        "Staged pings that replaced a stored ping with the same check and number.",
+        load(&m.ping_number_conflicts_total),
+    );
+    counter(
+        &mut out,
         "ferroping_notifications_sent_total",
         "Notifications delivered.",
         load(&m.notifications_sent_total),

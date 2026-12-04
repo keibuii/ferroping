@@ -61,6 +61,9 @@ pub struct Metrics {
     pub merge_errors_total: AtomicU64,
     /// True while the most recent merge failed; cleared by the next success.
     pub merge_failing: std::sync::atomic::AtomicBool,
+    /// Staged pings that replaced a stored ping with the same `(check, n)`.
+    /// Zero on every normal path; non-zero after a hand edit or a restore.
+    pub ping_number_conflicts_total: AtomicU64,
     /// Scrape-time queries that failed or timed out. Their series are left out
     /// of the exposition (never written as -1), and this counter says so.
     pub scrape_errors_total: AtomicU64,

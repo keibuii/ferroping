@@ -22,11 +22,10 @@ use chrono::{DateTime, Utc};
 use sqlx::Sqlite;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-// The helpers below are the compact column encodings of migration 0002. They are
-// only called from tests until the migration lands, hence the `allow`.
+// The helpers below are the compact column encodings of migration 0002: the
+// writer encodes with them (`tasks/writer/`), the reads here decode.
 
 /// Integer code stored for a ping kind. The exit code itself lives in its own column.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn kind_code(kind: &PingKind) -> i64 {
     match kind {
         PingKind::Success => 0,
@@ -38,7 +37,6 @@ pub(crate) fn kind_code(kind: &PingKind) -> i64 {
 }
 
 /// Inverse of [`kind_code`]. Code 4 needs a stored exit code that fits in a `u8`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn kind_from_code(code: i64, exit_code: Option<i64>) -> DbResult<PingKind> {
     Ok(match code {
         0 => PingKind::Success,
@@ -56,7 +54,6 @@ pub(crate) fn kind_from_code(code: i64, exit_code: Option<i64>) -> DbResult<Ping
 }
 
 /// Integer code stored for an HTTP method; only the three ping methods exist.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn method_code(method: &str) -> DbResult<i64> {
     match method {
         "GET" => Ok(0),
@@ -67,7 +64,6 @@ pub(crate) fn method_code(method: &str) -> DbResult<i64> {
 }
 
 /// Inverse of [`method_code`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn method_from_code(code: i64) -> DbResult<&'static str> {
     match code {
         0 => Ok("GET"),
@@ -78,13 +74,11 @@ pub(crate) fn method_from_code(code: i64) -> DbResult<&'static str> {
 }
 
 /// Time as integer milliseconds since the Unix epoch (sub-millisecond part is dropped).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ms(t: DateTime<Utc>) -> i64 {
     t.timestamp_millis()
 }
 
 /// Inverse of [`ms`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn from_ms(ms: i64) -> DbResult<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms)
         .ok_or_else(|| DbError::Corrupt(format!("timestamp out of range: {ms}")))
@@ -92,7 +86,6 @@ pub(crate) fn from_ms(ms: i64) -> DbResult<DateTime<Utc>> {
 
 /// An IP address as 4 (IPv4) or 16 (IPv6) bytes. `None` when the text is not an
 /// IP; the caller then stores the text as is.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn addr_to_blob(addr: &str) -> Option<Vec<u8>> {
     match addr.parse::<IpAddr>().ok()? {
         IpAddr::V4(a) => Some(a.octets().to_vec()),
@@ -102,7 +95,6 @@ pub(crate) fn addr_to_blob(addr: &str) -> Option<Vec<u8>> {
 
 /// Decode `remote_addr`. `kind` is SQLite's `typeof(remote_addr)`: a `blob` is
 /// 4 or 16 address bytes, `text` is a value migrated as text, `null` is absent.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn addr_from_db(kind: &str, bytes: Option<Vec<u8>>) -> DbResult<Option<String>> {
     let Some(bytes) = bytes else {
         return Ok(None);
@@ -134,8 +126,14 @@ pub async fn list_for_check(
 ) -> DbResult<Vec<PingRecord>> {
     let id_s = id.to_string();
     let limit = i64::from(limit);
+    // `typeof` tells raw address bytes from a text value migrated by 0002; the
+    // CAST hands both over as bytes, so one Rust type reads either.
     sqlx::query!(
-        r#"SELECT kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
+        r#"SELECT n AS "n!: i64", kind AS "kind!: i64", exit_code, rid,
+                  received_at AS "received_at!: i64", method AS "method!: i64",
+                  typeof(remote_addr) AS "addr_type!: String",
+                  CAST(remote_addr AS BLOB) AS "remote_addr: Vec<u8>",
+                  user_agent, body AS "body!: String", duration_ms
            FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?"#,
         id_s,
         limit
@@ -146,12 +144,12 @@ pub async fn list_for_check(
     .map(|r| {
         Ok(PingRecord {
             check_id: id,
-            kind: PingKind::from_parts(&r.kind, r.exit_code)
-                .map_err(|e| super::DbError::Corrupt(e.to_string()))?,
+            n: r.n,
+            kind: kind_from_code(r.kind, r.exit_code)?,
             rid: r.rid,
-            at: parse_ts(&r.received_at)?,
-            method: r.method,
-            remote_addr: r.remote_addr,
+            at: from_ms(r.received_at)?,
+            method: method_from_code(r.method)?.to_string(),
+            remote_addr: addr_from_db(&r.addr_type, r.remote_addr)?,
             user_agent: r.user_agent,
             body: r.body,
             duration_ms: r.duration_ms,
@@ -184,20 +182,58 @@ pub async fn list_flips(pool: &SqlitePool, id: CheckId, limit: u32) -> DbResult<
     .collect()
 }
 
-/// Move staged pings into `pings_main`, sorted by check so the index is
-/// written page by page. Returns the number of rows moved.
+/// What one merge did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MergeStats {
+    /// Staged rows written into `pings_main` (new rows plus replacements).
+    pub moved: u64,
+    /// Staged rows whose `(check_seq, n)` was already taken, so they replaced
+    /// the stored row. Zero on every normal path; see `ON CONFLICT` below.
+    pub conflicts: u64,
+}
+
+/// Move staged pings into `pings_main`, sorted by `(check_seq, n)` so the index
+/// is written page by page.
+///
+/// `_keep` is the number of pings to keep per check. It is not used yet: this
+/// merge only moves rows (retention still trims), and a later change trims here.
+///
+/// A staged ping whose `(check_seq, n)` already exists (a hand edit, a restore)
+/// must not make the merge fail, or every later merge would fail the same way
+/// and `pings_new` would grow forever. So it replaces the stored row, every
+/// column including `id` (it is the ping that really came last, and reads order
+/// by `id`), and is counted in [`MergeStats::conflicts`].
 ///
 /// Safe to call from any connection at any time: it is one transaction, and
 /// SQLite runs write transactions one after another. The writer passes its own
 /// connection; retention and tests pass the pool.
 pub async fn merge_staged<'c>(
     conn: impl sqlx::Acquire<'c, Database = Sqlite>,
-) -> Result<u64, sqlx::Error> {
+    _keep: Option<u32>,
+) -> Result<MergeStats, sqlx::Error> {
     let mut tx = conn.begin().await?;
+    // Exact conflict count: every staged row that will not create a new row.
+    // That is a key already in pings_main, or a key staged twice (the second
+    // copy replaces the first). Both lookups use the (check_seq, n) indexes.
+    let conflicts: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM pings_new) - (SELECT COUNT(*) FROM \
+           (SELECT DISTINCT check_seq, n FROM pings_new) AS s \
+           WHERE NOT EXISTS (SELECT 1 FROM pings_main AS m WHERE m.check_seq = s.check_seq AND m.n = s.n))",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    // `WHERE true` is required: without it SQLite could read `ON CONFLICT` as a
+    // join constraint of the SELECT (see SQLite's UPSERT docs, "parsing ambiguity").
+    // `id` last in the order: of two staged rows with one number, the later wins.
+    // The (check_seq, n) index ends with the rowid, so it still gives this order.
     let moved = sqlx::query(
-        "INSERT INTO pings_main (id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
-         SELECT id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
-         FROM pings_new ORDER BY check_seq, id",
+        "INSERT INTO pings_main (id, check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
+         SELECT id, check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
+         FROM pings_new WHERE true ORDER BY check_seq, n, id
+         ON CONFLICT (check_seq, n) DO UPDATE SET
+           id = excluded.id, kind = excluded.kind, exit_code = excluded.exit_code, rid = excluded.rid,
+           received_at = excluded.received_at, method = excluded.method, remote_addr = excluded.remote_addr,
+           user_agent = excluded.user_agent, body = excluded.body, duration_ms = excluded.duration_ms",
     )
     .execute(&mut *tx)
     .await?
@@ -206,7 +242,10 @@ pub async fn merge_staged<'c>(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(moved)
+    Ok(MergeStats {
+        moved,
+        conflicts: u64::try_from(conflicts).unwrap_or(0),
+    })
 }
 
 #[cfg(test)]

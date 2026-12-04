@@ -48,6 +48,7 @@ fn ping_event(c: &Check, n: i64) -> WriteEvent {
     WriteEvent::Ping {
         record: PingRecord {
             check_id: c.id,
+            n,
             kind: PingKind::ExitCode(4),
             rid: Some("r".into()),
             at: t0() + CDuration::seconds(n),
@@ -392,16 +393,38 @@ async fn merge_or_warn_counts_failures_and_recovers() {
     .await
     .unwrap();
     let metrics = Metrics::default();
-    merge_or_warn(&pool, &metrics).await;
+    merge_or_warn(&pool, &metrics, None).await;
     assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
     assert!(metrics.merge_failing.load(Ordering::Relaxed));
     sqlx::query("DROP TRIGGER no_merge")
         .execute(&pool)
         .await
         .unwrap();
-    merge_or_warn(&pool, &metrics).await;
+    merge_or_warn(&pool, &metrics, None).await;
     assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
     assert!(!metrics.merge_failing.load(Ordering::Relaxed));
+}
+
+/// A staged ping whose number is already stored is counted, not a failure.
+#[tokio::test]
+async fn merge_or_warn_counts_number_conflicts() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let a = make_check(&pool, 0).await;
+    let metrics = Metrics::default();
+    write_batch(&pool, &[ping_event(&a, 1)]).await.unwrap();
+    merge_or_warn(&pool, &metrics, None).await;
+    // The same number again, as after restoring an older database.
+    write_batch(&pool, &[ping_event(&a, 1), ping_event(&a, 2)])
+        .await
+        .unwrap();
+    merge_or_warn(&pool, &metrics, None).await;
+    assert_eq!(
+        metrics.ping_number_conflicts_total.load(Ordering::Relaxed),
+        1
+    );
+    assert!(!metrics.merge_failing.load(Ordering::Relaxed));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 2);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
 }
 
 #[tokio::test]
@@ -412,7 +435,7 @@ async fn pings_are_staged_then_merged_in_order() {
     write_batch(&pool, &evs).await.unwrap();
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 3);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 0);
-    assert_eq!(merge_staged(&pool).await.unwrap(), 3);
+    assert_eq!(merge_staged(&pool, None).await.unwrap().moved, 3);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 3);
     // New pings after a merge still sort after the merged ones.

@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 
 use crate::common::clock::Clock;
 use crate::common::metrics::{Metrics, add};
-use crate::db::pings::merge_staged;
+use crate::db::pings::{addr_to_blob, kind_code, merge_staged, method_code, ms};
 use crate::db::ts;
 use crate::domain::model::{CheckId, Flip};
 use crate::domain::state::{PingRecord, RuntimeSnapshot};
@@ -135,7 +135,7 @@ async fn insert_flip(
     Ok(())
 }
 
-/// Rows per multi-row statement. 500 rows × 10 columns stays far below
+/// Rows per multi-row statement. 500 rows × 12 columns stays far below
 /// SQLite's limit of 32 766 bound parameters.
 const CHUNK_ROWS: usize = 500;
 
@@ -150,19 +150,37 @@ async fn insert_pings(
 ) -> Result<u64, sqlx::Error> {
     let mut inserted = 0;
     for chunk in records.chunks(CHUNK_ROWS) {
+        // Encode first: the method is the only field that can fail, and the
+        // `push_values` closure below cannot return an error. `http/ping.rs`
+        // accepts only GET, HEAD and POST, so this error means a bug upstream.
+        let methods = chunk
+            .iter()
+            .map(|r| method_code(&r.method))
+            .collect::<Result<Vec<i64>, _>>()
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        // The address goes in as 4 or 16 raw bytes (column8). Text that is not an
+        // IP (cannot come from `on_ping`) is kept as text (column9) rather than lost.
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "INSERT INTO pings_new (check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
+            "INSERT INTO pings_new (check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
              SELECT * FROM (SELECT (SELECT seq FROM checks WHERE id = v.column1) AS seq, \
-             column2, column3, column4, column5, column6, column7, column8, column9, column10 FROM (",
+             column2, column3, column4, column5, column6, column7, COALESCE(column8, column9), column10, column11, column12 FROM (",
         );
-        qb.push_values(chunk, |mut row, r| {
+        qb.push_values(chunk.iter().zip(methods), |mut row, (r, method)| {
+            let blob = r.remote_addr.as_deref().and_then(addr_to_blob);
+            let text = if blob.is_none() {
+                r.remote_addr.clone()
+            } else {
+                None
+            };
             row.push_bind(r.check_id.to_string())
-                .push_bind(r.kind.as_str())
+                .push_bind(r.n)
+                .push_bind(kind_code(&r.kind))
                 .push_bind(r.kind.exit_code().map(i64::from))
                 .push_bind(r.rid.clone())
-                .push_bind(ts(r.at))
-                .push_bind(r.method.clone())
-                .push_bind(r.remote_addr.clone())
+                .push_bind(ms(r.at))
+                .push_bind(method)
+                .push_bind(blob)
+                .push_bind(text)
                 .push_bind(r.user_agent.clone())
                 .push_bind(r.body.clone())
                 .push_bind(r.duration_ms);
@@ -318,13 +336,27 @@ const MERGE_EVERY_BATCHES: u32 = 10;
 
 /// A failed merge loses nothing (the rows stay staged and visible), so it is
 /// only logged and counted; the next merge retries. Shared by the writer and
-/// retention so both feed the same metrics.
+/// retention so both feed the same metrics. `keep` is passed on to
+/// [`merge_staged`] (`None`: do not trim).
+///
+/// Staged pings that replaced a stored one with the same number are counted
+/// and logged once per merge: they mean the history was edited or restored.
 pub(crate) async fn merge_or_warn<'c>(
     conn: impl sqlx::Acquire<'c, Database = Sqlite>,
     metrics: &Metrics,
+    keep: Option<u32>,
 ) {
-    match merge_staged(conn).await {
-        Ok(_) => metrics.merge_failing.store(false, Ordering::Relaxed),
+    match merge_staged(conn, keep).await {
+        Ok(stats) => {
+            metrics.merge_failing.store(false, Ordering::Relaxed);
+            if stats.conflicts > 0 {
+                add(&metrics.ping_number_conflicts_total, stats.conflicts);
+                tracing::warn!(
+                    conflicts = stats.conflicts,
+                    "staged pings replaced stored pings with the same number"
+                );
+            }
+        }
         Err(e) => {
             add(&metrics.merge_errors_total, 1);
             metrics.merge_failing.store(true, Ordering::Relaxed);
@@ -489,8 +521,8 @@ impl WriterDb {
 
     async fn merge(&mut self) {
         match self.conn.as_mut() {
-            Some(conn) => merge_or_warn(&mut **conn, &self.metrics).await,
-            None => merge_or_warn(&self.pool, &self.metrics).await,
+            Some(conn) => merge_or_warn(&mut **conn, &self.metrics, None).await,
+            None => merge_or_warn(&self.pool, &self.metrics, None).await,
         }
     }
 

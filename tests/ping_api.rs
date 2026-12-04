@@ -51,13 +51,14 @@ async fn all_variants_route_correctly() {
         app.count("SELECT COUNT(*) FROM pings").await == 5
     })
     .await;
-    let rows: Vec<(String, Option<i64>, Option<String>)> =
+    let rows: Vec<(i64, Option<i64>, Option<String>)> =
         sqlx::query_as("SELECT kind, exit_code, rid FROM pings ORDER BY id")
             .fetch_all(&app.state.pool)
             .await
             .unwrap();
-    let kinds: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(kinds, ["start", "fail", "log", "exit_code", "exit_code"]);
+    // Stored kind codes: 1 start, 2 fail, 3 log, 4 exit_code.
+    let kinds: Vec<i64> = rows.iter().map(|r| r.0).collect();
+    assert_eq!(kinds, [1, 2, 3, 4, 4]);
     assert_eq!(rows[3].1, Some(0));
     assert_eq!(rows[4].1, Some(7));
     assert_eq!(rows[4].2.as_deref(), Some("x"));
@@ -167,11 +168,12 @@ async fn xff_from_untrusted_peer_is_ignored() {
         app.count("SELECT COUNT(*) FROM pings").await == 1
     })
     .await;
-    let ip: String = sqlx::query_scalar("SELECT remote_addr FROM pings")
+    // The address is stored as its 4 raw bytes.
+    let ip: Vec<u8> = sqlx::query_scalar("SELECT remote_addr FROM pings")
         .fetch_one(&app.state.pool)
         .await
         .unwrap();
-    assert_eq!(ip, "127.0.0.1");
+    assert_eq!(ip, [127, 0, 0, 1]);
 }
 
 #[tokio::test]
@@ -190,11 +192,11 @@ async fn xff_from_trusted_peer_is_used() {
         app.count("SELECT COUNT(*) FROM pings").await == 1
     })
     .await;
-    let row: (String, String) = sqlx::query_as("SELECT remote_addr, user_agent FROM pings")
+    let row: (Vec<u8>, String) = sqlx::query_as("SELECT remote_addr, user_agent FROM pings")
         .fetch_one(&app.state.pool)
         .await
         .unwrap();
-    assert_eq!(row, ("1.2.3.4".to_string(), "cron/1.0".to_string()));
+    assert_eq!(row, (vec![1, 2, 3, 4], "cron/1.0".to_string()));
 }
 
 #[tokio::test]

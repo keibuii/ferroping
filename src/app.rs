@@ -497,6 +497,7 @@ mod tests {
         let ev = WriteEvent::Ping {
             record: crate::domain::state::PingRecord {
                 check_id: c.id,
+                n: 1,
                 kind: crate::domain::model::PingKind::Success,
                 rid: None,
                 at: chrono::Utc::now(),

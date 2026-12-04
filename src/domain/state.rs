@@ -75,6 +75,9 @@ pub(crate) struct PingInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PingRecord {
     pub check_id: CheckId,
+    /// The check's ping number: its `n_pings` right after this ping was applied.
+    /// Strictly increasing per check; the database keys history by it.
+    pub n: i64,
     pub kind: PingKind,
     pub rid: Option<String>,
     pub at: DateTime<Utc>,
@@ -189,6 +192,7 @@ pub(crate) fn on_ping(check: &mut Check, input: PingInput) -> PingOutcome {
 
     let record = PingRecord {
         check_id: check.id,
+        n: check.n_pings,
         kind: input.kind,
         rid: input.rid,
         at: input.at,
@@ -557,6 +561,8 @@ mod tests {
         assert_eq!(c.n_pings, 1);
         assert_eq!(c.last_ping_at, Some(t0()));
         assert_eq!(o.snapshot.n_pings, 1);
+        // The record carries the number the ping got: n_pings after the increment.
+        assert_eq!(o.record.n, 1);
         assert_eq!(o.record.kind, PingKind::Success);
     }
 
