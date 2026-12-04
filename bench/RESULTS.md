@@ -1099,3 +1099,180 @@ between runs (13 031–19 454) is 3–4× the gap being judged. Settling it need
 benchmark without the bimodal `new → up` phase (for example, starting the measurement
 after every check has had its first ping), or about 20 runs per side. If the 16 s
 phase is real, the place to look is a build at `4d0137e` against `2f4bc40`.
+
+## 2026-12-04: steady-state paced runs; isolating the flip-phase change
+
+Two follow-ups to the interleaved session above. First, does `4d0137e` (retention visits
+only checks with new flips) make the initial `new → up` phase longer? Second, a paced
+benchmark without that phase, and with it the main against branch comparison again.
+
+**Setup.** Same host and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping on
+CPU 0 with `--cpus=1 --memory=1g`, the loadgen on CPU 1, nothing else running. Each run
+was one invocation of `RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain`
+(100 000 checks, 30 s), with its own `FP_IMAGE`, a fresh volume and the host's 1-minute
+load read at the start. Every image was built from its own worktree's `Dockerfile`.
+The main baseline is `main` (`1ffff11`) with `36235fd` cherry-picked, as before.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| `2f4bc40` (parent of `4d0137e`) | `sha256:ce954e6ec545d2de869823c9cd2fd912c9c9ece6ab9965b7ecc8507d2c69379f` |
+| `4d0137e` | `sha256:11596f85b2c324582b3f00d94d77ba2e5978de7def7f53b49151aedf673c351c` |
+| main + `36235fd` | `sha256:36460ff449490f0fc31e728e3719c4ca0c003bf95722102a6f6f470151912546` |
+| branch HEAD `907700c` | `sha256:c5400b8a5be4553d37cd00d0e6e75f594a50e225307cf3d467d70ee397e32f54` |
+| loadgen (all runs; this commit's source) | `sha256:15673a540d31ab0d44b32125bfc76e3e2f86f998c73ef9e9eb373a7b9cc6b5a7` |
+
+The loadgen's `run` subcommand is unchanged by this commit (only `warmup` was added), so
+the `WARMUP=0` runs below measure what every earlier paced run measured.
+
+### Does `4d0137e` slow the flip phase? No
+
+**The diff.** On the ping path `4d0137e` adds one thing: `transition()` stamps
+`check.flip_mark = FLIP_MARKS.fetch_add(1, Relaxed) + 1`. That runs once per status change,
+under the check's DashMap shard lock that `apply_ping_then` already holds; it adds no
+lock, no registry pass, no work in the writer or the scheduler. The counter is one
+static cache line. Only the HTTP workers touch it, and with a 1-CPU limit they never run
+in parallel, so the line cannot bounce between cores. `Check` grows by 8 bytes (100 000 ×
+8 B = 0.8 MB more registry memory). Everything else in the commit is in retention. Its
+first pass after a start still visits every check, before and after the commit, and the
+next pass comes after `retention_interval_secs` (300 s), past the end of the run. So
+during a run, retention does the same work on both builds. No mechanism was found.
+
+**A/B, `2f4bc40` (A) against `4d0137e` (B), ABBA ×3 (A B B A A B B A A B B A), twice.**
+In the first set (runs 1–12) the `/metrics` samples were lost. The worktree the script
+ran from sat outside the paths Colima shares with the VM, so the sampler wrote inside
+the VM. For that set the 503 count stands in for the phase: in the 19 runs of the
+previous session, 0 503s meant an 8 s phase, about 50k a 12 s phase, 75–95k a 14 s
+phase, and 113–115k a 16 s phase. The second set (runs 13–24) ran from the main
+checkout with `WARMUP=0`, and has real samples. Flip phase, as above: from the first
+2 s interval that saved over 1 000/s to the first that saved at least 15 000/s.
+
+| Run | build | host load | saved/s | p99 | 503s | flip delay max | flip phase | mode |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `2f4bc40` | 3.37 | 12 869 | 3.42 ms | 124 680 | 10.699 s | (≥16 s) | slow |
+| 2 | `4d0137e` | 4.49 | 14 925 | 3.33 ms | 63 232 | 8.172 s | (12–14 s) | slow |
+| 3 | `4d0137e` | 3.61 | 13 927 | 3.10 ms | 97 296 | 10.024 s | (14–16 s) | slow |
+| 4 | `2f4bc40` | 3.17 | 14 758 | 2.60 ms | 90 236 | 9.702 s | (14 s) | slow |
+| 5 | `2f4bc40` | 2.56 | 13 493 | 3.54 ms | 104 152 | 9.308 s | (14–16 s) | slow |
+| 6 | `4d0137e` | 2.64 | 13 145 | 3.12 ms | 111 488 | 10.645 s | (16 s) | slow |
+| 7 | `4d0137e` | 3.45 | 13 478 | 2.96 ms | 109 191 | 10.612 s | (16 s) | slow |
+| 8 | `2f4bc40` | 3.33 | 14 927 | 2.49 ms | 96 196 | 9.972 s | (14–16 s) | slow |
+| 9 | `2f4bc40` | 3.14 | 15 080 | 2.89 ms | 80 520 | 9.275 s | (14 s) | slow |
+| 10 | `4d0137e` | 2.12 | 14 944 | 2.99 ms | 80 464 | 9.245 s | (14 s) | slow |
+| 11 | `4d0137e` | 2.31 | 16 589 | 2.95 ms | 41 920 | 7.344 s | (12 s) | mid |
+| 12 | `2f4bc40` | 2.43 | 15 335 | 2.85 ms | 77 784 | 9.123 s | (14 s) | slow |
+| 13 | `2f4bc40` | 2.33 | 15 961 | 3.01 ms | 65 984 | 8.548 s | 14 s | slow |
+| 14 | `4d0137e` | 2.41 | 15 587 | 2.93 ms | 76 672 | 9.080 s | 14 s | slow |
+| 15 | `4d0137e` | 2.10 | 18 660 | 2.96 ms | 0 | 4.529 s | 10 s | fast |
+| 16 | `2f4bc40` | 3.05 | 17 617 | 2.89 ms | 20 120 | 6.232 s | 10 s | mid |
+| 17 | `2f4bc40` | 3.08 | 15 431 | 2.90 ms | 77 632 | 9.130 s | 14 s | slow |
+| 18 | `4d0137e` | 3.18 | 15 107 | 2.69 ms | 79 229 | 9.127 s | 14 s | slow |
+| 19 | `4d0137e` | 2.85 | 15 219 | 2.83 ms | 79 624 | 9.230 s | 14 s | slow |
+| 20 | `2f4bc40` | 2.08 | 15 469 | 2.86 ms | 80 104 | 9.114 s | 14 s | slow |
+| 21 | `2f4bc40` | 1.88 | 15 593 | 3.02 ms | 73 344 | 8.918 s | 14 s | slow |
+| 22 | `4d0137e` | 3.26 | 16 119 | 2.91 ms | 46 736 | 7.580 s | 12 s | mid |
+| 23 | `4d0137e` | 2.17 | 19 129 | 3.09 ms | 0 | 4.194 s | 8 s | fast |
+| 24 | `2f4bc40` | 1.98 | 16 617 | 2.89 ms | 47 040 | 7.600 s | 12 s | mid |
+
+(Phases in brackets are estimated from the 503 count.) Write errors, merge errors and
+ping-number conflicts were 0 in every run.
+
+| | `2f4bc40` | `4d0137e` | B / A |
+|---|---|---|---|
+| saved/s, runs 1–12: mean / median | 14 410 / 14 843 | 14 501 / 14 426 | 100.6% |
+| saved/s, runs 13–24: mean / median | 16 115 / 15 777 | 16 637 / 15 853 | 103.2% |
+| saved/s, all 12 per build: mean / median | 15 262 / 15 383 | 15 569 / 15 163 | **102.0%** |
+| flip phase (measured, runs 13–24): mean / median | 13.0 s / 14 s | 12.0 s / 13 s | −1.0 s |
+| 503s, all 12: mean / median | 78 149 / 78 944 | 65 488 / 77 951 | 83.8% |
+
+**Verdict.** `4d0137e` makes neither the flip phase longer nor saved/s lower. On saved/s
+it is +2.0% (Mann-Whitney p ≈ 0.95, permutation test on the mean p ≈ 0.64). On the
+measured phase it is −1.0 s (p ≈ 0.6). The 95% interval of the saved/s difference is
+roughly −4.5% to +8.5%, so an effect as large as the 6–9% gap seen before is unlikely.
+No measured run had a 16 s phase. Two runs of the first set may have had one (by their
+503 count), and both were `4d0137e` runs. But the slowest run of all, run 1, was
+`2f4bc40`, and the first set ran at higher host load (2.1–4.5, against 1.9–3.3). The
+16 s phases of the earlier sessions are best read as the slow end of the same host-noise
+distribution, not as a property of code after `fa08c97`. No product change is proposed.
+
+### Steady-state method (`WARMUP=1`, now the default)
+
+`bench/run.sh` now runs a warm-up before each measured run, in the same ferroping
+container:
+1. `loadgen warmup` sends exactly one success ping per check, as fast as the server
+   takes them, retrying a 503 after 50 ms.
+2. The script then polls `/metrics` until four conditions hold:
+   - `ferroping_writer_events_total` has grown by at least `CHECKS`;
+   - that count is unchanged since the previous poll, 1 s earlier;
+   - `ferroping_checks{status="new"}` is 0 or absent;
+   - `ferroping_writer_queue_depth` is 0.
+3. The 3 s pause, the idle RSS and the `w0` snapshot of the saved-event counter follow as
+   before, so saved/s, the 2xx/503 counts, p99, the samples and the CPU figure now cover
+   only the window after the burst.
+
+The warm-up's figures go to `bench/out/<scenario>.warmup`. In this session it took
+13–17 s, with 0 503s (the queue takes the 100 000 pings in about 2.3 s). Its
+first-start retention pass, which visits every check, also falls inside the warm-up.
+`WARMUP=0` gives the old behaviour.
+
+**Why it is the default.** Every scenario's number should describe a running server.
+Each check makes its `new → up` flip once in its life, so on a live server that phase
+is rare. Here it is a startup transient. Its 8–16 s length is decided by host timing,
+and it is what made paced runs bimodal. Results recorded before this section are
+`WARMUP=0` numbers. Compare them only with `WARMUP=0` runs. Note also that
+`flip_commit_delay_max` is a since-start maximum, so with the warm-up it includes the
+warm-up burst (10–13 s here).
+
+**Validation: three HEAD runs.** saved/s was 20 002, 20 002 and 20 002. p99 was 3.06,
+3.06 and 3.08 ms, with 0 503s; the 2 s samples ranged from 17.3k to 22.4k. Before the
+change, the twelve `WARMUP=0` runs of this session spread from 15 107 to 19 129 (range
+4 022, ±12%), and the 22 paced runs of the earlier sessions from 13 031 to 19 454. After
+it, three runs span 0 and the ten runs below span 3 (20 000–20 003), which is ±0.01%.
+
+### Main against the branch, steady state
+
+Order M H H M M H H M M H, `WARMUP=1` (default), otherwise as above.
+
+| Run | build | host load | saved/s | p50 | p99 | p99.9 | 503s | CPU | warm-up |
+|---|---|---|---|---|---|---|---|---|---|
+| 28 | main | 2.46 | 20 002 | 0.55 ms | 3.17 ms | 4.69 ms | 0 | 81.8% | 16 s |
+| 29 | HEAD | 2.59 | 20 002 | 0.64 ms | 3.20 ms | 5.49 ms | 0 | 83.5% | 16 s |
+| 30 | HEAD | 2.24 | 20 000 | 0.56 ms | 3.08 ms | 6.19 ms | 0 | 82.7% | 17 s |
+| 31 | main | 2.65 | 20 002 | 0.72 ms | 3.36 ms | 5.50 ms | 0 | 83.9% | 17 s |
+| 32 | main | 2.40 | 20 003 | 0.70 ms | 3.26 ms | 5.15 ms | 0 | 82.5% | 17 s |
+| 33 | HEAD | 2.35 | 20 002 | 0.65 ms | 3.07 ms | 6.35 ms | 0 | 85.5% | 16 s |
+| 34 | HEAD | 2.04 | 20 003 | 0.59 ms | 3.09 ms | 5.63 ms | 0 | 86.0% | 17 s |
+| 35 | main | 1.78 | 20 002 | 0.62 ms | 3.16 ms | 5.94 ms | 0 | 84.8% | 13 s |
+| 36 | main | 2.26 | 20 003 | 0.69 ms | 3.05 ms | 5.76 ms | 0 | 78.9% | 17 s |
+| 37 | HEAD | 1.86 | 20 002 | 0.70 ms | 3.08 ms | 5.45 ms | 0 | 89.7% | 17 s |
+
+| | main | HEAD | HEAD / main |
+|---|---|---|---|
+| saved/s mean | 20 002.4 | 20 001.8 | **100.0%** |
+| saved/s median | 20 002 | 20 002 | **100.0%** |
+| saved/s range | 20 002–20 003 | 20 000–20 003 | |
+| p99 mean | 3.20 ms | 3.10 ms | |
+| p99.9 mean | 5.41 ms | 5.82 ms | |
+| CPU (one `docker stats` reading mid-run), mean | 82.4% | 85.5% | +3.1 points |
+
+Write errors, merge errors and ping-number conflicts were 0 in every run.
+
+**Against §7 (paced saved/s within 5% of main): met.** HEAD saves 100.0% of main's paced
+rate, by mean and by median, with no 503 on either side. In steady state, both builds
+sustain 20 000 pings/s on one CPU, and saved/s equals the offered rate. The earlier
+91–96% figures came from the flip-phase mix, not from steady-state throughput.
+
+**What this does not show.** At 20 000/s both builds keep up, so this paced rate
+cannot reveal a headroom difference. Two hints that HEAD has slightly less headroom:
+- CPU is about 3 points higher, from one noisy reading per run.
+- A short overload check (`RATE=0`, `WARMUP=1`; order M H H M M H, runs 38–43):
+
+  | | saved/s, three runs | mean |
+  |---|---|---|
+  | main | 16 031, 15 172, 15 691 | 15 631 |
+  | HEAD | 15 186, 15 025, 14 870 | 15 027 (96.1%) |
+
+  Overload runs answer about 1 million 503s in 30 s, and that HTTP work lowers saved/s
+  below the paced figure.
+
+To measure the headroom itself, the next step is a paced run above 20 000/s (for
+example `RATE=22000` and `RATE=24000`) with `WARMUP=1`.

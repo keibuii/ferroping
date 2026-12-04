@@ -32,6 +32,13 @@
 #                           flips on checks of its own, each timed from its ping until
 #                           the API's flip list shows it (bench/out/<scenario>.flips)
 #   FLIP_INTERVAL_MS=1000   mean gap between two timed flips
+#   WARMUP=1                (default) before each measured run, ping every check once
+#                           (`loadgen warmup`) and wait until the writer has saved them,
+#                           so the one-time `new -> up` flip of every new check is over
+#                           before the measured window starts: saved/s and the rest then
+#                           measure steady state. The warm-up's length goes to
+#                           bench/out/<scenario>.warmup. WARMUP=0 measures from the first
+#                           ping, as every run before 2026-12-04 did (bimodal when paced)
 #   READS=4                 during each measured run, also run `loadgen reads` at this
 #                           concurrency: GET /api/v1/checks/{id}/pings?limit=READ_LIMIT
 #                           (default 100) on random checks (bench/out/<scenario>.reads)
@@ -74,6 +81,7 @@ FLIP_WATCH=${FLIP_WATCH:-0}
 FLIP_INTERVAL_MS=${FLIP_INTERVAL_MS:-1000}
 READS=${READS:-0}
 READ_LIMIT=${READ_LIMIT:-100}
+WARMUP=${WARMUP:-1}
 
 log() { printf '\n== %s\n' "$*" >&2; }
 # Graceful stop: ferroping drains its write queue and checkpoints the WAL.
@@ -102,7 +110,7 @@ docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/
   echo "settings    CHECKS=$CHECKS CONCURRENCY=$CONCURRENCY DURATION=$DURATION RATE=$RATE" \
        "RETENTION_INTERVAL=${RETENTION_INTERVAL:-default} PREFILL=$PREFILL SAMPLE_SECS=$SAMPLE_SECS" \
        "SHUFFLE=$SHUFFLE FLIP_CHECKS=$FLIP_CHECKS BODY_BYTES=$BODY_BYTES KEPT=${KEPT:-default}" \
-       "FLIP_WATCH=$FLIP_WATCH READS=$READS READ_LIMIT=$READ_LIMIT"
+       "FLIP_WATCH=$FLIP_WATCH READS=$READS READ_LIMIT=$READ_LIMIT WARMUP=$WARMUP"
   echo "host load   $(uptime | sed 's/.*load average[s]*: //')"
 } > "$OUT/meta.txt"
 cat "$OUT/meta.txt" >&2
@@ -230,8 +238,34 @@ if [ "$PREFILL" = "1" ]; then
   log "prefill done: $(metric ferroping_writer_events_total) events saved"
 fi
 
+# Steady state: one accepted ping per check (on new checks, each is a `new -> up`
+# flip, committed with synchronous = FULL), then wait until no check is `new`, the
+# writer queue is empty and the saved-event count has stopped moving. Bounded.
+warmup() { # name base
+  local name=$1 base=$2 w0 t0 prev="" now fresh
+  w0=$(metric ferroping_writer_events_total)
+  t0=$(date +%s)
+  log "$name: warm-up, one ping per check"
+  loadgen warmup --base "$base" --ids /out/ids.txt --concurrency "$CONCURRENCY" --insecure \
+    > "$OUT/$name.warmup"
+  for _ in $(seq 1 120); do
+    now=$(metric ferroping_writer_events_total)
+    fresh=$(metric 'ferroping_checks{status="new"}')  # absent when there are none
+    if [ "${now:-0}" -ge "$((w0 + CHECKS))" ] && [ "$now" = "$prev" ] \
+       && [ "${fresh:-0}" = "0" ] && [ "$(metric ferroping_writer_queue_depth)" = "0" ]; then
+      echo "warmup_total_s $(( $(date +%s) - t0 )) (until saved and quiet)" >> "$OUT/$name.warmup"
+      cat "$OUT/$name.warmup" >&2
+      return 0
+    fi
+    prev=$now
+    sleep 1
+  done
+  echo "!! $name: warm-up did not drain in 120 s" >&2; exit 1
+}
+
 run_scenario() { # name base container-to-measure...
   local name=$1 base=$2; shift 2
+  [ "$WARMUP" = "1" ] && warmup "$name" "$base"
   sleep 3
   local idle; idle=$(rss fpb-ferroping)
   local idle_cg; idle_cg=$(cgmem fpb-ferroping)

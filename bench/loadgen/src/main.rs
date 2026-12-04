@@ -5,6 +5,7 @@
 //! ferroping-loadgen run   --base http://host:8000 --ids ids.txt --concurrency 64 --duration 30
 //! ferroping-loadgen run   ... --flip-checks 100   # the first 100 checks flip up/down
 //! ferroping-loadgen run   ... --body-bytes 200    # POST pings with a 200-byte body
+//! ferroping-loadgen warmup --base ... --ids ids.txt   # one accepted ping per check
 //! ferroping-loadgen flips --base ... --api-key KEY --duration 300   # timed flips
 //! ferroping-loadgen reads --base ... --api-key KEY --duration 60    # GET .../pings
 //! ```
@@ -72,6 +73,20 @@ enum Cmd {
         /// Send each ping as a POST with a body of this many bytes (0 = GET, no body).
         #[arg(long, default_value_t = 0)]
         body_bytes: usize,
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Ping every id exactly once with a success ping (a 503 is retried until
+    /// it is accepted), as fast as the server takes them. On new checks each
+    /// ping is a `new -> up` flip: `run.sh` uses this to get that one-time
+    /// burst over with before it measures (`WARMUP=1`).
+    Warmup {
+        #[arg(long)]
+        base: Url,
+        #[arg(long)]
+        ids: std::path::PathBuf,
+        #[arg(long, default_value_t = 64)]
+        concurrency: usize,
         #[arg(long)]
         insecure: bool,
     },
@@ -456,6 +471,62 @@ async fn run(
     Ok(())
 }
 
+/// One success ping per id; a 503 (queue full) is retried after a short pause,
+/// so every id ends up accepted exactly once. Any other answer is an error.
+async fn warmup(target: Target, ids: Vec<String>, concurrency: usize) -> anyhow::Result<()> {
+    let ids = Arc::new(ids);
+    let next = Arc::new(AtomicU64::new(0));
+    let retries = Arc::new(AtomicU64::new(0));
+    let started = Instant::now();
+    let mut tasks = Vec::new();
+    for _ in 0..concurrency.max(1) {
+        let (target, ids, next, retries) =
+            (target.clone(), ids.clone(), next.clone(), retries.clone());
+        tasks.push(tokio::spawn(async move {
+            let host = target.host();
+            let mut conn = Conn::new(&target);
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                let Some(id) = ids.get(i) else { break };
+                loop {
+                    let req = Request::get(format!("/ping/{id}"))
+                        .header("host", &host)
+                        .body(Full::new(Bytes::new()))?;
+                    match conn.fetch(req).await?.0 {
+                        200 => break,
+                        503 => {
+                            retries.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        s => bail!("warm-up ping answered {s}"),
+                    }
+                }
+            }
+            anyhow::Ok(())
+        }));
+    }
+    for t in tasks {
+        t.await??;
+    }
+    println!("warmup_pings  {}", ids.len());
+    println!("warmup_503s   {}", retries.load(Ordering::Relaxed));
+    println!("warmup_send_s {:.1}", started.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Reads an id file: one ping key per line.
+fn read_ids(path: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let ids: Vec<String> = std::fs::read_to_string(path)?
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        bail!("no ids");
+    }
+    Ok(ids)
+}
+
 /// A tiny xorshift generator: enough to spread flips and reads at random,
 /// without a dependency. Not for anything that needs real randomness.
 struct Rng(u64);
@@ -812,17 +883,9 @@ async fn main() -> anyhow::Result<()> {
             body_bytes,
             insecure,
         } => {
-            let ids: Vec<String> = std::fs::read_to_string(&ids)?
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect();
-            if ids.is_empty() {
-                bail!("no ids");
-            }
             run(
                 Target::new(base, insecure)?,
-                ids,
+                read_ids(&ids)?,
                 concurrency,
                 Duration::from_secs(duration),
                 rate,
@@ -831,6 +894,12 @@ async fn main() -> anyhow::Result<()> {
             )
             .await
         }
+        Cmd::Warmup {
+            base,
+            ids,
+            concurrency,
+            insecure,
+        } => warmup(Target::new(base, insecure)?, read_ids(&ids)?, concurrency).await,
         Cmd::Flips {
             base,
             api_key,
