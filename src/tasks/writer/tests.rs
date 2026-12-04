@@ -155,6 +155,7 @@ async fn writer_db(pool: &SqlitePool, metrics: Arc<Metrics>, clock: Arc<dyn Cloc
         wake: Arc::new(Notify::new()),
         metrics,
         clock,
+        keep: 100,
     }
 }
 
@@ -393,14 +394,14 @@ async fn merge_or_warn_counts_failures_and_recovers() {
     .await
     .unwrap();
     let metrics = Metrics::default();
-    merge_or_warn(&pool, &metrics, None).await;
+    merge_or_warn(&pool, &metrics, 100).await;
     assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
     assert!(metrics.merge_failing.load(Ordering::Relaxed));
     sqlx::query("DROP TRIGGER no_merge")
         .execute(&pool)
         .await
         .unwrap();
-    merge_or_warn(&pool, &metrics, None).await;
+    merge_or_warn(&pool, &metrics, 100).await;
     assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
     assert!(!metrics.merge_failing.load(Ordering::Relaxed));
 }
@@ -439,12 +440,12 @@ async fn merge_or_warn_counts_number_conflicts() {
     let a = make_check(&pool, 0).await;
     let metrics = Metrics::default();
     write_batch(&pool, &[ping_event(&a, 1)]).await.unwrap();
-    merge_or_warn(&pool, &metrics, None).await;
+    merge_or_warn(&pool, &metrics, 100).await;
     // The same number again, as after restoring an older database.
     write_batch(&pool, &[ping_event(&a, 1), ping_event(&a, 2)])
         .await
         .unwrap();
-    merge_or_warn(&pool, &metrics, None).await;
+    merge_or_warn(&pool, &metrics, 100).await;
     assert_eq!(
         metrics.ping_number_conflicts_total.load(Ordering::Relaxed),
         1
@@ -462,7 +463,7 @@ async fn pings_are_staged_then_merged_in_order() {
     write_batch(&pool, &evs).await.unwrap();
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 3);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 0);
-    assert_eq!(merge_staged(&pool, None).await.unwrap().moved, 3);
+    assert_eq!(merge_staged(&pool, 100).await.unwrap().moved, 3);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 3);
     // New pings after a merge still sort after the merged ones.
@@ -626,6 +627,7 @@ async fn drain_writes_everything_queued_and_closes_the_channel() {
         WriterConfig {
             batch_max: 7, // the 40 queued events need several batches
             flush_interval: Duration::from_secs(60),
+            pings_kept: 100,
         },
         Arc::new(Notify::new()),
         Arc::new(Metrics::default()),
@@ -646,6 +648,41 @@ async fn drain_writes_everything_queued_and_closes_the_channel() {
         tx.try_reserve(),
         Err(mpsc::error::TrySendError::Closed(()))
     ));
+}
+
+/// The merge on shutdown trims to the writer's `pings_kept`.
+#[tokio::test]
+async fn shutdown_merge_trims() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let c = make_check(&pool, 0).await;
+    let (tx, rx) = mpsc::channel(100);
+    let (drain, drain_rx) = watch::channel(false);
+    let handle = spawn_writer(
+        pool.clone(),
+        rx,
+        WriterConfig {
+            pings_kept: 2,
+            ..cfg(Duration::from_secs(60))
+        },
+        Arc::new(Notify::new()),
+        Arc::new(Metrics::default()),
+        Arc::new(crate::common::clock::SystemClock),
+        drain_rx,
+    );
+    for n in 1..=5 {
+        tx.send(ping_event(&c, n)).await.unwrap();
+    }
+    drain.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("writer stops on drain")
+        .unwrap();
+    let ns: Vec<i64> = sqlx::query_scalar("SELECT n FROM pings_main ORDER BY n")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ns, vec![4, 5]);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
 }
 
 /// A handler that reserved its slot before the drain, and sends only
@@ -738,6 +775,7 @@ fn cfg(flush: Duration) -> WriterConfig {
     WriterConfig {
         batch_max: 5_000,
         flush_interval: flush,
+        pings_kept: 100,
     }
 }
 

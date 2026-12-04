@@ -1,5 +1,5 @@
 //! Reading ping logs and flips (writing happens in `tasks/writer/`), plus the
-//! staged-ping merge that both the writer and retention run.
+//! staged-ping merge the writer runs, which also trims each check's history.
 //!
 //! Pings are stored in two tables (`pings_new`, `pings_main`) and read through
 //! the `pings` view, so every read here goes through the view and only
@@ -7,8 +7,10 @@
 //!
 //! Rust concepts shown here:
 //! - `impl Acquire<'c>`: one function that accepts either a pool or a single
-//!   connection, so the writer can merge on its own connection and retention on
-//!   the pool.
+//!   connection, so the writer can merge on its own connection and tests on the
+//!   pool.
+//! - `slice::chunks(n)`: cutting the merged checks into fixed-size groups, each
+//!   trimmed and copied before the next.
 //! - Iterator chains (`into_iter().map(..).collect::<Result<_, _>>()`) that turn
 //!   rows into domain values and stop at the first decode error.
 //! - Small pure encode/decode pairs (`kind_code`/`kind_from_code`, ...) that return
@@ -192,52 +194,125 @@ pub struct MergeStats {
     pub conflicts: u64,
 }
 
-/// Move staged pings into `pings_main`, sorted by `(check_seq, n)` so the index
-/// is written page by page.
+/// Staged checks handled per trim-then-insert step of a merge. The DELETE of a
+/// group loads the index pages its INSERT writes next; with groups they are
+/// still in the page cache (one pass over all checks lost them). Flat between
+/// 500 and 2 000 in the benchmark, so a constant, not a setting.
+pub const MERGE_GROUP_CHECKS: usize = 1000;
+
+/// Per staged check, its newest staged number. A temp table (in memory:
+/// `temp_store = MEMORY`), private to the connection that runs the merge.
+pub(crate) const MERGE_MAX_SQL: &str = "CREATE TEMP TABLE IF NOT EXISTS merge_max \
+     (check_seq INTEGER PRIMARY KEY, max_n INTEGER NOT NULL)";
+
+/// Delete the stored rows of the group's checks that fall out of the newest K
+/// (?1 = K, ?2..?3 = the group's `check_seq` bounds). `CROSS JOIN` keeps
+/// `merge_max` the outer loop, so each check is one range search of
+/// `pings_main_check_n`, never a scan of `pings_main`.
+pub(crate) const MERGE_TRIM_SQL: &str = "DELETE FROM pings_main WHERE id IN \
+     (SELECT m.id FROM temp.merge_max AS s \
+      CROSS JOIN pings_main AS m ON m.check_seq = s.check_seq AND m.n <= s.max_n - ?1 \
+      WHERE s.check_seq BETWEEN ?2 AND ?3)";
+
+/// Copy the group's staged rows that are among the newest K (same parameters),
+/// in `(check_seq, n)` order so `pings_main_check_n` is written page by page.
+/// `id` last in the order: of two staged rows with one number, the later wins.
+/// The order names `s.check_seq` (equal to `p.check_seq`): SQLite then sees it
+/// is already the loop order and needs no sort (with `p.check_seq` it adds a
+/// temp B-tree for the whole group).
+/// The `WHERE` also keeps SQLite from reading `ON CONFLICT` as a join
+/// constraint of the SELECT (SQLite's UPSERT docs, "parsing ambiguity").
+pub(crate) const MERGE_INSERT_SQL: &str = "INSERT INTO pings_main \
+     (id, check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
+     SELECT p.id, p.check_seq, p.n, p.kind, p.exit_code, p.rid, p.received_at, p.method, \
+            p.remote_addr, p.user_agent, p.body, p.duration_ms \
+     FROM temp.merge_max AS s \
+     CROSS JOIN pings_new AS p ON p.check_seq = s.check_seq AND p.n > s.max_n - ?1 \
+     WHERE s.check_seq BETWEEN ?2 AND ?3 ORDER BY s.check_seq, p.n, p.id \
+     ON CONFLICT (check_seq, n) DO UPDATE SET \
+       id = excluded.id, kind = excluded.kind, exit_code = excluded.exit_code, rid = excluded.rid, \
+       received_at = excluded.received_at, method = excluded.method, remote_addr = excluded.remote_addr, \
+       user_agent = excluded.user_agent, body = excluded.body, duration_ms = excluded.duration_ms";
+
+/// Move staged pings into `pings_main` and trim each staged check to its
+/// newest `keep` pings, in one transaction.
 ///
-/// `_keep` is the number of pings to keep per check. It is not used yet: this
-/// merge only moves rows (retention still trims), and a later change trims here.
+/// 1. `temp.merge_max` gets each staged check's newest number `max_n`.
+/// 2. The staged checks, in `check_seq` order, are cut into groups of
+///    [`MERGE_GROUP_CHECKS`]. Per group: delete the stored rows with
+///    `n <= max_n - keep` ([`MERGE_TRIM_SQL`]), then copy the staged rows with
+///    `n > max_n - keep` in `(check_seq, n)` order ([`MERGE_INSERT_SQL`]).
+///    Staged pings older than the newest `keep` are never copied.
+/// 3. Empty `pings_new`.
+///
+/// Only checks with staged pings are trimmed: after `keep` is lowered, a check
+/// that gets no new ping keeps its rows. Staged rows of a deleted check are
+/// already gone (`ON DELETE CASCADE`), so they never reach `merge_max`.
 ///
 /// A staged ping whose `(check_seq, n)` already exists (a hand edit, a restore)
 /// must not make the merge fail, or every later merge would fail the same way
 /// and `pings_new` would grow forever. So it replaces the stored row, every
 /// column including `id` (it is the ping that really came last, and reads order
-/// by `id`), and is counted in [`MergeStats::conflicts`].
+/// by `id`), and is counted in [`MergeStats::conflicts`]. A staged `id` that
+/// already exists in `pings_main` under another key would still fail the merge;
+/// `pings_new`'s AUTOINCREMENT makes that impossible on normal paths (only a
+/// hand edit could cause it).
 ///
 /// Safe to call from any connection at any time: it is one transaction, and
 /// SQLite runs write transactions one after another. The writer passes its own
-/// connection; retention and tests pass the pool.
+/// connection; tests pass the pool.
 pub async fn merge_staged<'c>(
     conn: impl sqlx::Acquire<'c, Database = Sqlite>,
-    _keep: Option<u32>,
+    keep: u32,
 ) -> Result<MergeStats, sqlx::Error> {
+    let keep = i64::from(keep);
     let mut tx = conn.begin().await?;
-    // Exact conflict count: every staged row that will not create a new row.
-    // That is a key already in pings_main, or a key staged twice (the second
-    // copy replaces the first). Both lookups use the (check_seq, n) indexes.
-    let conflicts: i64 = sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM pings_new) - (SELECT COUNT(*) FROM \
-           (SELECT DISTINCT check_seq, n FROM pings_new) AS s \
-           WHERE NOT EXISTS (SELECT 1 FROM pings_main AS m WHERE m.check_seq = s.check_seq AND m.n = s.n))",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    // `WHERE true` is required: without it SQLite could read `ON CONFLICT` as a
-    // join constraint of the SELECT (see SQLite's UPSERT docs, "parsing ambiguity").
-    // `id` last in the order: of two staged rows with one number, the later wins.
-    // The (check_seq, n) index ends with the rowid, so it still gives this order.
-    let moved = sqlx::query(
-        "INSERT INTO pings_main (id, check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms)
-         SELECT id, check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms
-         FROM pings_new WHERE true ORDER BY check_seq, n, id
-         ON CONFLICT (check_seq, n) DO UPDATE SET
-           id = excluded.id, kind = excluded.kind, exit_code = excluded.exit_code, rid = excluded.rid,
-           received_at = excluded.received_at, method = excluded.method, remote_addr = excluded.remote_addr,
-           user_agent = excluded.user_agent, body = excluded.body, duration_ms = excluded.duration_ms",
+    sqlx::query(MERGE_MAX_SQL).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM temp.merge_max")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO temp.merge_max SELECT check_seq, MAX(n) FROM pings_new GROUP BY check_seq",
     )
     .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .await?;
+    // Exact conflict count, before anything moves: every staged row inside the
+    // newest `keep` that will not create a new row. That is a key already in
+    // pings_main, or a key staged twice (the second copy replaces the first).
+    // Rows outside the newest `keep` are never copied, so they are not counted;
+    // and the trim never deletes a key inside it, so it cannot hide a conflict.
+    let conflicts: i64 = sqlx::query_scalar(
+        "WITH k AS (SELECT p.check_seq, p.n FROM temp.merge_max AS s \
+           CROSS JOIN pings_new AS p ON p.check_seq = s.check_seq AND p.n > s.max_n - ?1) \
+         SELECT (SELECT COUNT(*) FROM k) - (SELECT COUNT(*) FROM (SELECT DISTINCT check_seq, n FROM k) AS d \
+           WHERE NOT EXISTS (SELECT 1 FROM pings_main AS m WHERE m.check_seq = d.check_seq AND m.n = d.n))",
+    )
+    .bind(keep)
+    .fetch_one(&mut *tx)
+    .await?;
+    let seqs: Vec<i64> =
+        sqlx::query_scalar("SELECT check_seq FROM temp.merge_max ORDER BY check_seq")
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut moved = 0;
+    for group in seqs.chunks(MERGE_GROUP_CHECKS) {
+        // `chunks` never yields an empty slice, so both ends exist.
+        let (lo, hi) = (group[0], group[group.len() - 1]);
+        // Trim first: the DELETE loads the index pages the INSERT writes next.
+        sqlx::query(MERGE_TRIM_SQL)
+            .bind(keep)
+            .bind(lo)
+            .bind(hi)
+            .execute(&mut *tx)
+            .await?;
+        moved += sqlx::query(MERGE_INSERT_SQL)
+            .bind(keep)
+            .bind(lo)
+            .bind(hi)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
     sqlx::query("DELETE FROM pings_new")
         .execute(&mut *tx)
         .await?;

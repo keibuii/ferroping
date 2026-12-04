@@ -11,6 +11,10 @@
 //! outbox rows are written in the same transaction, so a committed flip always
 //! has its notifications queued.
 //!
+//! Every few batches (and on shutdown) the writer merges staged pings into
+//! `pings_main`, which also trims each pinged check to its newest
+//! `pings_kept_per_check`: ping history is trimmed here, not by retention.
+//!
 //! Rust concepts shown here:
 //! - `tokio::sync::mpsc`: a multi-producer, single-consumer channel. Many request
 //!   handlers send, one task receives. Ownership of each event moves into the
@@ -80,6 +84,8 @@ pub struct WriterConfig {
     pub batch_max: usize,
     /// …or once the oldest buffered event is this old.
     pub flush_interval: Duration,
+    /// Pings kept per check (`pings_kept_per_check`): each merge trims to it.
+    pub pings_kept: u32,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -347,16 +353,16 @@ pub fn spawn_writer(
 const MERGE_EVERY_BATCHES: u32 = 10;
 
 /// A failed merge loses nothing (the rows stay staged and visible), so it is
-/// only logged and counted; the next merge retries. Shared by the writer and
-/// retention so both feed the same metrics. `keep` is passed on to
-/// [`merge_staged`] (`None`: do not trim).
+/// only logged and counted; the next merge retries (nothing is trimmed
+/// meanwhile). `keep` is passed on to [`merge_staged`], which trims each
+/// staged check to its newest `keep` pings.
 ///
 /// Staged pings that replaced a stored one with the same number are counted
 /// and logged once per merge: they mean the history was edited or restored.
 pub(crate) async fn merge_or_warn<'c>(
     conn: impl sqlx::Acquire<'c, Database = Sqlite>,
     metrics: &Metrics,
-    keep: Option<u32>,
+    keep: u32,
 ) {
     match merge_staged(conn, keep).await {
         Ok(stats) => {
@@ -436,6 +442,8 @@ struct WriterDb {
     wake: Arc<Notify>,
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
+    /// Pings kept per check, passed to every merge.
+    keep: u32,
 }
 
 impl WriterDb {
@@ -533,8 +541,8 @@ impl WriterDb {
 
     async fn merge(&mut self) {
         match self.conn.as_mut() {
-            Some(conn) => merge_or_warn(&mut **conn, &self.metrics, None).await,
-            None => merge_or_warn(&self.pool, &self.metrics, None).await,
+            Some(conn) => merge_or_warn(&mut **conn, &self.metrics, self.keep).await,
+            None => merge_or_warn(&self.pool, &self.metrics, self.keep).await,
         }
     }
 
@@ -570,6 +578,7 @@ async fn run_writer(
         wake: outbox_wake,
         metrics: metrics.clone(),
         clock,
+        keep: cfg.pings_kept,
     };
     let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
     let mut stop = false;

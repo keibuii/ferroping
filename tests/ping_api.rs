@@ -272,7 +272,12 @@ async fn queue_full_rejection_marks_impaired() {
 
 #[tokio::test]
 async fn graceful_shutdown_flushes_queued_pings() {
-    let app = TestApp::spawn(|c| c.writer_flush_ms = 60_000).await;
+    // K above the ping count: the merge on shutdown trims to K.
+    let app = TestApp::spawn(|c| {
+        c.writer_flush_ms = 60_000;
+        c.pings_kept_per_check = 1_000;
+    })
+    .await;
     let id = app.create_check(60, 60).await;
     let key = app.ping_key(id);
     for _ in 0..200 {

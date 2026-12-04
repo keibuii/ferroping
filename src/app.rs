@@ -251,6 +251,7 @@ pub async fn build_with(
                 WriterConfig {
                     batch_max: cfg.writer_batch_max,
                     flush_interval: Duration::from_millis(cfg.writer_flush_ms),
+                    pings_kept: cfg.pings_kept_per_check,
                 },
                 outbox_wake.clone(),
                 metrics.clone(),
@@ -336,13 +337,11 @@ pub async fn build_with(
     let retention = crate::tasks::retention::spawn_retention(
         state.pool.clone(),
         crate::tasks::retention::RetentionConfig {
-            pings_kept: state.cfg.pings_kept_per_check,
             flips_kept: state.cfg.flips_kept_per_check,
             interval: Duration::from_secs(state.cfg.retention_interval_secs.max(1)),
         },
         state.clock.clone(),
         state.registry.clone(),
-        state.metrics.clone(),
         state.auth_failures.clone(),
     );
     let router = http::router(state.clone());
