@@ -7,8 +7,9 @@
 -- IP, and SQLite lets one column hold both (reads decide by typeof()).
 --
 -- sqlx runs this file in one transaction: on any error nothing changes. The copy
--- rewrites both ping tables, so it takes time and free disk about the size of the
--- database on a big install. Rows are not trimmed here (SQL cannot read K); the
+-- rewrites both ping tables, so on a big install it takes time and free disk about
+-- twice the size of the database (the new tables plus the WAL), and the file keeps
+-- that size afterwards (SQLite reuses its free pages but never shrinks it). Rows are not trimmed here (SQL cannot read K); the
 -- first merge of each check does it.
 
 -- 1. The new tables (same columns in both; ids still come from pings_new's
@@ -43,10 +44,24 @@ CREATE TABLE pings_new_v2 (
   duration_ms INTEGER
 );
 
--- 2. Copy every ping (both old tables, through the old view) into pings_main_v2.
---    The newest row of a check gets its n_pings, then counting down by id. An
---    unknown kind or method, or an unreadable time, becomes NULL and the NOT NULL
---    constraint aborts the whole migration instead of guessing.
+-- 2. Number every ping first, in a narrow temp table of (id, n) only. The window
+--    function sorts its input; sorting just two integers per row keeps that sort
+--    small (migrations run with temp_store = MEMORY, so a sort of whole rows,
+--    bodies included, would need RAM about the size of the ping tables).
+--    The newest row of a check gets its n_pings, then counting down by id.
+--    The JOIN drops a ping whose check is missing. None exists: pings reference
+--    checks(seq) with ON DELETE CASCADE and ferroping always runs with
+--    foreign_keys = ON, so deleting a check deletes its pings.
+CREATE TEMP TABLE num (id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+INSERT INTO num (id, n)
+SELECT u.id, c.n_pings - ROW_NUMBER() OVER (PARTITION BY u.check_seq ORDER BY u.id DESC) + 1
+FROM (SELECT id, check_seq FROM pings_main UNION ALL SELECT id, check_seq FROM pings_new) AS u
+JOIN checks AS c ON c.seq = u.check_seq;
+
+-- 3. Copy every ping (both old tables, through the old view) into pings_main_v2,
+--    in id order, which is the new table's key order. An unknown kind or method,
+--    or an unreadable time, becomes NULL and the NOT NULL constraint aborts the
+--    whole migration instead of guessing.
 --    received_at: whole seconds from strftime('%s') (an integer, no floating
 --    point) times 1000, plus the three digits after the dot of the fixed-width
 --    "YYYY-MM-DDTHH:MM:SS.mmmZ" text that 0001 stored.
@@ -54,7 +69,7 @@ INSERT INTO pings_main_v2 (id, check_seq, n, kind, exit_code, rid, received_at, 
 SELECT
   p.id,
   p.check_seq,
-  c.n_pings - ROW_NUMBER() OVER (PARTITION BY p.check_seq ORDER BY p.id DESC) + 1,
+  num.n,
   CASE p.kind
     WHEN 'success' THEN 0
     WHEN 'start' THEN 1
@@ -76,10 +91,12 @@ SELECT
   p.body,
   p.duration_ms
 FROM pings AS p
-JOIN checks AS c ON c.seq = p.check_seq
-ORDER BY p.check_seq, p.id;
+JOIN num ON num.id = p.id
+ORDER BY p.id;
 
--- 3. Keep ids increasing: the new staging table continues above both the largest
+DROP TABLE num;
+
+-- 4. Keep ids increasing: the new staging table continues above both the largest
 --    copied id and the old counter (ids of trimmed rows are never handed out again).
 --    The row is renamed with its table below.
 INSERT INTO sqlite_sequence (name, seq)
@@ -88,7 +105,7 @@ SELECT 'pings_new_v2', MAX(
   COALESCE((SELECT MAX(id) FROM pings_main_v2), 0)
 );
 
--- 4. Swap the tables. Dropping a table drops its indexes; the view and trigger go first.
+-- 5. Swap the tables. Dropping a table drops its indexes; the view and trigger go first.
 DROP TRIGGER pings_insert;
 DROP VIEW pings;
 DROP TABLE pings_main;

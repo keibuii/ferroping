@@ -1063,6 +1063,55 @@ async fn migration_0002_survives_low_n_pings() {
     assert_eq!(ns, vec![1, 0, -1]);
 }
 
+/// Two checks whose pings interleave by id, in both old tables: each check is
+/// numbered on its own (newest = its n_pings), and every id keeps its row.
+#[tokio::test]
+async fn migration_0002_numbers_each_check_separately() {
+    let (pool, _d) = pool_at_0001().await;
+    let a = old_check(&pool, 10).await;
+    let b = old_check(&pool, 3).await;
+    let rows = old_pings();
+    // ids 1..=5: a, b, a, b, a (pings_main for 1-3, pings_new for 4-5).
+    for (i, p) in rows.iter().enumerate() {
+        let check = if i % 2 == 0 { &a } else { &b };
+        insert_old_ping(&pool, check, p).await;
+    }
+    migrate_all(&pool).await;
+    let got: Vec<(i64, String, i64, String)> = sqlx::query_as(
+        "SELECT p.id, c.id, p.n, p.body FROM pings p JOIN checks c ON c.seq = p.check_seq ORDER BY p.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let (a, b) = (a.id.to_string(), b.id.to_string());
+    let want: Vec<(i64, String, i64, String)> = vec![
+        (1, a.clone(), 8, rows[0].body.into()),
+        (2, b.clone(), 2, rows[1].body.into()),
+        (3, a.clone(), 9, rows[2].body.into()),
+        (4, b, 3, rows[3].body.into()),
+        (5, a, 10, rows[4].body.into()),
+    ];
+    assert_eq!(got, want);
+}
+
+/// An unknown kind cannot be mapped to a code: the NOT NULL column aborts the
+/// whole migration, and the 0001 tables stay as they were.
+#[tokio::test]
+async fn migration_0002_refuses_an_unknown_kind() {
+    let (pool, _d) = pool_at_0001().await;
+    let c = old_check(&pool, 1).await;
+    let mut p = old_pings().remove(0);
+    p.kind = "bogus";
+    insert_old_ping(&pool, &c, &p).await;
+    let err = sqlx::migrate!("./migrations").run(&pool).await;
+    assert!(err.is_err(), "migration must fail");
+    let kind: String = sqlx::query_scalar("SELECT kind FROM pings_main")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, "bogus", "0001 data untouched");
+}
+
 /// The API and dashboard read the same pings after the upgrade, and a ping
 /// written afterwards stores its address as raw bytes yet reads back as text.
 #[tokio::test]
