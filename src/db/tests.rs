@@ -439,13 +439,17 @@ async fn new_database_uses_16k_pages() {
 }
 
 /// Reading a check's recent pings through the `pings` view must use the
-/// per-check index on the big table, never scan it.
+/// per-check index on the big table, never scan it, and must not sort the
+/// check's rows: ordering by `n` lets SQLite merge the two index streams.
 #[tokio::test]
 async fn recent_pings_read_uses_the_index() {
     let (pool, _d) = test_pool().await;
     let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-        "EXPLAIN QUERY PLAN SELECT kind FROM pings \
-         WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?",
+        // `n` must be among the selected columns, as it is in
+        // `list_for_check`: only then can SQLite push the ORDER BY into each
+        // side of the UNION ALL and merge the two index streams.
+        "EXPLAIN QUERY PLAN SELECT n, kind, body FROM pings \
+         WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY n DESC LIMIT ?",
     )
     .bind("x")
     .bind(50i64)
@@ -455,7 +459,9 @@ async fn recent_pings_read_uses_the_index() {
     let plan: Vec<String> = rows.into_iter().map(|r| r.3).collect();
     let plan = plan.join(" | ");
     assert!(plan.contains("pings_main_check_n"), "{plan}");
+    assert!(plan.contains("pings_new_check_n"), "{plan}");
     assert!(!plan.contains("SCAN pings_main"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 }
 
 /// Deleting a flip (retention, or a check delete cascading) makes SQLite look
@@ -1282,6 +1288,43 @@ async fn merge_conflict_outside_k_is_not_counted() {
         .unwrap();
     assert_eq!((stats.moved, stats.conflicts), (2, 0));
     assert_eq!(ns(&pool, seq).await, vec![9, 10]);
+}
+
+/// The recent-pings read is newest first by ping number, across both tables:
+/// merged pings in `pings_main` and pings still staged in `pings_new`.
+#[tokio::test]
+async fn recent_pings_newest_first_across_both_tables() {
+    let (pool, _d) = test_pool().await;
+    let c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "order",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    let seq: i64 = sqlx::query_scalar("SELECT seq FROM checks WHERE id = ?")
+        .bind(c.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for n in 1..=3 {
+        stage(&pool, seq, n).await;
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    pings::merge_staged(&mut conn, 100).await.unwrap();
+    drop(conn);
+    for n in 4..=5 {
+        stage(&pool, seq, n).await;
+    }
+    let got: Vec<i64> = pings::list_for_check(&pool, c.id, 4)
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.n)
+        .collect();
+    assert_eq!(got, vec![5, 4, 3, 2]);
 }
 
 // --- The trimming merge -----------------------------------------------------

@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT n AS \"n!: i64\", kind AS \"kind!: i64\", exit_code, rid,\n                  received_at AS \"received_at!: i64\", method AS \"method!: i64\",\n                  typeof(remote_addr) AS \"addr_type!: String\",\n                  CAST(remote_addr AS BLOB) AS \"remote_addr: Vec<u8>\",\n                  user_agent, body AS \"body!: String\", duration_ms\n           FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?",
+  "query": "SELECT n AS \"n!: i64\", kind AS \"kind!: i64\", exit_code, rid,\n                  received_at AS \"received_at!: i64\", method AS \"method!: i64\",\n                  typeof(remote_addr) AS \"addr_type!: String\",\n                  CAST(remote_addr AS BLOB) AS \"remote_addr: Vec<u8>\",\n                  user_agent, body AS \"body!: String\", duration_ms\n           FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY n DESC LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -78,7 +78,7 @@
       {
         "name": "remote_addr: Vec<u8>",
         "ordinal": 7,
-        "type_info": "Null",
+        "type_info": "Blob",
         "origin": "Expression"
       },
       {
@@ -126,11 +126,11 @@
       false,
       false,
       null,
-      null,
+      true,
       true,
       false,
       true
     ]
   },
-  "hash": "a647560ba9151fac96520eac0498fa5b79fb9182895ac3d07a94d7bc22f5d5dd"
+  "hash": "9379851f68adfb96dddc39a8a34fc4941a9d4a78e02269956135b433fd8bd80d"
 }

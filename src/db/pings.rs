@@ -119,6 +119,14 @@ pub(crate) fn addr_from_db(kind: &str, bytes: Option<Vec<u8>>) -> DbResult<Optio
 }
 
 /// Newest first.
+///
+/// Ordered by the ping number `n`, not by `id`: within one check `n` follows
+/// the order pings arrived in, and `(check_seq, n)` is the only index on both
+/// tables. SQLite then reads each table's index backwards and merges the two
+/// streams (`MERGE (UNION ALL)`), stopping after `limit` rows, instead of
+/// reading every stored ping of the check and sorting it. That plan needs `n`
+/// in the selected columns (it is), which `recent_pings_read_uses_the_index`
+/// checks.
 pub async fn list_for_check(
     pool: &SqlitePool,
     id: CheckId,
@@ -134,7 +142,7 @@ pub async fn list_for_check(
                   typeof(remote_addr) AS "addr_type!: String",
                   CAST(remote_addr AS BLOB) AS "remote_addr: Vec<u8>",
                   user_agent, body AS "body!: String", duration_ms
-           FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?"#,
+           FROM pings WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY n DESC LIMIT ?"#,
         id_s,
         limit
     )
