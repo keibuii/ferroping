@@ -6,4 +6,5 @@
 .env
 .superpowers/
 bench/loadgen/target/
+bench/ringbench/target/
 bench/out/

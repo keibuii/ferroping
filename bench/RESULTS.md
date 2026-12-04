@@ -495,3 +495,127 @@ Two changes after the runs above touch the serving path. Neither was measured.
   armed. A `POST` whose body has not reached the handler yet arms one tokio timer.
 - **Redirect listener.** The optional HTTP → HTTPS listener now runs on
   `serve_listener` too. It is off the ping path.
+
+## 2026-12-04: ping retention strategies (`bench/ringbench`, micro-benchmark)
+
+"Retention under load" above showed that a heavy retention pass cuts saved/s by about 85%
+for minutes. `bench/ringbench` (its own crate, not built with ferroping) replays the
+writer's pattern on rusqlite (5 000-event batches into `pings_new`, a merge every 10
+batches, the same pragmas, 16 MiB cache) and compares ways to keep the newest K pings per
+check. Every check is prefilled with K = 100 pings, so each new ping implies one delete.
+50 000 checks, writing as fast as possible, in Docker pinned to one CPU (Colima, 2 CPUs,
+2 GiB). One run per cell; repeated cells moved by up to ±10%.
+
+It measures the database only: ferroping itself is CPU-bound by HTTP at ~23k saved/s
+(above), so these rates are headroom, not server throughput.
+
+Strategies:
+
+- `retention`: today's design. A second connection runs a pass every 30 s (merge, then
+  `TRIM_PINGS_SQL` per changed check, 200 checks per transaction).
+- `modulo`: a ring buffer. `UNIQUE(check_seq, slot)` with `slot = n % K`; the merge
+  writes with `INSERT OR REPLACE`.
+- `logical`: `UNIQUE(check_seq, n)`. The merge deletes `n <= max_n - K` for the checks
+  it touches, then inserts, in the same transaction. Changing K needs no rewrite.
+- `slim`: `logical` with integer columns (time, kind, method, address) and bodies in a
+  separate `ping_bodies` table.
+- `compact`: `slim`'s integer columns, with the body kept in the row.
+
+Both ring designs move only the newest K staged pings of a check (`n > max_n - K`), so a
+check pinged more than K times between merges costs no extra work. `n` is the per-check
+ping number the writer already counts.
+
+Workloads: `uniform` (every check in turn, like `bench/run.sh`), `mixed` (1% of the checks
+get half of the pings, the rest at random) and `bigbody` (uniform, 20% of the pings carry a
+2 KiB body).
+
+### Whole merge in one pass (90 s runs)
+
+| saved/s during the run / effective* | retention | modulo | logical | slim |
+|---|---|---|---|---|
+| uniform | 47 800 / **15 000** | 113 000 | 94 000 | 88 000 |
+| mixed | 38 900 / **13 100** | 60 000 | 50 000 | 53 000 |
+| bigbody | 34 500 / **8 000** | 73 000 | 62 000 | 60 000 |
+
+\*effective = events / (run time + time to clear the retention backlog after writing
+stops). The ring designs leave no backlog, so both numbers are the same.
+
+- `retention`: the first pass started at 30 s and ran 230–358 s, longer than the run,
+  deleting 3.1–4.2 M rows. From then on saved/s alternated between 0 and 50k per second;
+  the longest gap between two commits was 3.0–5.2 s, and clearing the backlog after
+  writing stopped took 177–299 s. This is the "Retention under load" drop at full load.
+- The ring designs had no such drop: their dips are single merges (merge p50 0.4–0.9 s).
+
+### Why `logical` was slower than `modulo`, profiled
+
+The merge's statements were profiled through `sqlite3_db_status` (page-cache hits,
+misses, writes) and VM steps, per merge (60 s runs):
+
+| uniform, per merge | ms | cache hits | cache misses |
+|---|---|---|---|
+| logical: DELETE + INSERT | 110 + 165 | 290k + 247k | 9.2k + 4.9k |
+| modulo: INSERT OR REPLACE | 195 | 543k | 4.7k |
+
+| mixed, per merge | ms | cache hits | cache misses |
+|---|---|---|---|
+| logical: DELETE + INSERT | 319 + 235 | 283k + 241k | 30.4k + 33.7k |
+| modulo: INSERT OR REPLACE | 324 | 564k | 8.6k |
+
+Both touch about the same number of pages (hits), and the commit writes the same
+~900 pages. The difference is misses: `logical` walks the touched checks twice (DELETE
+over all of them, then INSERT), and with a 16 MiB cache the pages the DELETE loaded are
+gone before the INSERT reaches them. Check: with `--cache-mb 128` (mixed), `logical` went
+from 50 800 to 67 500/s and `modulo` from 64 200 to 69 000/s (gap 26% → 2%); the
+INSERT's misses fell from 33.7k to 0.6k.
+
+### Merge in groups of checks (`--merge-group`, 60 s runs)
+
+Inside the same transaction, trim and insert N checks at a time:
+
+| saved/s | modulo | logical, one pass | logical, groups of 500 | logical, groups of 2 000 |
+|---|---|---|---|---|
+| uniform | 113 300 | 95 800 | **116 700** | 114 200 |
+| mixed | 61 700 | 50 000 | 60 800 | **61 700** |
+| longest commit gap, uniform / mixed | 1.14 / 1.28 s | 0.53 / 1.43 s | **0.44 / 0.89 s** | 0.46 / 0.78 s |
+
+The INSERT's misses fell from 4.9k to 0.3k (uniform) and from 33.7k to 15.8k (mixed).
+Grouped `logical` matches `modulo` and its slowest merges are shorter.
+
+### Row layout, groups of 1 000 (60 s runs)
+
+| saved/s | compact | logical | slim | slim + partial body index |
+|---|---|---|---|---|
+| uniform | **124 200** | 115 800–117 500 | 115 800 | 115 000–118 300 |
+| mixed | **76 800** | 55 800–62 500 | 71 700 | 70 800–75 000 |
+| bigbody | **85 800** | 78 300–80 800 | 66 700 | 70 000–76 700 |
+
+| Database size | compact | logical | slim |
+|---|---|---|---|
+| uniform / mixed | 278 / 382 MB | 471 / 623–642 MB | 278 / 375 MB |
+| bigbody | 2 354 MB | 2 596 MB | 2 524–2 542 MB |
+
+- Most of `slim`'s gain comes from the integer columns: an empty body costs about one byte
+  in the row. Moving bodies to their own table costs a second B-tree per merge (~74 ms per
+  merge at bigbody: delete 40 ms, insert 34 ms), so `slim` loses when bodies are common.
+- The partial index `(check_seq, n) WHERE has_body` cut the body trim from 46 to 3.5 ms
+  (uniform) and from 106 to 54 ms (bigbody), but slowed the main DELETE a little: 0–5% net.
+- The first bigbody runs of `compact`, `logical` and `slim + index` ran while the host's
+  disk was filling up (1–2 s commit gaps, seconds with nothing saved). They were rerun on
+  a free disk; the table shows the rerun. In the rerun every variant's slowest second
+  saved 50k and the longest commit gap was 0.56–0.62 s.
+
+### Outcome
+
+Candidate for v0.2 (not implemented): **`compact`**: `UNIQUE(check_seq, n)`, trim during
+the merge in groups of ~1 000 checks, integer columns, body in the row. Against today's
+design it removes the retention pass for pings and its multi-minute drop, keeps the
+database bounded at K rows per check, and changing K (or a per-check K) needs no rewrite.
+Not yet measured: the end-to-end server under `bench/run.sh`, flip latency while a merge
+runs, and repeated runs. It needs migration `0002`.
+
+Reproduce (a bigbody run writes a ~2.5 GB database):
+
+```sh
+bench/ringbench/run.sh                                    # all strategies x workloads, 90 s each
+STRATEGIES="logical compact" MERGE_GROUP=1000 DURATION=60 bench/ringbench/run.sh
+```
