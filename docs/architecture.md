@@ -41,7 +41,7 @@ an in-memory registry of checks and one SQLite file.
                                               │ sends due outbox │    Discord, webhook
                                               │ rows, retries    │
                                               └──────────────────┘
-   Retention: every 5 min, trims old flips of checks that changed, drops
+   Retention: every 5 min, trims old flips of checks with new flips, drops
    sent/failed outbox rows older than 7 days and old login-limiter entries.
 ```
 

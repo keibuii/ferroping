@@ -17,9 +17,12 @@
 //!   copies: periodic tasks read every check without cloning any of them.
 //! - A bounded `BinaryHeap` to pick the smallest `limit` keys out of n in
 //!   O(n log limit), so a page is selected without sorting everything.
+//! - A `static AtomicU64`: one counter shared by every thread without a lock;
+//!   `fetch_add` hands out each value exactly once.
 
 use std::collections::BinaryHeap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -126,10 +129,18 @@ pub struct PingOutcome {
     pub reschedule: Option<DateTime<Utc>>,
 }
 
+/// Hands out `Check::flip_mark` values. A process-wide counter rather than a
+/// per-check one: a check rebuilt from the database starts again at 0, and a
+/// per-check count could then climb back to a value retention already saw.
+static FLIP_MARKS: AtomicU64 = AtomicU64::new(0);
+
 fn transition(check: &mut Check, to: Status, at: DateTime<Utc>, reason: String) -> Option<Flip> {
     if check.status == to {
         return None;
     }
+    // Every flip goes through here, so this is the one place to stamp it.
+    // `Relaxed`: only uniqueness matters, not ordering with other memory.
+    check.flip_mark = FLIP_MARKS.fetch_add(1, Ordering::Relaxed) + 1;
     let flip = Flip {
         check_id: check.id,
         from: check.status,

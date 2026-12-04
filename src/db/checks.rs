@@ -223,6 +223,7 @@ impl Row {
             last_start_rid: self.last_start_rid,
             last_duration_ms: self.last_duration_ms,
             n_pings: self.n_pings,
+            flip_mark: 0,
             channel_ids,
             created_at: parse_ts(&self.created_at)?,
             updated_at: parse_ts(&self.updated_at)?,

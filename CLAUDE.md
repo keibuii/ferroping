@@ -152,9 +152,10 @@ state.
   after commits that created outbox rows. Targets are checked against SSRF rules in
   `notify/target.rs`.
 - **`tasks/retention.rs`**: every `retention_interval_secs`, trims flips only for checks
-  whose `(n_pings, status)` changed since the last pass, 200 checks per transaction. It
-  also deletes `sent` and `failed` outbox rows older than 7 days and old login-limiter
-  rows. It does not trim pings (the merge does).
+  with a new flip since the last pass (their in-memory `flip_mark`, stamped in
+  `transition()`, moved; pings alone do not count), 200 checks per transaction. It
+  also deletes `sent` and `failed` outbox rows older than 7 days, even when the flip
+  trim failed, and old login-limiter rows. It does not trim pings (the merge does).
 
 **Shared logic.** `service/checks.rs` and `service/channels.rs` hold the operations
 used by both the REST API (`http/api/v1/`, which keeps only JSON shapes, handlers and

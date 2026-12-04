@@ -176,6 +176,11 @@ pub struct Check {
     pub last_start_rid: Option<String>,
     pub last_duration_ms: Option<i64>,
     pub n_pings: i64,
+    /// Stamp of this check's newest status change in this process: a value
+    /// from one process-wide counter, so it never repeats (0 = none since the
+    /// start). Retention compares it with the last pass to find checks with
+    /// new flips. Kept in memory only, never stored.
+    pub flip_mark: u64,
     pub channel_ids: Vec<ChannelId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -205,6 +210,7 @@ impl Check {
             last_start_rid: None,
             last_duration_ms: None,
             n_pings: 0,
+            flip_mark: 0,
             channel_ids: Vec::new(),
             created_at: now,
             updated_at: now,
