@@ -1276,3 +1276,149 @@ cannot reveal a headroom difference. Two hints that HEAD has slightly less headr
 
 To measure the headroom itself, the next step is a paced run above 20 000/s (for
 example `RATE=22000` and `RATE=24000`) with `WARMUP=1`.
+
+## 2026-12-04: headroom above 20k/s, main against ping storage 0002
+
+At 20 000/s both builds keep up (section above), so that rate cannot show a difference
+in capacity. This session raises the paced rate until both fall behind.
+
+**Setup.** Same host and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping on
+CPU 0 with `--cpus=1 --memory=1g`, the loadgen on CPU 1. Each run was one invocation of
+`RATE=<r> FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain` (100 000 checks, 30 s,
+`WARMUP=1`), with a fresh volume. Per rate, 5 runs per build in the order
+M H H M M H H M M H. Rates in the order run: 22 000, 24 000, 30 000, then 21 000 to
+place the knee. Every image was built from its own worktree's `Dockerfile`.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| main `1ffff11` + `36235fd` | `sha256:c0331ca8ff3cd604de3beb2370f6c05623a0c8b16241adb047a998a907319492` |
+| branch HEAD `9116424` | `sha256:7a4ed1900b7a6b19c5a93feb9957f0fbf68f5d7f5bcbf2ca946a950bfdd7fcab` |
+| loadgen | `sha256:9381c1df07b3960e4d25cc81fbe7805584a176ec8f81a6fe10751783e4bb5d58` |
+
+Besides `run.sh`'s own output, two side recorders ran per run (not part of `run.sh`):
+- a sampler container on CPU 1 that read `/metrics` every second
+  (`ferroping_writer_queue_depth`, `ferroping_pings_rejected_total`, events);
+- `docker stats` streamed on the host. "CPU" below is the mean of its readings from
+  3 s to 28 s into the load (about 50 readings), not the single mid-run reading.
+
+"Queue max" is the largest writer queue depth seen during the load. The queue holds
+100 000 events; once full, pings get 503. "Adj. saved/s" is (2xx count − queue max) / 30:
+what was accepted minus what was still queued. It is finer-grained than saved/s
+whenever the queue only grows (22k and up). Under backlog every batch is a full 5 000
+events, so saved/s moves in steps of 5 000 / 30 ≈ 167. At 21k the queue drains and
+refills, so queue max overstates the backlog at the end, and adj. is too low there.
+
+### Per run
+
+Runs numbered in their order within each rate. Write errors, merge errors and
+ping-number conflicts were 0 in all 40 runs.
+
+| Rate | Run | build | host load | saved/s | 2xx/s | 503s | p99 | CPU | queue max | adj. saved/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 21k | 1 | main | 1.93 | 20 972 | 21 001 | 0 | 3.65 ms | 88.2% | 7 952 | 20 738 |
+| 21k | 2 | HEAD | 1.84 | 20 967 | 21 002 | 0 | 3.36 ms | 87.5% | 10 074 | 20 667 |
+| 21k | 3 | HEAD | 3.12 | 20 984 | 21 000 | 0 | 3.42 ms | 88.0% | 10 552 | 20 649 |
+| 21k | 4 | main | 2.17 | 20 979 | 21 001 | 0 | 3.44 ms | 88.3% | 7 061 | 20 766 |
+| 21k | 5 | main | 2.27 | 20 972 | 21 002 | 0 | 3.38 ms | 88.4% | 7 432 | 20 755 |
+| 21k | 6 | HEAD | 2.73 | 20 974 | 21 001 | 0 | 3.33 ms | 88.4% | 9 488 | 20 686 |
+| 21k | 7 | HEAD | 2.28 | 20 965 | 21 002 | 0 | 3.25 ms | 86.8% | 9 316 | 20 692 |
+| 21k | 8 | main | 2.57 | 20 961 | 21 002 | 0 | 3.53 ms | 88.2% | 8 003 | 20 737 |
+| 21k | 9 | main | 2.65 | 20 967 | 21 001 | 0 | 3.39 ms | 88.1% | 7 288 | 20 760 |
+| 21k | 10 | HEAD | 3.20 | 20 809 | 21 003 | 0 | 3.37 ms | 87.5% | 10 189 | 20 664 |
+| 22k | 1 | main | 1.92 | 21 811 | 22 002 | 0 | 3.43 ms | 90.8% | 12 448 | 21 588 |
+| 22k | 2 | HEAD | 2.43 | 21 309 | 22 001 | 0 | 3.30 ms | 89.7% | 26 080 | 21 133 |
+| 22k | 3 | HEAD | 2.89 | 20 647 | 22 000 | 0 | 3.34 ms | 93.1% | 48 283 | 20 391 |
+| 22k | 4 | main | 2.36 | 21 305 | 22 002 | 0 | 3.35 ms | 89.3% | 22 681 | 21 247 |
+| 22k | 5 | main | 2.25 | 21 640 | 22 002 | 0 | 3.11 ms | 92.0% | 19 888 | 21 340 |
+| 22k | 6 | HEAD | 2.26 | 20 976 | 22 000 | 0 | 3.29 ms | 89.9% | 37 362 | 20 756 |
+| 22k | 7 | HEAD | 2.32 | 21 480 | 22 002 | 0 | 3.30 ms | 92.2% | 22 321 | 21 258 |
+| 22k | 8 | main | 1.98 | 21 647 | 22 002 | 0 | 3.42 ms | 90.2% | 17 546 | 21 418 |
+| 22k | 9 | main | 1.97 | 20 978 | 22 001 | 0 | 3.55 ms | 89.9% | 31 273 | 20 959 |
+| 22k | 10 | HEAD | 2.09 | 21 642 | 22 001 | 0 | 3.33 ms | 91.8% | 17 376 | 21 277 |
+| 24k | 1 | main | 2.26 | 20 983 | 23 999 | 0 | 3.59 ms | 90.9% | 94 782 | 20 841 |
+| 24k | 2 | HEAD | 3.50 | 20 822 | 23 877 | 3 672 | 3.34 ms | 94.3% | 100 000 | 20 544 |
+| 24k | 3 | HEAD | 2.36 | 20 822 | 23 927 | 2 208 | 3.44 ms | 91.3% | 98 036 | 20 661 |
+| 24k | 4 | main | 2.04 | 20 655 | 23 608 | 11 744 | 3.67 ms | 90.8% | 99 160 | 20 304 |
+| 24k | 5 | main | 2.23 | 20 656 | 23 714 | 8 632 | 3.66 ms | 91.8% | 100 000 | 20 382 |
+| 24k | 6 | HEAD | 2.51 | 20 491 | 23 490 | 15 361 | 3.23 ms | 92.8% | 96 888 | 20 262 |
+| 24k | 7 | HEAD | 2.28 | 20 830 | 23 915 | 2 577 | 3.12 ms | 92.3% | 91 824 | 20 583 |
+| 24k | 8 | main | 2.88 | 21 510 | 24 001 | 0 | 3.32 ms | 92.5% | 76 186 | 21 177 |
+| 24k | 9 | main | 1.95 | 20 653 | 23 822 | 5 328 | 3.42 ms | 93.5% | 97 267 | 20 581 |
+| 24k | 10 | HEAD | 3.00 | 20 491 | 23 767 | 7 072 | 3.31 ms | 92.1% | 98 060 | 20 499 |
+| 30k | 1 | main | 2.05 | 19 838 | 22 840 | 214 880 | 3.39 ms | 95.3% | 100 000 | 19 507 |
+| 30k | 2 | HEAD | 2.26 | 19 364 | 22 531 | 224 099 | 3.44 ms | 92.2% | 100 000 | 19 198 |
+| 30k | 3 | HEAD | 1.75 | 19 506 | 22 817 | 215 416 | 3.34 ms | 95.8% | 100 000 | 19 484 |
+| 30k | 4 | main | 2.83 | 19 529 | 22 695 | 219 197 | 3.56 ms | 92.0% | 100 000 | 19 362 |
+| 30k | 5 | main | 2.19 | 19 532 | 22 634 | 221 000 | 3.46 ms | 92.2% | 100 000 | 19 302 |
+| 30k | 6 | HEAD | 2.12 | 19 174 | 22 273 | 231 860 | 3.39 ms | 94.8% | 100 000 | 18 940 |
+| 30k | 7 | HEAD | 1.82 | 20 034 | 23 090 | 207 216 | 3.47 ms | 94.2% | 100 000 | 19 758 |
+| 30k | 8 | main | 2.36 | 20 011 | 23 109 | 206 745 | 3.49 ms | 92.8% | 100 000 | 19 777 |
+| 30k | 9 | main | 2.21 | 20 182 | 23 222 | 203 342 | 3.39 ms | 95.3% | 100 000 | 19 890 |
+| 30k | 10 | HEAD | 2.38 | 19 536 | 22 737 | 217 917 | 3.42 ms | 96.5% | 100 000 | 19 404 |
+
+### Per rate
+
+Mann-Whitney is exact and two-sided, 5 against 5. The CI is a 95% bootstrap of the
+ratio of means.
+
+| Rate | saved/s main: mean / median | saved/s HEAD: mean / median | HEAD / main (mean) | MW p | 95% CI | adj. HEAD / main | CPU main / HEAD | queue max main / HEAD | 503s main / HEAD |
+|---|---|---|---|---|---|---|---|---|---|
+| 21k | 20 970 / 20 972 | 20 940 / 20 967 | 99.9% | 0.91 | 99.5–100.0% | (99.6%) | 88.2 / 87.6% | 7 547 / 9 924 | 0 / 0 |
+| 22k | 21 476 / 21 640 | 21 211 / 21 309 | 98.8% | 0.31 | 96.9–100.6% | 98.4% | 90.4 / 91.3% | 20 767 / 30 284 | 0 / 0 |
+| 24k | 20 891 / 20 656 | 20 691 / 20 822 | 99.0% | 0.53 | 97.4–100.5% | 99.3% | 91.9 / 92.6% | 93 479 / 96 962 | 5 141 / 6 178 |
+| 30k | 19 818 / 19 838 | 19 523 / 19 506 | 98.5% | 0.22 | 96.9–100.2% | 98.9% | 93.5 / 94.7% | 100 000 / 100 000 | 213 033 / 219 302 |
+
+Pooled over the three rates where both fall behind (22k, 24k, 30k), the mean of the
+per-rate ratios is **98.8%**. A permutation test that shuffles labels only within each
+rate gives p ≈ 0.037 (bootstrap 95% CI 97.8–99.8%). Adj. saved/s gives 98.9%,
+p ≈ 0.033 (CI 98.0–99.8%). No single rate is significant on its own; the pooled
+result is just under 0.05.
+
+### Where each build stops keeping up
+
+- **21 000/s: both keep up.** The queue drains to 0 again and again during the load.
+  Saved/s is within 0.2% of the offered rate on both builds (one HEAD run 0.9%); the
+  small shortfall is what was still queued when the window closed. No 503s.
+- **22 000/s: neither keeps up.** In all ten runs the queue only grows: by the end of
+  30 s it holds 12k–31k events on main and 17k–48k on HEAD. Neither run answered a 503
+  yet, only because the queue holds 100 000 events. A longer run would reach 503s.
+- **24 000/s: the queue fills** within the 30 s on almost every run, and 503s start
+  (0–15k per run, on both builds).
+- So the knee is between 21k and 22k on both builds. Maximum sustained saved/s, with
+  the queue full of backlog: main about 21.3–21.5k, HEAD about 21.0–21.2k (22k row).
+  At 30k, the HTTP work for about 210 000 503s per run takes CPU from the writer, and
+  saved/s falls to about 19.8k (main) and 19.5k (HEAD).
+
+### Mechanism (where the 1–1.5% goes)
+
+At 21k, where both keep up, HEAD's queue peaks are about 2 400 events (≈ 0.11 s of
+input) higher than main's, with the same mean CPU. The 1 s queue samples show a
+saw-tooth on HEAD that reaches 7–10k every few seconds, which fits `merge_staged`
+running every `MERGE_EVERY_BATCHES` (10) batches. Each merge moves about 50 000 rows
+from `pings_new` into `pings_main` on the writer's own connection, so for its length
+the writer saves nothing new. Main writes each ping once, into one indexed table; HEAD
+writes it twice (staged, then merged) and deletes the staged copy. In these runs the
+database starts empty and every `pings` index page stays in cache, so main does not pay
+the random index-page writes that 0002 was built to avoid (see "ping storage 0002
+before/after"). This setup is therefore main's best case, and the ~1.2% is the fixed
+cost of the second write while the writer is the bottleneck.
+
+A possible fix, not tried: defer the merge while the writer has a backlog, for example
+skip it while `writer_queue_depth` is above one batch, up to a cap on staged rows
+(e.g. 3× the usual 50 000), so that a merge never stalls the writer under backlog and
+still always runs. Merging every 20 batches instead of 10 would halve the number of
+merge starts at a higher peak per merge. Both would need the merge-stall and flip-delay
+measurements repeated.
+
+### Verdict
+
+**Against §7 (paced saved/s within 5% of main): met at every rate measured.** HEAD/main
+is 99.9% at 21k, 98.8% at 22k, 99.0% at 24k and 98.5% at 30k. Every 95% interval has
+its lower end at 96.9% or above. Both builds stop keeping up between 21 000 and
+22 000 pings/s on one CPU; neither has more headroom than the other in a way that
+changes that knee. Pooled, HEAD is about 1.2% slower when the writer is saturated
+(p ≈ 0.04). That is a real but small cost, within the §7 budget. The earlier overload
+figure of 96.1% (`RATE=0`, 3 runs each) is not repeated here: paced at 30k, 5 runs
+each, the ratio is 98.5%. p99 latency is not worse on HEAD (3.3–3.4 ms against
+3.4–3.5 ms). CPU differs by at most 1.2 points, not the 3 points of the single
+readings above.
