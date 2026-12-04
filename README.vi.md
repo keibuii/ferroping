@@ -487,6 +487,12 @@ laptop). Cách đo, số liệu thô và mọi thử nghiệm: [`bench/RESULTS.m
 | 100.000 check được ping lần lượt, gửi đều 20.000/s | **20.000** (tất cả) | 3,3 ms |
 | 100.000 check, quá tải: mức tối đa giữ được | **~21.000** | 3,4 ms |
 | 10.000 check, lịch sử đầy, retention đang chạy, quá tải (10 phút) | **31.200** | 4,1 ms |
+| TLS (file chứng chỉ), 100.000 check, quá tải ¹ | **~14.600** | 4,4 ms |
+| Sau Caddy chạy trên cùng CPU, 100.000 check, quá tải ¹ | **~7.800** | 21,6 ms |
+
+¹ Đo ngày 2026-12-05, một ngày máy chậm hơn trên cùng máy: trong cùng các lần chạy đó
+HTTP thường lưu được khoảng 14.600/s, nên TLS gần như không tốn thêm. Khi chạy sau
+Caddy, Caddy dùng phần lớn CPU chung (ferroping khoảng 42%).
 
 - **Cảnh báo:** thay đổi trạng thái đọc được qua API trong vòng 251 ms (p99) khi
   nhận 10.000 ping/s. Khi quá tải, thời gian chờ lâu nhất từ lúc đổi trạng thái đến

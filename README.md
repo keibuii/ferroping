@@ -501,6 +501,12 @@ laptop). Method, raw numbers and every experiment: [`bench/RESULTS.md`](bench/RE
 | 100 000 checks pinged round-robin, paced at 20 000/s | **20 000** (all) | 3.3 ms |
 | 100 000 checks, overload: the most it sustains | **~21 000** | 3.4 ms |
 | 10 000 checks, full history, retention running, overload (10 min) | **31 200** | 4.1 ms |
+| TLS (cert files), 100 000 checks, overload ¹ | **~14 600** | 4.4 ms |
+| Behind Caddy on the same CPU, 100 000 checks, overload ¹ | **~7 800** | 21.6 ms |
+
+¹ Measured on 2026-12-05, a slower day on the same host: plain HTTP saved about
+14 600/s in the same runs, so TLS costs little on top of it. Behind Caddy, Caddy uses
+most of the shared CPU (ferroping about 42%).
 
 - **Alerts:** a status change is readable through the API within 251 ms at p99 under
   10 000 pings/s. Under overload, the longest wait from a status change to its commit
