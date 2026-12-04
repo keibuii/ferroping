@@ -47,6 +47,9 @@ pub struct Metrics {
     pub writer_failing: std::sync::atomic::AtomicBool,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
+    /// Longest time, in milliseconds, from a flip's own time to the commit
+    /// that stored it, since start. Raised with `fetch_max`, never lowered.
+    pub flip_commit_delay_max_ms: AtomicU64,
     /// Unix seconds of the last committed write batch (0 = none yet). Lets an
     /// alert catch a writer that is alive but stuck.
     pub writer_last_batch_secs: AtomicI64,

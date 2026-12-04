@@ -452,6 +452,14 @@ impl WriterDb {
     /// because dropping it could drop a flip and with it an alert.
     async fn flush(&mut self, buf: &mut Vec<WriteEvent>) -> bool {
         let n = buf.len() as u64;
+        // Taken before the write: on success `buf` is cleared below.
+        let buf_flip_times: Vec<chrono::DateTime<chrono::Utc>> = buf
+            .iter()
+            .filter_map(|ev| match ev {
+                WriteEvent::Flip { flip, .. } => Some(flip.at),
+                WriteEvent::Ping { flip, .. } => flip.as_ref().map(|f| f.at),
+            })
+            .collect();
         let res = match self.conn.as_mut() {
             Some(conn) => write_batch_on(conn, buf).await,
             // Bounded, so a shutdown budget still means something.
@@ -477,6 +485,19 @@ impl WriterDb {
                     .writer_last_batch_secs
                     .store(clock.now().timestamp(), Ordering::Relaxed);
                 add(&metrics.writer_events_total, n);
+                // A flip is urgent, so how long it waited for this commit is
+                // the number to watch. `max(0)`: a clock that moved backwards
+                // must not wrap the unsigned value.
+                let now = clock.now();
+                let waited = buf_flip_times
+                    .iter()
+                    .map(|at| (now - *at).num_milliseconds().max(0) as u64)
+                    .max();
+                if let Some(ms) = waited {
+                    metrics
+                        .flip_commit_delay_max_ms
+                        .fetch_max(ms, Ordering::Relaxed);
+                }
                 add(
                     &metrics.writer_batch_micros_sum,
                     stats.elapsed.as_micros() as u64,

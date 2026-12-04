@@ -298,6 +298,16 @@ pub async fn render(state: &AppState) -> String {
     );
     gauge_header(
         &mut out,
+        "ferroping_flip_commit_delay_max_seconds",
+        "Longest time from a status change to its commit, since start.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_flip_commit_delay_max_seconds {:.3}",
+        load(&m.flip_commit_delay_max_ms) as f64 / 1e3
+    );
+    gauge_header(
+        &mut out,
         "ferroping_writer_failing",
         "1 while the last write batch failed.",
     );

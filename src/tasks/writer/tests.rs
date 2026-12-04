@@ -831,3 +831,38 @@ async fn writer_flushes_flip_without_waiting_interval() {
         1
     );
 }
+
+/// The metric holds the longest delay between a flip's own time and the commit
+/// that stored it; a quicker flip later must not lower it.
+#[tokio::test]
+async fn flip_commit_delay_is_recorded() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let c = make_check(&pool, 0).await;
+    let metrics = Arc::new(Metrics::default());
+    let clock = Arc::new(crate::common::clock::JumpClock::new(
+        t0() + CDuration::milliseconds(1500),
+    ));
+    let mut wdb = writer_db(&pool, metrics.clone(), clock.clone()).await;
+    let delay = || metrics.flip_commit_delay_max_ms.load(Ordering::Relaxed);
+    assert_eq!(delay(), 0);
+
+    // The flip happened at t0, the clock now reads t0 + 1.5 s.
+    let mut buf = vec![flip_event(&c, Status::Up, Status::Down)];
+    assert!(wdb.flush(&mut buf).await);
+    assert!(delay() >= 1500, "got {} ms", delay());
+    let recorded = delay();
+
+    // A flip only 0.2 s old does not lower the maximum.
+    let mut ev = flip_event(&c, Status::Down, Status::Up);
+    if let WriteEvent::Flip { flip, .. } = &mut ev {
+        flip.at = clock.now() - CDuration::milliseconds(200);
+    }
+    let mut buf = vec![ev];
+    assert!(wdb.flush(&mut buf).await);
+    assert_eq!(delay(), recorded);
+
+    // A batch of pings only leaves it alone.
+    let mut buf = vec![ping_event(&c, 1)];
+    assert!(wdb.flush(&mut buf).await);
+    assert_eq!(delay(), recorded);
+}
