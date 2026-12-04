@@ -966,3 +966,136 @@ cache to the container, which filled to the limit and was reclaimed without any 
 | DB size at the end of the retention scenario ≤ main | **Pass vs recorded main numbers (cross-session, low confidence)**: 65.5 MB file against main's 224.3 MB, with an equal prefill; live data 61.0 MB, 100 pings per check |
 | Read path (not in §7) | K=100: p99 12.4 ms at 803 reads/s; K=10 000: p99 5.9 ms at 2 010 reads/s. No growth with K |
 | Upgrade cost (not in §7; spec 6.7) | 1.2 GB / 2M pings migrate in 11.8 s, 157 MiB peak RSS, 1.94× disk; never unhealthy |
+
+## 2026-12-04: interleaved paced runs, main vs ping storage 0002
+
+Is the branch's paced saved/s really lower than main's? The branch-only session above
+measured 77% of main, but across sessions. This time main and the branch ran in one
+session, interleaved, and a short bisection followed.
+
+**Setup.** Branch `feat/ping-storage-0002` at `1749837` (`run.sh` and loadgen from this
+commit for every run). Main baseline built as before: `main` (`1ffff11`) with `36235fd`
+cherry-picked in a throwaway worktree (`7cd2daa`, same tree as the earlier `e0aae75`,
+other commit date). Each image was built from its own checkout's `Dockerfile`. Same host
+and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping on CPU 0 with
+`--cpus=1 --memory=1g`, the loadgen on CPU 1. Each run was one invocation of
+`RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain` (100 000 checks, 30 s),
+with `FP_IMAGE`, `LOADGEN_IMAGE` and its own fresh volume. Host load (1 min) was read at
+the start of each run.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| main + `36235fd` | `sha256:3a8e46402a2fbec738dadc979075dab73ef87853bb237b8bb0c921c0c6e73592` |
+| branch HEAD `1749837` | `sha256:95bdf197e1fb0b799549a33dc50621a7e7e4e3fad18c8034d85f61b155cdb86c` |
+| `bbf8e05` (before the merge lock fix) | `sha256:18aa5ca490b3e2f80a15ddc972dbaef9ddcc6e711f8443b47c5a3ed715b478b0` |
+| `fa08c97` (merge `BEGIN IMMEDIATE`) | `sha256:ac2a308c3c98591a6512e48f53e8ffa75aacbbc230a7a3afc178a333169c5d91` |
+| loadgen (all runs) | `sha256:a4d3ea509df584b423f2e8a156d931c7c28c1805c77ac04513c7e5cb014e89e9` |
+
+**Mode.** The flip phase is the time from the first 2 s interval that saved over
+1 000/s to the first interval that saved at least 15 000/s: the `new → up` flips of the
+100 000 new checks, each committed with `synchronous = FULL`, at 5–7.5k/s. The runs fall
+into three phase lengths:
+- **fast**: ~8 s, no 503;
+- **mid**: 10–12 s, some 503s;
+- **slow**: 14 s or more, 60–115k 503s.
+
+The earlier section's "fast" (no 503) corresponds to fast here plus one 10 s mid run.
+
+### Main against the branch, ABBA
+
+The run order was main, branch, branch, main, main, branch, branch, main, main, branch.
+
+| Run | side | host load | saved/s | 2xx/s | p99 | 503s | flip delay max | flip phase | mode |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | main | 2.07 | 14 625 | 16 906 | 3.22 ms | 92 864 | 9.891 s | 14 s | slow |
+| 2 | branch | 2.69 | 14 925 | 17 251 | 2.99 ms | 82 512 | 9.345 s | 14 s | slow |
+| 3 | branch | 1.98 | 16 256 | 18 470 | 3.06 ms | 45 952 | 7.545 s | 12 s | mid |
+| 4 | main | 2.09 | 19 454 | 20 002 | 3.13 ms | 0 | 4.096 s | 8 s | fast |
+| 5 | main | 2.24 | 16 100 | 17 967 | 3.13 ms | 61 056 | 8.301 s | 12 s | mid |
+| 6 | branch | 1.82 | 15 796 | 17 876 | 3.41 ms | 63 768 | 8.379 s | 14 s | slow |
+| 7 | branch | 3.78 | 14 149 | 16 218 | 3.57 ms | 113 496 | 10.753 s | **16 s** | slow |
+| 8 | main | 2.67 | 15 313 | 17 143 | 2.96 ms | 85 760 | 9.537 s | 14 s | slow |
+| 9 | main | 2.49 | 18 093 | 19 596 | 2.98 ms | 12 169 | 5.859 s | 10 s | mid |
+| 10 | branch | 2.75 | 15 046 | 17 333 | 2.88 ms | 80 088 | 9.226 s | 14 s | slow |
+
+CPU 89–92%, 264–396 fail pings per run. In every run: write errors 0, merge errors 0,
+`ferroping_ping_number_conflicts_total` 0 (branch).
+
+| | main | branch | branch / main |
+|---|---|---|---|
+| mean | 16 717 | 15 234 | **91.1%** |
+| median | 16 100 | 15 046 | **93.5%** |
+| modes (fast / mid / slow) | 1 / 2 / 2 | 0 / 1 / 4 | |
+| slow mode only, mean | 14 969 (2 runs) | 14 979 (4 runs) | **100.1%** |
+| mid mode only, mean | 17 096 (2 runs) | 16 256 (1 run) | 95.1% |
+| flip delay max | 9.891 s | 10.753 s | +0.86 s |
+
+Within a mode the two builds save the same. After the flip phase both save
+20–25k/s, as before. The whole gap comes from the mode mix: main had a fast run and two
+mid runs, the branch one mid run, and the branch also had a 16 s flip phase. The
+branch's median is below 95% of main's, so the bisection below was run.
+
+### Bisection: `bbf8e05`, `fa08c97`, HEAD
+
+Nine runs, interleaved in the order `bbf8e05`, `fa08c97`, HEAD, HEAD, `fa08c97`,
+`bbf8e05`, `fa08c97`, `bbf8e05`, HEAD (runs 11–19). Same command, image and volume rules.
+
+| Run | build | host load | saved/s | p99 | 503s | flip delay max | flip phase | mode |
+|---|---|---|---|---|---|---|---|---|
+| 11 | `bbf8e05` | 2.34 | 16 271 | 2.77 ms | 74 368 | 8.967 s | 14 s | slow |
+| 12 | `fa08c97` | 1.96 | 16 431 | 2.90 ms | 59 248 | 8.032 s | 12 s | mid |
+| 13 | HEAD | 1.98 | 15 262 | 3.26 ms | 90 888 | 9.793 s | 14 s | slow |
+| 14 | HEAD | 2.13 | 17 157 | 2.91 ms | 37 016 | 7.053 s | 12 s | mid |
+| 15 | `fa08c97` | 2.18 | 15 736 | 2.88 ms | 77 976 | 9.116 s | 14 s | slow |
+| 16 | `bbf8e05` | 2.00 | 17 245 | 3.02 ms | 33 632 | 6.901 s | 12 s | mid |
+| 17 | `fa08c97` | 1.93 | 16 108 | 3.06 ms | 52 352 | 7.866 s | 12 s | mid |
+| 18 | `bbf8e05` | 1.98 | 15 038 | 3.06 ms | 78 808 | 9.111 s | 14 s | slow |
+| 19 | HEAD | 2.26 | 13 031 | 3.29 ms | 115 184 | 9.498 s | **16 s** | slow |
+
+| build | mean | median | modes (mid / slow) | slow-mode mean |
+|---|---|---|---|---|
+| `bbf8e05` | 16 185 | 16 271 | 1 / 2 | 15 654 |
+| `fa08c97` | 16 092 (99.4% of `bbf8e05`) | 16 108 | 2 / 1 | 15 736 |
+| HEAD | 15 150 (94.1% of `fa08c97`) | 15 262 | 1 / 2 | 14 146 |
+
+**`fa08c97` does not cause the drop.** The first build with lower saved/s is HEAD, so
+the drop, if it is real, comes after `fa08c97`. Of the commits after it, `2f4bc40`
+only changes the migration SQL (it runs once, on an empty database, before the load)
+and `3708628` only changes the read query, which the paced run never calls. That
+leaves **`4d0137e`** (retention visits only checks with new flips) as the only
+candidate by elimination. Its hot-path change is one `Relaxed` `fetch_add` per status
+change in `transition()`, which is too small to add seconds. Retention's first pass
+(it visits every check) runs at start, before the load. So no mechanism is known,
+and this attribution is weak.
+
+Over all 19 runs, the eight HEAD runs (mean 15 203, median 15 154) are against the
+eleven runs of main, `bbf8e05` and `fa08c97` (mean 16 401): 92.7%. A Mann-Whitney test
+gives p ≈ 0.08 two-sided, which is suggestive, not significant. The one pattern that
+separates the builds is the **16 s flip phase**. It appeared in 2 of 8 HEAD runs here
+(runs 7 and 19, the two lowest saved/s of the session) and in all 3 runs of the
+`3708628` session (16–18 s). It never appeared in the 31 runs of main, `3d45905`,
+`bbf8e05` and `fa08c97` across both sessions, whose phases were all 14 s or less.
+Host load does not explain it alone: run 7 had the session's highest load (3.78), but
+run 19 had 2.26. HEAD runs with a 14 s phase saved as much as main's (15 257 against
+14 969).
+
+### Was the 77% host noise?
+
+**Mostly yes.** The 77% (mean 12 573) came from three runs, all with a 16–18 s flip
+phase, under host load 3.0–4.8. In this session, at load 1.8–3.8, HEAD averaged
+15 203 over eight runs. That is 91–93% of main in the same session, not 77%. Main
+itself measured 16 717 here and 16 242 in the first paired session, so main is
+stable. A gap of about 6–9% does remain, carried by the mode mix and by the
+occasional 16 s flip phase seen only on code after `fa08c97`.
+
+### Against §7: paced saved/s within 5% of main
+
+**Not met in this session, and not shown to be a regression.** The branch got 91.1%
+of main's mean and 93.5% of its median, over 5 runs per side. Same mode against same
+mode it is equal (slow 100.1%, mid 95.1% on a single branch run). The previous paired
+session gave 95.9% / 95.7%. Combining both paired sessions (15 main runs, mean 16 400;
+10 branch runs at `3d45905` and 5 at HEAD, mean 15 459) gives 94.3%. The spread
+between runs (13 031–19 454) is 3–4× the gap being judged. Settling it needs either a
+benchmark without the bimodal `new → up` phase (for example, starting the measurement
+after every check has had its first ping), or about 20 runs per side. If the 16 s
+phase is real, the place to look is a build at `4d0137e` against `2f4bc40`.
