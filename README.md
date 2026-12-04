@@ -481,11 +481,15 @@ new migration is not supported: restore the pre-upgrade backup with the old bina
 instead. See [`docs/operations.md`](docs/operations.md#upgrading-and-rolling-back).
 
 The migration `0002` (ping storage) rewrites the ping tables. It needs free disk about
-the size of the database and, on a large database, can take minutes. During it the
-server does not answer `/livez`; the log shows when the migration starts and ends. The
-Docker image's health check waits 10 minutes (`--start-period=10m`). On Kubernetes give
-the first start enough time (a startup probe) or relax the probes for that upgrade.
-`pings_kept_per_check` must now be between 1 and 10000; a larger value stops the start.
+twice the size of the database (the new tables plus the WAL) and about 0.5 GB of RAM
+(measured on a 1.2 GB database with 2 million pings), and on a large database it can
+take minutes. Afterwards the file stays about that much larger: SQLite reuses the freed
+pages but never shrinks the file. To get a compact file, `ferroping backup` writes a
+compacted copy (`VACUUM INTO`); stop the server and restore from that copy. During the
+migration the server does not answer `/livez`; the log shows when it starts and ends.
+The Docker image's health check waits 10 minutes (`--start-period=10m`). On Kubernetes
+give the first start enough time (a startup probe) or relax the probes for that upgrade.
+`pings_kept_per_check` must now be between 1 and 10000; any other value stops the start.
 
 ## Performance
 

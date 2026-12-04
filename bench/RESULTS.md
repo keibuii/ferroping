@@ -736,7 +736,10 @@ live data, which was not measured on main.
 failed: `retention failed`, `database is locked` (code 5, at +12 min). With the merge now
 taking the write lock at its start, a retention transaction can lose the same race. The
 next pass (60 s later) succeeded. Retention now only trims flips and the outbox, so
-nothing was lost, but it is logged at ERROR. Not investigated further.
+nothing was lost, but it is logged at ERROR. Not investigated further. *Addressed in
+`4d0137e` (not benchmarked): a pass opened one write transaction per 200 pinged checks,
+because it keyed "changed" on the ping count; it now visits only checks with a new flip,
+and the outbox cleanup runs even when the flip trim fails.*
 
 ### Paced 20 000/s, 100 000 checks, with flips
 
@@ -777,7 +780,7 @@ fail pings per run. Outside the flip phase both builds save the same 20–25k/s.
 
 | Target | Result |
 |---|---|
-| Retention scenario: no 20 s window below 70% of the run's median saved/s (branch) | **Pass**: min 76% in the first run, 73% after the lock fix with an equal prefill (main: 37%, 7 windows below) |
+| Retention scenario: no 20 s window below 70% of the run's median saved/s (branch) | **Pass**: min 76% in the first run, 73% after the lock fix with an equal prefill (main: 37%, 7 windows below). One retention pass in the rerun failed with `database is locked` (see "One retention error after the fix"); addressed in `4d0137e`, where a pass visits only checks with new flips, not every pinged check. Not rerun |
 | Paced 20 000/s: saved/s within 5% of main | **Pass, narrowly; not distinguishable from main.** 95.9% of the mean, 95.7% of the median. That is within run-to-run noise: single runs spread 14 169–19 636 on main and 14 625–18 446 on the branch, and the result rests on how many runs left the flip phase early |
 | Flip delay max ≤ main + 0.5 s (paced) | **Pass, but not discriminating**: 9.622 s against 9.659 s. The delay is the queue wait of the initial `new → up` flip phase under backlog, the same on both sides; no run measures flip latency while a merge runs |
 | Flip delay max ≤ main + 0.5 s (retention) | **Pass, but not discriminating**: 8.22 s against 28.04 s. Under overload the delay is again mostly queue wait (main's is long because its retention passes stall the writer), not a flip waiting on a merge |

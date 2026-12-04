@@ -10,15 +10,20 @@ All notable changes to this project are documented here. The format follows
 
 - **Ping storage (migration `0002`).** Every ping now has a per-check number, and the
   staged merge (every 10 writer batches and at shutdown) trims each check to its newest
-  `pings_kept_per_check` pings. Retention no longer touches pings. `kind`, `method` and `received_at` are stored as
-  integers and new `remote_addr` values as raw bytes. A duplicate `(check_seq, n)`
+  `pings_kept_per_check` pings. Retention no longer touches pings, and a pass visits
+  only checks with a new flip since the previous pass. `kind`, `method` and
+  `received_at` are stored as integers and new `remote_addr` values as raw bytes. A duplicate `(check_seq, n)`
   replaces the stored ping instead of failing the merge.
 - **Breaking config change:** `pings_kept_per_check` must be between 1 and 10000; any
   other value is now a startup error. Lowering it trims a check at its next merge, so a
   check that gets no more pings keeps its old rows.
-- **Upgrade cost.** The migration rewrites the ping tables: it needs free disk about the
-  size of the database and can take minutes on a large one. The log shows when pending
-  migrations start and end. Kubernetes users should give the first start enough time.
+- **Upgrade cost.** The migration rewrites the ping tables: it needs free disk about
+  twice the size of the database and about 0.5 GB of RAM (measured on a 1.2 GB database
+  with 2 million pings), and can take minutes on a large one. Afterwards the file stays
+  that much larger (SQLite reuses free pages but never shrinks the file);
+  `ferroping backup` writes a compacted copy (`VACUUM INTO`) to restore from. The log
+  shows when pending migrations start and end. Kubernetes users should give the first
+  start enough time.
 - The Docker images' `HEALTHCHECK` has `--start-period=10m` so a long migration is not
   marked unhealthy.
 

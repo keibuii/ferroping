@@ -467,11 +467,15 @@ lại bản cũ sau khi đã có migration mới: hãy khôi phục bản sao l�
 và chạy bản cũ. Xem [`docs/operations.md`](docs/operations.md#upgrading-and-rolling-back).
 
 Migration `0002` (lưu trữ ping) ghi lại các bảng ping. Nó cần dung lượng đĩa trống khoảng
-bằng kích thước cơ sở dữ liệu và, với cơ sở dữ liệu lớn, có thể mất vài phút. Trong lúc đó
+gấp đôi kích thước cơ sở dữ liệu (các bảng mới cộng với WAL) và khoảng 0,5 GB RAM (đo trên
+cơ sở dữ liệu 1,2 GB với 2 triệu ping), và với cơ sở dữ liệu lớn có thể mất vài phút. Sau
+đó file vẫn lớn hơn khoảng chừng ấy: SQLite dùng lại các trang đã giải phóng nhưng không
+bao giờ thu nhỏ file. Để có file gọn, `ferroping backup` ghi một bản sao đã nén gọn
+(`VACUUM INTO`); hãy dừng server và khôi phục từ bản sao đó. Trong lúc migration chạy,
 server không trả lời `/livez`; log cho biết migration bắt đầu và kết thúc lúc nào. Health
 check của Docker image chờ 10 phút (`--start-period=10m`). Trên Kubernetes, hãy cho lần
 khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng probe cho lần nâng cấp này.
-`pings_kept_per_check` giờ phải nằm trong khoảng 1 đến 10000; giá trị lớn hơn làm server không khởi động.
+`pings_kept_per_check` giờ phải nằm trong khoảng 1 đến 10000; mọi giá trị ngoài khoảng này làm server không khởi động.
 
 ## Hiệu năng
 
