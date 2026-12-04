@@ -1,0 +1,23 @@
+[package]
+name = "ferroping-ringbench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Micro-benchmark of ping retention strategies on SQLite (not part of the release)."
+license = "MIT OR Apache-2.0"
+authors = ["KeiBuii"]
+
+# Its own workspace: never built with, or shipped in, the main binary.
+[workspace]
+
+[[bin]]
+name = "ringbench"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0", features = ["bundled"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
