@@ -493,52 +493,22 @@ give the first start enough time (a startup probe) or relax the probes for that 
 
 ## Performance
 
-Measured in a Docker container limited to **1 CPU**, with 100 000 checks pinged
-round-robin (the database's worst case). Details and method:
-[`bench/RESULTS.md`](bench/RESULTS.md).
+Measured on 2026-12-04 in a Docker container limited to **1 CPU** (a 2-CPU VM on a
+laptop). Method, raw numbers and every experiment: [`bench/RESULTS.md`](bench/RESULTS.md).
 
-### Ping storage 0002 (unreleased), measured 2026-12-04
-
-Both builds on the same host and day, runs interleaved. "v0.1 storage" is the build
-before migration `0002`.
-
-| Scenario | v0.1 storage | 0002 |
+| Scenario | Saved pings/s | p99 latency |
 |---|---|---|
-| Full database with retention running, 10 000 checks, 10 min: saved pings/s | 12 200 | **31 200** (2.5×) |
-| Same run: lowest saved pings/s in any 2 s | 0 (writer stalls during retention) | **24 600** |
-| Same run: longest wait from a status change to its commit | 28 s | **3.8 s** |
-| Same run: database file at the end | 224 MB | **65 MB** |
-| Empty database, 100 000 checks, paced 20 000/s: saved pings/s | 20 000 | 20 000 |
-| Empty database, 100 000 checks, overload: most saved pings/s it sustains | ~21 400 | ~21 100 (−1.2%) |
+| 100 000 checks pinged round-robin, paced at 20 000/s | **20 000** (all) | 3.3 ms |
+| 100 000 checks, overload: the most it sustains | **~21 000** | 3.4 ms |
+| 10 000 checks, full history, retention running, overload (10 min) | **31 200** | 4.1 ms |
 
-- Status change visible through the API under steady load (10 000 pings/s):
-  p99 251 ms, max 283 ms.
-- `GET /api/v1/checks/{id}/pings?limit=100`: p99 12.4 ms with 100 pings kept per
-  check, 5.9 ms with 10 000.
-- Upgrading a 1.2 GB database with 2 million pings took 11.8 s and 157 MiB of memory;
-  see the upgrade notes in [`CHANGELOG.md`](CHANGELOG.md).
-
-The 1.2% lower ceiling on an empty database is the cost of writing each ping twice
-(staged, then merged). Merging less often did not win it back (see "merge cadence
-spike" in `bench/RESULTS.md`).
-
-### v0.1.0
-
-**These numbers were measured on 2026-12-02, before the pre-release hardening.**
-v0.1.0 (connection limits, header and body timeouts, security headers) saves about
-10–15% fewer pings per second: 84% of the earlier build's rate on the same host with the same
-compiler (91% in an earlier run where the earlier build used a newer compiler). Optimising this is planned for v0.2. On a later, slower host day, the
-hardened build saved 14 400–14 800 pings/s when paced at 20 000/s with 100 000 checks.
-
-| Scenario | Accepted pings/s | Saved pings/s | p99 latency |
-|---|---|---|---|
-| Plain HTTP, 25 000/s offered | 25 000 | **23 500** | 3.0 ms |
-| Plain HTTP, 10 000 checks, overload | 35 800 | **32 600** | 3.9 ms |
-| TLS (cert files), overload | 18 300 | 15 200 | 3.9 ms |
-| Behind Caddy on the same CPU | 8 200 | 8 100 | 21.6 ms |
-
-Memory: ~15 MB idle with 10 000 checks; 70–100 MB with 100 000 checks
-(113–160 MB under overload with the hardened build).
+- **Alerts:** a status change is readable through the API within 251 ms at p99 under
+  10 000 pings/s. Under overload, the longest wait from a status change to its commit
+  was 3.8 s.
+- **Reading history:** `GET /api/v1/checks/{id}/pings?limit=100` answers in 12.4 ms at
+  p99 (5.9 ms when each check keeps 10 000 pings).
+- **Memory:** 96 MiB with 10 000 checks under load, about 130 MiB with 100 000.
+- **Disk:** with 100 pings kept per check, 10 000 checks take about 65 MB.
 
 ## Roadmap
 
