@@ -789,3 +789,180 @@ fail pings per run. Outside the flip phase both builds save the same 20–25k/s.
 Spec §7 also asks for flip-latency p99. Only the maximum is measured. A discriminating
 flip-latency test would send flips at a light paced load (so the queue is short) and
 time each one, separating those that land during a merge.
+
+## 2026-12-04: ping storage 0002 system benchmark (branch only)
+
+Branch `feat/ping-storage-0002` at `37086288a2fdc0839a3ff54b702584e0618de518`. First
+measurement of `2f4bc40` (migration numbers pings in a narrow temp table), `4d0137e`
+(retention visits only checks with new flips) and `3708628` (recent pings read by
+`ORDER BY n DESC`, no sort). **Only the branch was run.** Every "main" number below is
+copied from the sections above (earlier runs, other host load): a cross-session
+comparison, low confidence.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| ferroping, built from HEAD (`fp0002sys:head`) | `sha256:a4135dbc505bdc087f676d32805ee21273852987a7f18126e48e644ade5584bd` |
+| loadgen, with the additions below (`fp0002sys-loadgen:bench`) | `sha256:706ae8d965f19e798aa9763f0bd98defbe054a255bb28e88ba0549863fb288f1` |
+
+Same host and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping pinned to
+CPU 0 with `--cpus=1 --memory=1g`, the load generators on CPU 1. Host load (1 min) at
+the start of each run: paced 3.0, 3.7, 4.8; retention 4.1; flips 3.2; reads 1.5 and
+2.5 (the earlier paced runs had 1.8–3.1). Every run used `FP_IMAGE`, `LOADGEN_IMAGE` and
+`VOLUME=fp0002sys-data`, and started from a fresh volume.
+
+**New in the bench (committed with this section).**
+- `loadgen run --body-bytes B` (`BODY_BYTES` in `run.sh`): pings are POSTs with a B-byte
+  body, in the prefill and the measured runs.
+- `loadgen flips` (`FLIP_WATCH=1`, `FLIP_INTERVAL_MS`): creates 5 checks of its own and
+  flips one of them (`/fail`, then a success ping, ...) at random gaps of 0.5–1.5 × the
+  interval. Each flip is timed from sending its ping until
+  `GET /api/v1/checks/{id}/flips?limit=1` shows a new flip, polled every 5 ms. A flip
+  row is only readable once committed, so this is ping-to-committed-and-visible,
+  including the ping's HTTP round trip and up to 5 ms of polling.
+- `loadgen reads` (`READS=C`, `READ_LIMIT`): C connections send
+  `GET /api/v1/checks/{id}/pings?limit=L` back to back on random checks (ids from the
+  paged `GET /api/v1/checks`), with the API key. The API caps `limit` at 100.
+- `KEPT` sets `pings_kept_per_check` for the prefill and the measured runs.
+- `bench/migrate.sh` with `bench/migration/build_v01.sql`: the migration measurement of
+  step 5, below.
+
+### Paced 20 000/s, 100 000 checks, with flips
+
+`RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain`, 30 s, 3 runs.
+
+| Run | saved/s | 503s | p99 | flip delay max |
+|---|---|---|---|---|
+| 1 | 14 198 | 88 912 | 3.15 ms | 9.556 s |
+| 2 | 11 727 | 155 821 | 4.09 ms | 12.920 s |
+| 3 | 11 794 | 154 784 | 3.55 ms | 12.224 s |
+| **mean** | **12 573** | | | |
+| **median** | **11 794** | | | **max 12.920 s** |
+
+| | mean | median | flip delay max |
+|---|---|---|---|
+| this run (3 runs) | 12 573 | 11 794 | 12.920 s |
+| branch at `3d45905`, recorded above (10 runs) | 15 572 | 14 764 | 9.622 s |
+| main, recorded above (10 runs) | 16 242 | 15 434 | 9.659 s |
+| this run / main | 77% | 76% | +3.26 s |
+
+CPU 93–94%, load RSS 129–137 MiB, 264–364 fail pings per run, no write or merge error.
+**All three runs were slow-mode runs** of the bimodal pattern described above: per 2 s
+interval the writer saved 3–7.5k/s for the first 16–18 s (the `new → up` flip phase of
+the 100 000 new checks, each flip a `synchronous = FULL` commit) and 15–22k/s after. In
+the earlier sessions the flip phase lasted 10–14 s in slow runs and ~4 s in fast runs.
+The longer flip phase explains both the lower saved/s and the longer flip delay (the
+queue wait of that phase). Whether it comes from the host (load 3.0–4.8 against
+1.8–3.1 before) or from the code since `3d45905` is not separated: with three runs, no
+fast run and no main run in this session, this result does not show a regression or
+rule one out.
+
+Run 1 per 2 s interval: `0 2947 7463 7463 4950 9950 7426 7463 19802 17413 19802 19802 19900 22277 19900 19802`.
+
+### Retention under load, with flips
+
+`PREFILL=1 DURATION=600 RETENTION_INTERVAL=60 CHECKS=10000 SAMPLE_SECS=2 FLIP_CHECKS=100 bench/run.sh plain`,
+one run. Prefill: two rounds, 2 277 026 pings saved (~228 per check; the fair rerun
+above had 2 282 561, main 2 309 661).
+
+| | main (recorded) | branch after the lock fix (recorded) | **this run** |
+|---|---|---|---|
+| saved/s (600 s) | 12 158 | 30 459 | **31 216** |
+| 20 s windows: min / median | 3 966 / 10 665 (37%) | 22 592 / 30 815 (73%) | **28 635 / 31 375 (91%)**, none below 70% |
+| 2 s intervals: min saved/s | 0 | 5 000+ | **24 631** |
+| "database is locked" log lines (merge / retention) | n/a | 0 / 1 | **0 / 0** |
+| `ferroping_merge_errors_total` | n/a | 0 | **0** |
+| flip delay max | 28.04 s | 5.87 s | **3.811 s** |
+| p99 | 4.55 ms | 4.12 ms | 4.11 ms |
+| DB file after stop | 224 264 192 B | 67 551 232 B | **65 519 616 B** |
+| live data, (page_count − freelist_count) × page_size | not measured | 61 046 784 B | **61 030 400 B** (3 999 pages, 274 free, 16 KiB) |
+| pings stored | not measured | 1 000 000 | **1 000 000** (exactly 100 per check, all in `pings_main`) |
+
+Windows (same method as above: non-overlapping 20 s windows from the 2 s samples,
+first and last sample dropped): `32.9k 32.3k 31.6k 30.6k 29.9k 28.6k 29.9k 29.1k 31.8k 32.3k 30.4k 31.1k 30.8k 32.1k 29.8k 32.3k 30.6k 31.6k 32.1k 32.6k 31.1k 31.6k 31.6k 30.1k 31.4k 32.1k 31.1k 32.4k 30.6k`.
+
+Retention: 11 passes. The first after the start visited all 10 000 checks; every later
+pass visited only the 100 flipping checks (as `4d0137e` intends) and deleted 7–16k
+flips. No pass failed. The log has 6 `slow statement` warnings, all the per-check flip
+`DELETE` of retention (70 rows each) taking 1.43–2.43 s: most likely the busy wait for
+the write lock while a merge holds it; it no longer fails. Load RSS 96 MiB.
+
+### Flip latency under light load (new)
+
+`PREFILL=1 CHECKS=10000 RATE=10000 DURATION=305 SAMPLE_SECS=2 FLIP_WATCH=1 FLIP_INTERVAL_MS=1000 bench/run.sh plain`.
+Background: 10 000 pings/s on 10 000 prefilled checks (1 288 034 pings, so every merge
+trims), half the paced rate: all 10 001/s saved, no 503, server CPU 42%, ping p99
+3.53 ms. The writer merges every 10 batches, about every 1.5 s at this rate.
+
+| timed flips | not visible in 30 s | min | p50 | p90 | **p99** | **max** |
+|---|---|---|---|---|---|---|
+| 287 | 0 | 8.3 ms | 31.6 ms | 58.3 ms | **250.8 ms** | **282.8 ms** |
+
+252 of 287 flips were visible within 50 ms, 35 took longer, 6 over 200 ms: those landed
+while a merge held the write lock. The server's own `ferroping_flip_commit_delay_max_seconds`
+(flip time to commit, no HTTP or polling) agrees: 0.279 s. The measured maximum is well
+below the ~0.9 s full-load merge the spec names. There is no main number for this
+measurement.
+
+### Read path: `GET /api/v1/checks/{id}/pings?limit=100` (new)
+
+4 reader connections, back to back, random checks, beside 5 000 pings/s with 200-byte
+bodies; 60 s of reads. Every answer held 100 pings (36 901 bytes).
+
+```
+PREFILL=1 CHECKS=10000 BODY_BYTES=200 RATE=5000 DURATION=65 READS=4 SAMPLE_SECS=2 bench/run.sh plain
+PREFILL=1 PREFILL_PINGS=10000 KEPT=10000 CHECKS=200 BODY_BYTES=200 RATE=5000 DURATION=65 READS=4 SAMPLE_SECS=2 bench/run.sh plain
+```
+
+| K (`pings_kept_per_check`) | checks | pings saved in prefill | DB after stop | **reads/s** | **p50** | **p99** | p99.9 | ping p99 | pings saved/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 100 | 10 000 | 1 736 921 | 311 771 136 B | **803** | **4.54 ms** | **12.41 ms** | 17.35 ms | 5.82 ms | 5 001 (all) |
+| 10 000 | 200 | 2 486 727 | 571 949 056 B | **2 010** | **1.71 ms** | **5.88 ms** | 8.81 ms | 4.32 ms | 5 001 (all) |
+
+Server CPU 100% in both (the readers are not paced), and the ping load still saved
+everything. The read cost does not grow with K: the K=10 000 history is 100× deeper per
+check, yet reads were faster. The plan reads the newest rows from the `(check_seq, n)`
+indexes and stops after 100 (no sort, `3708628`). The K=100 case is slower because its
+reads touch 10 000 checks whose rows are spread over a 312 MB file (more cold pages per
+read), while 200 checks' newest rows sit in a few hot pages. These are two shapes, not
+a K sweep with everything else equal.
+
+### Migration 0002 in Docker (new)
+
+`bench/migrate.sh` (it builds the database and runs the steps below). The run recorded
+here used the same steps from a scratch script before they were moved into
+`bench/migrate.sh`. The committed script was then run once more end to end, on an
+image rebuilt from the same commit (`sha256:093118c5…`): migration 11 497 ms, `VmHWM`
+160 636 kB, cgroup at its limit with oom 0, volume peak 2 348 992 kB, healthy at ~17 s,
+ping 200, 100 migrated pings read back.
+
+- Database: `bench/migration/build_v01.sql` builds a 0001-schema file of
+  1 207 173 120 B with sqlite3 on the host (16 KiB pages, WAL): 10 000 checks with
+  UUID ids and ping keys, 2 000 000 pings with 500-character bodies (1 990 000 in
+  `pings_main`, 10 000 staged in `pings_new`), and the `_sqlx_migrations` row for 0001
+  (checksum = SHA-384 of `migrations/0001_init.sql`), so only 0002 is pending.
+- Copied into a fresh volume; the branch image started on it with `--cpus=1
+  --memory=1g`, the image's own `HEALTHCHECK --start-period=10m --interval=30s`.
+
+| | result |
+|---|---|
+| migration time (`database migrations done`, `elapsed_ms`) | **11 759 ms** (the 0002 statement alone 8.9 s; 6 000 011 rows affected) |
+| peak process memory (`VmHWM`) | **157 MiB** (160 740 kB) |
+| container cgroup `memory.peak` | 1 GiB, the limit: page cache of the 2.3 GB file. `memory.events`: max 23 160, **oom 0, oom_kill 0**; anon 58 MiB after |
+| peak disk of the volume (2 s samples) | **2 348 992 kB**: DB file 2 337 652 736 B + WAL 67 108 864 B. The file grew from 1.21 GB to 2.34 GB (1.94×) and keeps that size |
+| health | `starting` (2 failed probes, "connection refused", while migrating) → **`healthy` at ~15 s; never `unhealthy`** |
+| afterwards | ping `200 OK`; `GET .../pings` returned the new ping and the migrated ones (body, method, address, millisecond time); `n_pings` 201; `ferroping_checks_unreadable` 0, writer and merge errors 0 |
+
+The container memory figure is not the program's: the cgroup charges the kernel's file
+cache to the container, which filled to the limit and was reclaimed without any OOM.
+
+### Against the §7 targets
+
+| Target | Result |
+|---|---|
+| Retention scenario: no 20 s window below 70% of the run's median saved/s | **Pass (absolute)**: min 91% of median, none below 70% |
+| No "database is locked" in the retention scenario (merge and retention) | **Pass (absolute)**: 0 log lines, `ferroping_merge_errors_total` 0, no failed retention pass |
+| Paced 20 000/s: saved/s within 5% of main | **Fail vs recorded main numbers (cross-session, low confidence)**: 77% of main's mean, 76% of its median; also 80% of the branch's own earlier mean. All three runs were in the slow mode of the bimodal flip phase, with higher host load. Needs an interleaved main/branch rerun in one session before it can be called a regression |
+| Flip latency: p99 and max reported; max ≤ main + 0.5 s | Light load: **p99 250.8 ms, max 282.8 ms (absolute: bounded, below the ~0.9 s merge)**. Paced: max 12.920 s, **fail vs recorded main numbers (cross-session, low confidence)** (main 9.659 s + 0.5 s); it is the queue wait of the longer flip phase above, not merge time. Retention: 3.811 s against main's 28.04 s, **pass vs recorded main numbers (cross-session, low confidence)** |
+| DB size at the end of the retention scenario ≤ main | **Pass vs recorded main numbers (cross-session, low confidence)**: 65.5 MB file against main's 224.3 MB, with an equal prefill; live data 61.0 MB, 100 pings per check |
+| Read path (not in §7) | K=100: p99 12.4 ms at 803 reads/s; K=10 000: p99 5.9 ms at 2 010 reads/s. No growth with K |
+| Upgrade cost (not in §7; spec 6.7) | 1.2 GB / 2M pings migrate in 11.8 s, 157 MiB peak RSS, 1.94× disk; never unhealthy |

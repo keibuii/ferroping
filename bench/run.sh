@@ -25,6 +25,16 @@
 #                           from this checkout (e.g. one built from another commit)
 #   LOADGEN_IMAGE=name:tag  tag for the load generator image (default ferroping-loadgen:bench)
 #   VOLUME=name             data volume (default fpbench-data); removed and recreated
+#   BODY_BYTES=200          send every ping (prefill and measured) as a POST with a body
+#                           of this many bytes (default 0: GET, no body)
+#   KEPT=10000              pings_kept_per_check, for the prefill and the measured runs
+#   FLIP_WATCH=1            during each measured run, also run `loadgen flips`: timed
+#                           flips on checks of its own, each timed from its ping until
+#                           the API's flip list shows it (bench/out/<scenario>.flips)
+#   FLIP_INTERVAL_MS=1000   mean gap between two timed flips
+#   READS=4                 during each measured run, also run `loadgen reads` at this
+#                           concurrency: GET /api/v1/checks/{id}/pings?limit=READ_LIMIT
+#                           (default 100) on random checks (bench/out/<scenario>.reads)
 #
 # At the end ferroping is stopped gracefully (WAL checkpointed) and the database
 # files in the volume are listed, for the on-disk size.
@@ -58,6 +68,12 @@ FLIP_CHECKS=${FLIP_CHECKS:-0}
 FP_IMAGE=${FP_IMAGE:-}
 LOADGEN_IMAGE=${LOADGEN_IMAGE:-ferroping-loadgen:bench}
 VOLUME=${VOLUME:-fpbench-data}
+BODY_BYTES=${BODY_BYTES:-0}
+KEPT=${KEPT:-}
+FLIP_WATCH=${FLIP_WATCH:-0}
+FLIP_INTERVAL_MS=${FLIP_INTERVAL_MS:-1000}
+READS=${READS:-0}
+READ_LIMIT=${READ_LIMIT:-100}
 
 log() { printf '\n== %s\n' "$*" >&2; }
 # Graceful stop: ferroping drains its write queue and checkpoints the WAL.
@@ -85,7 +101,8 @@ docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/
   echo "loadgen     $LOADGEN_IMAGE $(docker image inspect --format '{{.Id}}' "$LOADGEN_IMAGE")"
   echo "settings    CHECKS=$CHECKS CONCURRENCY=$CONCURRENCY DURATION=$DURATION RATE=$RATE" \
        "RETENTION_INTERVAL=${RETENTION_INTERVAL:-default} PREFILL=$PREFILL SAMPLE_SECS=$SAMPLE_SECS" \
-       "SHUFFLE=$SHUFFLE FLIP_CHECKS=$FLIP_CHECKS"
+       "SHUFFLE=$SHUFFLE FLIP_CHECKS=$FLIP_CHECKS BODY_BYTES=$BODY_BYTES KEPT=${KEPT:-default}" \
+       "FLIP_WATCH=$FLIP_WATCH READS=$READS READ_LIMIT=$READ_LIMIT"
   echo "host load   $(uptime | sed 's/.*load average[s]*: //')"
 } > "$OUT/meta.txt"
 cat "$OUT/meta.txt" >&2
@@ -133,6 +150,9 @@ if [ -n "$RETENTION_INTERVAL" ]; then
   FP_ENV=(-e "FERROPING_RETENTION_INTERVAL_SECS=$RETENTION_INTERVAL"
           -e "RUST_LOG=warn,ferroping::tasks::retention=debug")
 fi
+KEPT_ENV=()
+[ -n "$KEPT" ] && KEPT_ENV=(-e "FERROPING_PINGS_KEPT_PER_CHECK=$KEPT")
+FP_ENV+=(${KEPT_ENV[@]+"${KEPT_ENV[@]}"})
 AUTH=()
 if [ -n "$METRICS_TOKEN" ]; then
   FP_ENV+=(-e "FERROPING_METRICS_TOKEN=$METRICS_TOKEN")
@@ -191,7 +211,8 @@ if [ "$PREFILL" = "1" ]; then
   # Retention off during the warm-up, so every check ends with more pings than
   # pings_kept_per_check (100). Round-robin spreads them evenly.
   want=$((CHECKS * PREFILL_PINGS))
-  FP_SAVE=("${FP_ENV[@]}"); FP_ENV=(-e RUST_LOG=warn -e FERROPING_RETENTION_INTERVAL_SECS=86400)
+  FP_SAVE=("${FP_ENV[@]}"); FP_ENV=(-e RUST_LOG=warn -e FERROPING_RETENTION_INTERVAL_SECS=86400
+          ${KEPT_ENV[@]+"${KEPT_ENV[@]}"})
   start_ferroping http://fpb-ferroping:8000/healthz
   FP_ENV=("${FP_SAVE[@]}")
   log "prefill: $want pings"
@@ -203,7 +224,7 @@ if [ "$PREFILL" = "1" ]; then
       echo "!! prefill: only ${have:-0} of $want events saved after 20 rounds" >&2; exit 1
     fi
     loadgen run --base http://fpb-ferroping:8000 --ids /out/ids.txt --concurrency "$CONCURRENCY" \
-      --duration 30 --rate 0 > /dev/null
+      --duration 30 --rate 0 --body-bytes "$BODY_BYTES" > /dev/null
   done
   [ "$(metric ferroping_writer_errors_total)" = "0" ] || { echo "!! prefill: write errors" >&2; exit 1; }
   log "prefill done: $(metric ferroping_writer_events_total) events saved"
@@ -219,8 +240,20 @@ run_scenario() { # name base container-to-measure...
   local t0; t0=$(date +%s)
   log "$name: load for ${DURATION}s at concurrency $CONCURRENCY rate ${RATE:-max} (idle RSS $idle)"
   loadgen run --base "$base" --ids /out/ids.txt --concurrency "$CONCURRENCY" \
-    --duration "$DURATION" --rate "$RATE" --flip-checks "$FLIP_CHECKS" --insecure > "$OUT/$name.txt" &
+    --duration "$DURATION" --rate "$RATE" --flip-checks "$FLIP_CHECKS" --body-bytes "$BODY_BYTES" \
+    --insecure > "$OUT/$name.txt" &
   local pid=$!
+  local side=()
+  if [ "$FLIP_WATCH" = "1" ]; then
+    loadgen flips --base "$base" --api-key bench --duration "$((DURATION - 5))" \
+      --interval-ms "$FLIP_INTERVAL_MS" --out "/out/$name.flip-samples" --insecure > "$OUT/$name.flips" &
+    side+=($!)
+  fi
+  if [ "$READS" != "0" ]; then
+    loadgen reads --base "$base" --api-key bench --concurrency "$READS" --limit "$READ_LIMIT" \
+      --duration "$((DURATION - 5))" --insecure > "$OUT/$name.reads" &
+    side+=($!)
+  fi
   sleep $((DURATION / 2))
   local load_rss; load_rss=$(rss fpb-ferroping)
   local load_cg; load_cg=$(cgmem fpb-ferroping)
@@ -228,6 +261,7 @@ run_scenario() { # name base container-to-measure...
   local extra=""
   for c in "$@"; do extra="$extra $c-rss=$(rss "$c") $c-cpu=$(cpu "$c")"; done
   wait $pid
+  for p in ${side[@]+"${side[@]}"}; do wait "$p"; done
   local t1; t1=$(date +%s)
   stop_sampler
   local w1; w1=$(metric ferroping_writer_events_total)
@@ -267,6 +301,8 @@ run_scenario() { # name base container-to-measure...
     fi
   } >> "$OUT/$name.txt"
   cat "$OUT/$name.txt"
+  [ "$FLIP_WATCH" = "1" ] && { echo "-- timed flips"; cat "$OUT/$name.flips"; }
+  [ "$READS" != "0" ] && { echo "-- reads"; cat "$OUT/$name.reads"; }
   docker logs fpb-ferroping > "$OUT/$name.log" 2>&1 || true
   if [ "${errors:-0}" != "0" ]; then
     echo "!! $name: $errors failed write batches — numbers above are not valid" >&2
