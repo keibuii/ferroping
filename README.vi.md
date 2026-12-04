@@ -483,6 +483,33 @@ khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng prob
 lượt (trường hợp tệ nhất cho cơ sở dữ liệu). Chi tiết và cách đo:
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
+### Cách lưu ping 0002 (chưa phát hành), đo ngày 2026-12-04
+
+Hai bản đo trên cùng máy, cùng ngày, các lần chạy xen kẽ nhau. "Cách lưu v0.1" là
+bản trước migration `0002`.
+
+| Kịch bản | Cách lưu v0.1 | 0002 |
+|---|---|---|
+| Cơ sở dữ liệu đầy, retention đang chạy, 10.000 check, 10 phút: ping lưu/s | 12.200 | **31.200** (2,5×) |
+| Cùng lần chạy: ping lưu/s thấp nhất trong 2 s bất kỳ | 0 (writer đứng khi retention chạy) | **24.600** |
+| Cùng lần chạy: thời gian chờ lâu nhất từ lúc đổi trạng thái đến lúc commit | 28 s | **3,8 s** |
+| Cùng lần chạy: kích thước file cơ sở dữ liệu lúc kết thúc | 224 MB | **65 MB** |
+| Cơ sở dữ liệu rỗng, 100.000 check, gửi đều 20.000/s: ping lưu/s | 20.000 | 20.000 |
+| Cơ sở dữ liệu rỗng, 100.000 check, quá tải: ping lưu/s tối đa giữ được | ~21.400 | ~21.100 (−1,2%) |
+
+- Thay đổi trạng thái đọc được qua API khi tải đều (10.000 ping/s): p99 251 ms,
+  tối đa 283 ms.
+- `GET /api/v1/checks/{id}/pings?limit=100`: p99 12,4 ms khi giữ 100 ping mỗi check,
+  5,9 ms khi giữ 10.000.
+- Nâng cấp một cơ sở dữ liệu 1,2 GB với 2 triệu ping mất 11,8 s và 157 MiB bộ nhớ;
+  xem ghi chú nâng cấp trong [`CHANGELOG.md`](CHANGELOG.md).
+
+Mức trần thấp hơn 1,2% trên cơ sở dữ liệu rỗng là cái giá của việc ghi mỗi ping hai
+lần (vào bảng tạm, rồi merge). Merge thưa hơn không lấy lại được (xem "merge cadence
+spike" trong `bench/RESULTS.md`).
+
+### v0.1.0
+
 **Các số dưới đây đo ngày 2026-12-02, trước đợt gia cố bảo mật trước phát hành.**
 v0.1.0 (giới hạn kết nối, timeout cho header và body, header bảo mật) lưu được ít hơn
 khoảng 10–15% ping mỗi giây: 84% tốc độ của bản trước, cùng máy và cùng trình biên

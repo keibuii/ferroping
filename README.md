@@ -497,6 +497,33 @@ Measured in a Docker container limited to **1 CPU**, with 100 000 checks pinged
 round-robin (the database's worst case). Details and method:
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
+### Ping storage 0002 (unreleased), measured 2026-12-04
+
+Both builds on the same host and day, runs interleaved. "v0.1 storage" is the build
+before migration `0002`.
+
+| Scenario | v0.1 storage | 0002 |
+|---|---|---|
+| Full database with retention running, 10 000 checks, 10 min: saved pings/s | 12 200 | **31 200** (2.5×) |
+| Same run: lowest saved pings/s in any 2 s | 0 (writer stalls during retention) | **24 600** |
+| Same run: longest wait from a status change to its commit | 28 s | **3.8 s** |
+| Same run: database file at the end | 224 MB | **65 MB** |
+| Empty database, 100 000 checks, paced 20 000/s: saved pings/s | 20 000 | 20 000 |
+| Empty database, 100 000 checks, overload: most saved pings/s it sustains | ~21 400 | ~21 100 (−1.2%) |
+
+- Status change visible through the API under steady load (10 000 pings/s):
+  p99 251 ms, max 283 ms.
+- `GET /api/v1/checks/{id}/pings?limit=100`: p99 12.4 ms with 100 pings kept per
+  check, 5.9 ms with 10 000.
+- Upgrading a 1.2 GB database with 2 million pings took 11.8 s and 157 MiB of memory;
+  see the upgrade notes in [`CHANGELOG.md`](CHANGELOG.md).
+
+The 1.2% lower ceiling on an empty database is the cost of writing each ping twice
+(staged, then merged). Merging less often did not win it back (see "merge cadence
+spike" in `bench/RESULTS.md`).
+
+### v0.1.0
+
 **These numbers were measured on 2026-12-02, before the pre-release hardening.**
 v0.1.0 (connection limits, header and body timeouts, security headers) saves about
 10–15% fewer pings per second: 84% of the earlier build's rate on the same host with the same
