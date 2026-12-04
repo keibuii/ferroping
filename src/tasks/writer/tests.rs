@@ -48,6 +48,7 @@ fn ping_event(c: &Check, n: i64) -> WriteEvent {
     WriteEvent::Ping {
         record: PingRecord {
             check_id: c.id,
+            n,
             kind: PingKind::ExitCode(4),
             rid: Some("r".into()),
             at: t0() + CDuration::seconds(n),
@@ -154,6 +155,7 @@ async fn writer_db(pool: &SqlitePool, metrics: Arc<Metrics>, clock: Arc<dyn Cloc
         wake: Arc::new(Notify::new()),
         metrics,
         clock,
+        keep: 100,
     }
 }
 
@@ -392,16 +394,65 @@ async fn merge_or_warn_counts_failures_and_recovers() {
     .await
     .unwrap();
     let metrics = Metrics::default();
-    merge_or_warn(&pool, &metrics).await;
+    merge_or_warn(&mut pool.acquire().await.unwrap(), &metrics, 100).await;
     assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
     assert!(metrics.merge_failing.load(Ordering::Relaxed));
     sqlx::query("DROP TRIGGER no_merge")
         .execute(&pool)
         .await
         .unwrap();
-    merge_or_warn(&pool, &metrics).await;
+    merge_or_warn(&mut pool.acquire().await.unwrap(), &metrics, 100).await;
     assert_eq!(metrics.merge_errors_total.load(Ordering::Relaxed), 1);
     assert!(!metrics.merge_failing.load(Ordering::Relaxed));
+}
+
+/// A ping with a method the schema has no code for is skipped and logged; the
+/// rest of the batch is still written (a failed batch would be retried forever).
+#[tokio::test]
+async fn unknown_method_skips_only_that_ping() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let a = make_check(&pool, 0).await;
+    let mut bad = ping_event(&a, 2);
+    if let WriteEvent::Ping { record, .. } = &mut bad {
+        record.method = "PUT".into();
+    }
+    let stats = write_batch(&pool, &[ping_event(&a, 1), bad, ping_event(&a, 3)])
+        .await
+        .unwrap();
+    assert_eq!(stats.pings, 2);
+    let ns: Vec<i64> = sqlx::query_scalar("SELECT n FROM pings ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ns, vec![1, 3]);
+    // A batch made only of such pings writes nothing and does not fail.
+    let mut only_bad = ping_event(&a, 4);
+    if let WriteEvent::Ping { record, .. } = &mut only_bad {
+        record.method = "PUT".into();
+    }
+    assert_eq!(write_batch(&pool, &[only_bad]).await.unwrap().pings, 0);
+}
+
+/// A staged ping whose number is already stored is counted, not a failure.
+#[tokio::test]
+async fn merge_or_warn_counts_number_conflicts() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let a = make_check(&pool, 0).await;
+    let metrics = Metrics::default();
+    write_batch(&pool, &[ping_event(&a, 1)]).await.unwrap();
+    merge_or_warn(&mut pool.acquire().await.unwrap(), &metrics, 100).await;
+    // The same number again, as after restoring an older database.
+    write_batch(&pool, &[ping_event(&a, 1), ping_event(&a, 2)])
+        .await
+        .unwrap();
+    merge_or_warn(&mut pool.acquire().await.unwrap(), &metrics, 100).await;
+    assert_eq!(
+        metrics.ping_number_conflicts_total.load(Ordering::Relaxed),
+        1
+    );
+    assert!(!metrics.merge_failing.load(Ordering::Relaxed));
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 2);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
 }
 
 #[tokio::test]
@@ -412,7 +463,13 @@ async fn pings_are_staged_then_merged_in_order() {
     write_batch(&pool, &evs).await.unwrap();
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 3);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 0);
-    assert_eq!(merge_staged(&pool).await.unwrap(), 3);
+    assert_eq!(
+        merge_staged(&mut pool.acquire().await.unwrap(), 100)
+            .await
+            .unwrap()
+            .moved,
+        3
+    );
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
     assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_main").await, 3);
     // New pings after a merge still sort after the merged ones.
@@ -576,6 +633,7 @@ async fn drain_writes_everything_queued_and_closes_the_channel() {
         WriterConfig {
             batch_max: 7, // the 40 queued events need several batches
             flush_interval: Duration::from_secs(60),
+            pings_kept: 100,
         },
         Arc::new(Notify::new()),
         Arc::new(Metrics::default()),
@@ -596,6 +654,41 @@ async fn drain_writes_everything_queued_and_closes_the_channel() {
         tx.try_reserve(),
         Err(mpsc::error::TrySendError::Closed(()))
     ));
+}
+
+/// The merge on shutdown trims to the writer's `pings_kept`.
+#[tokio::test]
+async fn shutdown_merge_trims() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let c = make_check(&pool, 0).await;
+    let (tx, rx) = mpsc::channel(100);
+    let (drain, drain_rx) = watch::channel(false);
+    let handle = spawn_writer(
+        pool.clone(),
+        rx,
+        WriterConfig {
+            pings_kept: 2,
+            ..cfg(Duration::from_secs(60))
+        },
+        Arc::new(Notify::new()),
+        Arc::new(Metrics::default()),
+        Arc::new(crate::common::clock::SystemClock),
+        drain_rx,
+    );
+    for n in 1..=5 {
+        tx.send(ping_event(&c, n)).await.unwrap();
+    }
+    drain.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), handle)
+        .await
+        .expect("writer stops on drain")
+        .unwrap();
+    let ns: Vec<i64> = sqlx::query_scalar("SELECT n FROM pings_main ORDER BY n")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ns, vec![4, 5]);
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM pings_new").await, 0);
 }
 
 /// A handler that reserved its slot before the drain, and sends only
@@ -688,6 +781,7 @@ fn cfg(flush: Duration) -> WriterConfig {
     WriterConfig {
         batch_max: 5_000,
         flush_interval: flush,
+        pings_kept: 100,
     }
 }
 
@@ -742,4 +836,39 @@ async fn writer_flushes_flip_without_waiting_interval() {
             .load(std::sync::atomic::Ordering::Relaxed),
         1
     );
+}
+
+/// The metric holds the longest delay between a flip's own time and the commit
+/// that stored it; a quicker flip later must not lower it.
+#[tokio::test]
+async fn flip_commit_delay_is_recorded() {
+    let (pool, _d) = db::tests::test_pool().await;
+    let c = make_check(&pool, 0).await;
+    let metrics = Arc::new(Metrics::default());
+    let clock = Arc::new(crate::common::clock::JumpClock::new(
+        t0() + CDuration::milliseconds(1500),
+    ));
+    let mut wdb = writer_db(&pool, metrics.clone(), clock.clone()).await;
+    let delay = || metrics.flip_commit_delay_max_ms.load(Ordering::Relaxed);
+    assert_eq!(delay(), 0);
+
+    // The flip happened at t0, the clock now reads t0 + 1.5 s.
+    let mut buf = vec![flip_event(&c, Status::Up, Status::Down)];
+    assert!(wdb.flush(&mut buf).await);
+    assert!(delay() >= 1500, "got {} ms", delay());
+    let recorded = delay();
+
+    // A flip only 0.2 s old does not lower the maximum.
+    let mut ev = flip_event(&c, Status::Down, Status::Up);
+    if let WriteEvent::Flip { flip, .. } = &mut ev {
+        flip.at = clock.now() - CDuration::milliseconds(200);
+    }
+    let mut buf = vec![ev];
+    assert!(wdb.flush(&mut buf).await);
+    assert_eq!(delay(), recorded);
+
+    // A batch of pings only leaves it alone.
+    let mut buf = vec![ping_event(&c, 1)];
+    assert!(wdb.flush(&mut buf).await);
+    assert_eq!(delay(), recorded);
 }

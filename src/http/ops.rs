@@ -176,6 +176,12 @@ pub async fn render(state: &AppState) -> String {
     );
     counter(
         &mut out,
+        "ferroping_ping_number_conflicts_total",
+        "Staged pings that replaced a stored ping with the same check and number.",
+        load(&m.ping_number_conflicts_total),
+    );
+    counter(
+        &mut out,
         "ferroping_notifications_sent_total",
         "Notifications delivered.",
         load(&m.notifications_sent_total),
@@ -289,6 +295,16 @@ pub async fn render(state: &AppState) -> String {
         out,
         "ferroping_scheduled_checks {}",
         state.scheduler.queue_len()
+    );
+    gauge_header(
+        &mut out,
+        "ferroping_flip_commit_delay_max_seconds",
+        "Longest time from a status change to its commit, since start.",
+    );
+    let _ = writeln!(
+        out,
+        "ferroping_flip_commit_delay_max_seconds {:.3}",
+        load(&m.flip_commit_delay_max_ms) as f64 / 1e3
     );
     gauge_header(
         &mut out,

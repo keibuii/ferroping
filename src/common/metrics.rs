@@ -47,6 +47,9 @@ pub struct Metrics {
     pub writer_failing: std::sync::atomic::AtomicBool,
     /// Sum of batch commit durations, in microseconds.
     pub writer_batch_micros_sum: AtomicU64,
+    /// Longest time, in milliseconds, from a flip's own time to the commit
+    /// that stored it, since start. Raised with `fetch_max`, never lowered.
+    pub flip_commit_delay_max_ms: AtomicU64,
     /// Unix seconds of the last committed write batch (0 = none yet). Lets an
     /// alert catch a writer that is alive but stuck.
     pub writer_last_batch_secs: AtomicI64,
@@ -57,10 +60,13 @@ pub struct Metrics {
     pub notifications_failed_total: AtomicU64,
     /// Check rows that could not be loaded at startup (a gauge, set once).
     pub checks_unreadable: AtomicU64,
-    /// Failed merges of staged pings into `pings_main` (writer and retention).
+    /// Failed merges of staged pings into `pings_main` (by the writer).
     pub merge_errors_total: AtomicU64,
     /// True while the most recent merge failed; cleared by the next success.
     pub merge_failing: std::sync::atomic::AtomicBool,
+    /// Staged pings that replaced a stored ping with the same `(check, n)`.
+    /// Zero on every normal path; non-zero after a hand edit or a restore.
+    pub ping_number_conflicts_total: AtomicU64,
     /// Scrape-time queries that failed or timed out. Their series are left out
     /// of the exposition (never written as -1), and this counter says so.
     pub scrape_errors_total: AtomicU64,

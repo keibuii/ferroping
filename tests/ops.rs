@@ -291,7 +291,7 @@ async fn probe_works_over_ipv6_loopback() {
 
 /// The series added for alerting on ferroping itself. `ferroping_process_open_fds`
 /// is Linux-only and checked separately.
-const OPERATOR_SERIES: [&str; 11] = [
+const OPERATOR_SERIES: [&str; 12] = [
     "ferroping_build_info{version=\"",
     "ferroping_writer_failing ",
     "ferroping_merge_failing ",
@@ -303,6 +303,7 @@ const OPERATOR_SERIES: [&str; 11] = [
     "ferroping_db_wal_size_bytes ",
     "ferroping_metrics_scrape_errors_total ",
     "ferroping_checks_unreadable ",
+    "ferroping_flip_commit_delay_max_seconds ",
 ];
 
 async fn scrape(app: &TestApp) -> String {

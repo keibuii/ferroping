@@ -390,6 +390,50 @@ async fn delete_then_ping_is_404() {
     assert_eq!(s, 404);
 }
 
+/// After a merge (here the one on shutdown) a check holds only its newest
+/// `pings_kept_per_check` pings, so a larger `limit` returns just those.
+#[tokio::test]
+async fn api_pings_limit_above_k() {
+    let app = TestApp::spawn(|c| c.pings_kept_per_check = 3).await;
+    let v = create(&app, json!({"name": "a"})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let key = v["ping_key"].as_str().unwrap().to_string();
+    for i in 1..=5 {
+        let res = app
+            .client
+            .post(app.url(&format!("/ping/{key}")))
+            .body(i.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+    }
+    eventually(Duration::from_secs(2), || async {
+        app.count("SELECT COUNT(*) FROM pings").await == 5
+    })
+    .await;
+    let dir = app.shutdown().await;
+    let app = TestApp::spawn_in(dir, ferroping::app::WriterMode::Normal, |c| {
+        c.pings_kept_per_check = 3
+    })
+    .await;
+    let (s, pings) = api(
+        &app,
+        reqwest::Method::GET,
+        &format!("/checks/{id}/pings?limit=50"),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let bodies: Vec<&str> = pings
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["5", "4", "3"]);
+}
+
 #[tokio::test]
 async fn list_and_pings_and_flips_newest_first() {
     let app = TestApp::spawn(|_| {}).await;

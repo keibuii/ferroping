@@ -31,6 +31,7 @@ trên một CPU.
 - **`/metrics`** theo định dạng Prometheus và **`/livez`** và **`/readyz`** cho việc khởi động lại và load balancer.
   Ngoài bộ đếm ping và writer, nó còn có các metric để cảnh báo về chính ferroping:
   `ferroping_build_info`, `ferroping_writer_failing`, `ferroping_merge_failing`,
+  `ferroping_ping_number_conflicts_total`, `ferroping_flip_commit_delay_max_seconds`,
   `ferroping_writer_last_batch_timestamp_seconds`, `ferroping_writer_batch_seconds_sum`/`_count`,
   `ferroping_outbox_oldest_pending_age_seconds`, `ferroping_db_size_bytes`, `ferroping_db_wal_size_bytes`,
   `ferroping_process_open_fds` (chỉ Linux) và `ferroping_metrics_scrape_errors_total`.
@@ -184,9 +185,9 @@ bằng dấu phẩy.
 | `FERROPING_WRITER_FLUSH_MS` | `150` | Thời gian tối đa một ping chờ trước khi được ghi |
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Số ping được phép chờ ghi; vượt quá thì trả `503` |
 | `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Số byte body được phép chờ ghi (64 MiB); vượt quá thì trả `503`. Số byte được trả lại khi writer lấy ping ra khỏi hàng đợi, không phải khi đã lưu: trong lúc ghi cơ sở dữ liệu đang lỗi, lô đang được thử lại cũng giữ body của nó, nên bộ nhớ dành cho body có thể lên gần gấp đôi giá trị này |
-| `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check |
+| `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check, từ `1` đến `10000` (giá trị khác làm server không khởi động). Áp dụng ở mỗi lần gộp ping (mỗi 10 lô của writer): một check được cắt bớt khi nhận ping kế tiếp, nên giảm giá trị này không làm nhỏ lại check không còn nhận ping |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check |
-| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn lịch sử cũ một lần |
+| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn một lần các lần đổi trạng thái cũ, alert đã gửi/thất bại và mục giới hạn đăng nhập (ping do writer cắt, không phải tác vụ này) |
 | `FERROPING_SQLITE_CACHE_MB` | `16` | Bộ nhớ đệm trang SQLite cho mỗi kết nối |
 | `FERROPING_TRUSTED_PROXIES` | trống | IP/CIDR được phép đặt IP client qua `X-Forwarded-For` / `Forwarded` |
 | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` | chưa đặt | File PEM: phục vụ HTTPS bằng chứng chỉ này |
@@ -273,6 +274,10 @@ image cũng đặt sẵn `FERROPING_LOG_FORMAT=json`.
   là bí mật: ai có nó đều gửi ping được. ferroping che khóa ping trong log của
   mình, nhưng proxy thì ghi lại đầy đủ mọi URL. `examples/nginx.conf` có sẵn
   `access_log off` cho đường dẫn này.
+- **Khóa ping có thể đẩy lịch sử ping ra ngoài.** Ai có khóa ping của một check đều có thể
+  gửi đủ ping để thay thế `pings_kept_per_check` ping mới nhất của nó trong vài giây (ping
+  cũ hơn bị cắt ở lần gộp kế tiếp). Lịch sử đổi trạng thái và alert đã gửi không bị ảnh
+  hưởng. Hãy coi URL ping là bí mật; ferroping chưa có giới hạn tốc độ theo từng check.
 
 ## REST API
 
@@ -460,6 +465,17 @@ Cách tính nằm ở [`docs/operations.md`](docs/operations.md#capacity).
 Migration chạy khi khởi động. Hãy sao lưu trước (`ferroping backup`). Không hỗ trợ quay
 lại bản cũ sau khi đã có migration mới: hãy khôi phục bản sao lưu trước khi nâng cấp
 và chạy bản cũ. Xem [`docs/operations.md`](docs/operations.md#upgrading-and-rolling-back).
+
+Migration `0002` (lưu trữ ping) ghi lại các bảng ping. Nó cần dung lượng đĩa trống khoảng
+gấp đôi kích thước cơ sở dữ liệu (các bảng mới cộng với WAL) và khoảng 0,5 GB RAM (đo trên
+cơ sở dữ liệu 1,2 GB với 2 triệu ping), và với cơ sở dữ liệu lớn có thể mất vài phút. Sau
+đó file vẫn lớn hơn khoảng chừng ấy: SQLite dùng lại các trang đã giải phóng nhưng không
+bao giờ thu nhỏ file. Để có file gọn, `ferroping backup` ghi một bản sao đã nén gọn
+(`VACUUM INTO`); hãy dừng server và khôi phục từ bản sao đó. Trong lúc migration chạy,
+server không trả lời `/livez`; log cho biết migration bắt đầu và kết thúc lúc nào. Health
+check của Docker image chờ 10 phút (`--start-period=10m`). Trên Kubernetes, hãy cho lần
+khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng probe cho lần nâng cấp này.
+`pings_kept_per_check` giờ phải nằm trong khoảng 1 đến 10000; mọi giá trị ngoài khoảng này làm server không khởi động.
 
 ## Hiệu năng
 

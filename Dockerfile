@@ -34,5 +34,7 @@ ENV FERROPING_LISTEN=0.0.0.0:8000 \
 VOLUME /data
 EXPOSE 8000
 # The image has no shell or curl, so the binary probes itself (see `ferroping healthcheck`).
-HEALTHCHECK --interval=30s --timeout=5s CMD ["/ferroping","healthcheck"]
+# The start period covers a long migration (0002 rewrites every ping row): failures
+# during it do not count, so Docker does not mark the container unhealthy.
+HEALTHCHECK --start-period=10m --interval=30s --timeout=5s CMD ["/ferroping","healthcheck"]
 ENTRYPOINT ["/ferroping"]

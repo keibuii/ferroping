@@ -148,10 +148,10 @@ async fn delete_cascades_pings_flips_links() {
     checks::insert(&pool, &c).await.unwrap();
     insert_flip(&pool, c.id).await;
     sqlx::query(
-        "INSERT INTO pings (check_seq, kind, received_at, method) VALUES ((SELECT seq FROM checks WHERE id = ?), 'success', ?, 'GET')",
+        "INSERT INTO pings (check_seq, n, kind, received_at, method) VALUES ((SELECT seq FROM checks WHERE id = ?), 1, 0, ?, 0)",
     )
     .bind(c.id.to_string())
-    .bind(ts(t0()))
+    .bind(pings::ms(t0()))
     .execute(&pool)
     .await
     .unwrap();
@@ -217,11 +217,13 @@ async fn pings_and_flips_list_newest_first() {
         t0(),
     );
     checks::insert(&pool, &c).await.unwrap();
-    for (i, kind) in ["start", "success"].iter().enumerate() {
-        sqlx::query("INSERT INTO pings (check_seq, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), ?, ?, 'POST', 'hi')")
+    // Kind codes: 1 start, 0 success; method 2 is POST.
+    for (i, kind) in [1i64, 0].iter().enumerate() {
+        sqlx::query("INSERT INTO pings (check_seq, n, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), ?, ?, ?, 2, 'hi')")
             .bind(c.id.to_string())
+            .bind(i as i64 + 1)
             .bind(kind)
-            .bind(ts(t0() + Duration::seconds(i as i64)))
+            .bind(pings::ms(t0() + Duration::seconds(i as i64)))
             .execute(&pool)
             .await
             .unwrap();
@@ -348,11 +350,12 @@ async fn mark_retry_then_failed() {
 #[tokio::test]
 async fn pings_index_uses_integer_check_key() {
     let (pool, _d) = test_pool().await;
-    let cols: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_index_info('pings_check')")
-        .fetch_all(&pool)
-        .await
-        .unwrap();
-    assert_eq!(cols, vec!["check_seq", "id"]);
+    let cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_index_info('pings_main_check_n')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(cols, vec!["check_seq", "n"]);
     let ty: String =
         sqlx::query_scalar("SELECT type FROM pragma_table_info('pings') WHERE name = 'check_seq'")
             .fetch_one(&pool)
@@ -436,13 +439,17 @@ async fn new_database_uses_16k_pages() {
 }
 
 /// Reading a check's recent pings through the `pings` view must use the
-/// per-check index on the big table, never scan it.
+/// per-check index on the big table, never scan it, and must not sort the
+/// check's rows: ordering by `n` lets SQLite merge the two index streams.
 #[tokio::test]
 async fn recent_pings_read_uses_the_index() {
     let (pool, _d) = test_pool().await;
     let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
-        "EXPLAIN QUERY PLAN SELECT kind FROM pings \
-         WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY id DESC LIMIT ?",
+        // `n` must be among the selected columns, as it is in
+        // `list_for_check`: only then can SQLite push the ORDER BY into each
+        // side of the UNION ALL and merge the two index streams.
+        "EXPLAIN QUERY PLAN SELECT n, kind, body FROM pings \
+         WHERE check_seq = (SELECT seq FROM checks WHERE id = ?) ORDER BY n DESC LIMIT ?",
     )
     .bind("x")
     .bind(50i64)
@@ -451,8 +458,10 @@ async fn recent_pings_read_uses_the_index() {
     .unwrap();
     let plan: Vec<String> = rows.into_iter().map(|r| r.3).collect();
     let plan = plan.join(" | ");
-    assert!(plan.contains("pings_check"), "{plan}");
+    assert!(plan.contains("pings_main_check_n"), "{plan}");
+    assert!(plan.contains("pings_new_check_n"), "{plan}");
     assert!(!plan.contains("SCAN pings_main"), "{plan}");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 }
 
 /// Deleting a flip (retention, or a check delete cascading) makes SQLite look
@@ -810,4 +819,872 @@ async fn failed_backup_removes_the_partial_destination() {
     pool.close().await;
     assert!(backup_to(&pool, &dest).await.is_err());
     assert!(!dest.exists());
+}
+
+// ---- Migration 0002: ping numbers and integer columns ----
+
+/// A database with only migration 0001 applied, as a v0.1 server left it.
+/// `run_to(1, …)` stops after the first migration, so a later full `run`
+/// applies exactly 0002 (and anything after it) to the rows we insert here.
+async fn pool_at_0001() -> (SqlitePool, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = tuned_options(&dir.path().join("t.db"), DEFAULT_CACHE_MB).create_if_missing(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(SHARED_CONNECTIONS + 1)
+        .connect_with(opts)
+        .await
+        .unwrap();
+    sqlx::migrate!("./migrations")
+        .run_to(1, &pool)
+        .await
+        .unwrap();
+    (pool, dir)
+}
+
+async fn migrate_all(pool: &SqlitePool) {
+    sqlx::migrate!("./migrations").run(pool).await.unwrap();
+}
+
+/// A check stored with the given `n_pings`, as 0001 knows it.
+async fn old_check(pool: &SqlitePool, n_pings: i64) -> Check {
+    let c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "old",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(pool, &c).await.unwrap();
+    sqlx::query("UPDATE checks SET n_pings = ? WHERE id = ?")
+        .bind(n_pings)
+        .bind(c.id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    c
+}
+
+/// One ping row in the 0001 format (all text), inserted with an explicit id.
+struct OldPing {
+    table: &'static str,
+    id: i64,
+    kind: &'static str,
+    exit_code: Option<i64>,
+    rid: Option<&'static str>,
+    at: &'static str,
+    method: &'static str,
+    remote_addr: Option<&'static str>,
+    body: &'static str,
+}
+
+async fn insert_old_ping(pool: &SqlitePool, check: &Check, p: &OldPing) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {} (id, check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
+         VALUES (?, (SELECT seq FROM checks WHERE id = ?), ?, ?, ?, ?, ?, ?, 'curl/8', ?, 5)",
+        p.table
+    )))
+    .bind(p.id)
+    .bind(check.id.to_string())
+    .bind(p.kind)
+    .bind(p.exit_code)
+    .bind(p.rid)
+    .bind(p.at)
+    .bind(p.method)
+    .bind(p.remote_addr)
+    .bind(p.body)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Three rows already merged into `pings_main`, two still staged in `pings_new`.
+fn old_pings() -> Vec<OldPing> {
+    let p = |table, id, kind, exit_code, rid, at, method, remote_addr, body| OldPing {
+        table,
+        id,
+        kind,
+        exit_code,
+        rid,
+        at,
+        method,
+        remote_addr,
+        body,
+    };
+    vec![
+        p(
+            "pings_main",
+            1,
+            "success",
+            None,
+            None,
+            "2026-12-04T10:11:12.345Z",
+            "GET",
+            Some("192.0.2.7"),
+            "",
+        ),
+        p(
+            "pings_main",
+            2,
+            "exit_code",
+            Some(7),
+            Some("r1"),
+            "2026-12-04T10:11:13.999Z",
+            "HEAD",
+            Some("2001:db8::1:2:34"),
+            "",
+        ),
+        p(
+            "pings_main",
+            3,
+            "start",
+            None,
+            Some("r2"),
+            "2026-12-04T10:11:14.000Z",
+            "POST",
+            None,
+            "hello",
+        ),
+        p(
+            "pings_new",
+            4,
+            "fail",
+            None,
+            None,
+            "2026-12-04T10:11:15.001Z",
+            "GET",
+            Some("10.0.0.1"),
+            "",
+        ),
+        p(
+            "pings_new",
+            5,
+            "log",
+            None,
+            None,
+            "2026-12-31T23:59:59.500Z",
+            "POST",
+            Some("::1"),
+            "a log line",
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn migration_0002_keeps_every_ping() {
+    let (pool, _d) = pool_at_0001().await;
+    let c = old_check(&pool, 5).await;
+    for p in old_pings() {
+        insert_old_ping(&pool, &c, &p).await;
+    }
+    migrate_all(&pool).await;
+
+    type Row = (i64, i64, i64, Option<i64>, i64, i64, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, n, kind, exit_code, received_at, method, body FROM pings ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    // ids unchanged, numbers count down from n_pings for the newest.
+    assert_eq!(
+        rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    // Exact milliseconds (fixture time 2026-12-04T10:11:12.345Z).
+    assert_eq!(rows[0].4, 1_796_379_072_345);
+    assert_eq!(rows[1].4, 1_796_379_073_999);
+    assert_eq!(rows[2].4, 1_796_379_074_000);
+    assert_eq!(rows[3].4, 1_796_379_075_001);
+    assert_eq!(
+        rows[4].4,
+        pings::ms(
+            Utc.with_ymd_and_hms(2026, 12, 31, 23, 59, 59).unwrap() + Duration::milliseconds(500)
+        )
+    );
+    // Kind codes (0 success, 1 start, 2 fail, 3 log, 4 exit_code) and exit codes.
+    assert_eq!(
+        rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+        vec![0, 4, 1, 2, 3]
+    );
+    assert_eq!(rows[1].3, Some(7));
+    assert_eq!(rows[0].3, None);
+    // Method codes (0 GET, 1 HEAD, 2 POST) and bodies.
+    assert_eq!(
+        rows.iter().map(|r| r.5).collect::<Vec<_>>(),
+        vec![0, 1, 2, 0, 2]
+    );
+    assert_eq!(rows[2].6, "hello");
+    assert_eq!(rows[4].6, "a log line");
+    assert_eq!(rows[0].6, "");
+
+    // Everything was copied into pings_main; nothing left staged.
+    assert_eq!(count(&pool, "pings_main").await, 5);
+    assert_eq!(count(&pool, "pings_new").await, 0);
+    // The AUTOINCREMENT continues above the largest id.
+    let next: i64 = sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'pings_new'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(next >= rows.last().unwrap().0, "{next}");
+    // The 6.2 indexes exist and the old one is gone.
+    let idx: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name IN ('pings_main', 'pings_new') \
+         AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(idx, vec!["pings_main_check_n", "pings_new_check_n"]);
+    let verdict: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(verdict, "ok");
+    let fk: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(fk.is_empty(), "{fk:?}");
+}
+
+/// `n_pings` lower than the stored rows (a hand edit, a restore): the numbers
+/// go to zero and below but stay distinct, so the unique index accepts them.
+#[tokio::test]
+async fn migration_0002_survives_low_n_pings() {
+    let (pool, _d) = pool_at_0001().await;
+    let c = old_check(&pool, 1).await;
+    for p in old_pings().into_iter().take(3) {
+        insert_old_ping(&pool, &c, &p).await;
+    }
+    migrate_all(&pool).await;
+    let ns: Vec<i64> = sqlx::query_scalar("SELECT n FROM pings ORDER BY id DESC")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ns, vec![1, 0, -1]);
+}
+
+/// Two checks whose pings interleave by id, in both old tables: each check is
+/// numbered on its own (newest = its n_pings), and every id keeps its row.
+#[tokio::test]
+async fn migration_0002_numbers_each_check_separately() {
+    let (pool, _d) = pool_at_0001().await;
+    let a = old_check(&pool, 10).await;
+    let b = old_check(&pool, 3).await;
+    let rows = old_pings();
+    // ids 1..=5: a, b, a, b, a (pings_main for 1-3, pings_new for 4-5).
+    for (i, p) in rows.iter().enumerate() {
+        let check = if i % 2 == 0 { &a } else { &b };
+        insert_old_ping(&pool, check, p).await;
+    }
+    migrate_all(&pool).await;
+    let got: Vec<(i64, String, i64, String)> = sqlx::query_as(
+        "SELECT p.id, c.id, p.n, p.body FROM pings p JOIN checks c ON c.seq = p.check_seq ORDER BY p.id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let (a, b) = (a.id.to_string(), b.id.to_string());
+    let want: Vec<(i64, String, i64, String)> = vec![
+        (1, a.clone(), 8, rows[0].body.into()),
+        (2, b.clone(), 2, rows[1].body.into()),
+        (3, a.clone(), 9, rows[2].body.into()),
+        (4, b, 3, rows[3].body.into()),
+        (5, a, 10, rows[4].body.into()),
+    ];
+    assert_eq!(got, want);
+}
+
+/// An unknown kind cannot be mapped to a code: the NOT NULL column aborts the
+/// whole migration, and the 0001 tables stay as they were.
+#[tokio::test]
+async fn migration_0002_refuses_an_unknown_kind() {
+    let (pool, _d) = pool_at_0001().await;
+    let c = old_check(&pool, 1).await;
+    let mut p = old_pings().remove(0);
+    p.kind = "bogus";
+    insert_old_ping(&pool, &c, &p).await;
+    let err = sqlx::migrate!("./migrations").run(&pool).await;
+    assert!(err.is_err(), "migration must fail");
+    let kind: String = sqlx::query_scalar("SELECT kind FROM pings_main")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, "bogus", "0001 data untouched");
+}
+
+/// The API and dashboard read the same pings after the upgrade, and a ping
+/// written afterwards stores its address as raw bytes yet reads back as text.
+#[tokio::test]
+async fn migration_0002_reads_the_same_pings() {
+    use crate::domain::model::PingKind;
+    use crate::domain::state::{PingRecord, RuntimeSnapshot};
+    use crate::tasks::writer::{WriteEvent, write_batch};
+
+    let (pool, _d) = pool_at_0001().await;
+    let c = old_check(&pool, 5).await;
+    let olds = old_pings();
+    for p in &olds {
+        insert_old_ping(&pool, &c, p).await;
+    }
+    // What 0001's reader returned for these rows, newest first.
+    let expected: Vec<PingRecord> = olds
+        .iter()
+        .rev()
+        .map(|p| PingRecord {
+            check_id: c.id,
+            n: 0, // not compared: 0001 had no numbers
+            kind: PingKind::from_parts(p.kind, p.exit_code).unwrap(),
+            rid: p.rid.map(String::from),
+            at: parse_ts(p.at).unwrap(),
+            method: p.method.into(),
+            remote_addr: p.remote_addr.map(String::from),
+            user_agent: Some("curl/8".into()),
+            body: p.body.into(),
+            duration_ms: Some(5),
+        })
+        .collect();
+    migrate_all(&pool).await;
+
+    let got = pings::list_for_check(&pool, c.id, 10).await.unwrap();
+    let strip = |v: &[PingRecord]| {
+        v.iter()
+            .map(|p| PingRecord { n: 0, ..p.clone() })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(strip(&got), expected);
+    assert_eq!(
+        got.iter().map(|p| p.n).collect::<Vec<_>>(),
+        vec![5, 4, 3, 2, 1]
+    );
+
+    // A new ping after the upgrade: number 6, address stored as 16 raw bytes.
+    let at = t0() + Duration::days(3) + Duration::milliseconds(7);
+    let mut snap = RuntimeSnapshot::from(&c);
+    snap.n_pings = 6;
+    let record = PingRecord {
+        check_id: c.id,
+        n: 6,
+        kind: PingKind::Success,
+        rid: None,
+        at,
+        method: "GET".into(),
+        remote_addr: Some("2001:db8::1:2:34".into()),
+        user_agent: None,
+        body: String::new(),
+        duration_ms: None,
+    };
+    write_batch(
+        &pool,
+        &[WriteEvent::Ping {
+            record: record.clone(),
+            snapshot: snap,
+            flip: None,
+        }],
+    )
+    .await
+    .unwrap();
+    let types: Vec<String> =
+        sqlx::query_scalar("SELECT typeof(remote_addr) FROM pings WHERE id IN (2, 6) ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(types, vec!["text", "blob"]);
+    let got = pings::list_for_check(&pool, c.id, 10).await.unwrap();
+    assert_eq!(got.len(), 6);
+    assert_eq!(got[0], record);
+    assert_eq!(got[0].remote_addr.as_deref(), Some("2001:db8::1:2:34"));
+    assert_eq!(got[4].remote_addr.as_deref(), Some("2001:db8::1:2:34"));
+}
+
+/// A staged ping whose `(check_seq, n)` already exists replaces the stored row,
+/// id included, and is counted; the merge never fails on it.
+#[tokio::test]
+async fn merge_conflict_replaces_and_counts() {
+    let (pool, _d) = test_pool().await;
+    let c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "x",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    let ins = |table: &'static str, id: i64, n: i64, body: &'static str| {
+        let pool = pool.clone();
+        let check = c.id.to_string();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {table} (id, check_seq, n, kind, received_at, method, body) \
+                 VALUES (?, (SELECT seq FROM checks WHERE id = ?), ?, 0, 1000, 0, ?)"
+            )))
+            .bind(id)
+            .bind(check)
+            .bind(n)
+            .bind(body)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    ins("pings_main", 10, 7, "old").await;
+    ins("pings_main", 11, 8, "kept").await;
+    ins("pings_new", 20, 7, "new").await;
+    ins("pings_new", 21, 9, "plain").await;
+    // The same number staged twice: the later one (higher id) wins.
+    ins("pings_new", 22, 9, "plain again").await;
+
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
+    assert_eq!(stats.conflicts, 2);
+    assert_eq!(stats.moved, 3);
+    let rows: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT id, n, body FROM pings_main ORDER BY n")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (20, 7, "new".to_string()),
+            (11, 8, "kept".to_string()),
+            (22, 9, "plain again".to_string())
+        ]
+    );
+    assert_eq!(count(&pool, "pings_new").await, 0);
+    // A merge with nothing staged moves and counts nothing.
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
+    assert_eq!((stats.moved, stats.conflicts), (0, 0));
+}
+
+/// A staged ping that conflicts with a stored one but falls outside the newest
+/// K is neither copied nor counted: the conflict count stays exact.
+#[tokio::test]
+async fn merge_conflict_outside_k_is_not_counted() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    sqlx::query(
+        "INSERT INTO pings_main (id, check_seq, n, kind, received_at, method, body) \
+         VALUES (10, ?, 7, 0, 1000, 0, 'old')",
+    )
+    .bind(seq)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for n in [7, 8, 9, 10] {
+        stage(&pool, seq, n).await;
+    }
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 2)
+        .await
+        .unwrap();
+    assert_eq!((stats.moved, stats.conflicts), (2, 0));
+    assert_eq!(ns(&pool, seq).await, vec![9, 10]);
+}
+
+/// The recent-pings read is newest first by ping number, across both tables:
+/// merged pings in `pings_main` and pings still staged in `pings_new`.
+#[tokio::test]
+async fn recent_pings_newest_first_across_both_tables() {
+    let (pool, _d) = test_pool().await;
+    let c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "order",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    let seq: i64 = sqlx::query_scalar("SELECT seq FROM checks WHERE id = ?")
+        .bind(c.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for n in 1..=3 {
+        stage(&pool, seq, n).await;
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    pings::merge_staged(&mut conn, 100).await.unwrap();
+    drop(conn);
+    for n in 4..=5 {
+        stage(&pool, seq, n).await;
+    }
+    let got: Vec<i64> = pings::list_for_check(&pool, c.id, 4)
+        .await
+        .unwrap()
+        .iter()
+        .map(|p| p.n)
+        .collect();
+    assert_eq!(got, vec![5, 4, 3, 2]);
+}
+
+// --- The trimming merge -----------------------------------------------------
+
+/// A new check; returns its `seq`, the key pings use.
+async fn merge_check(pool: &SqlitePool) -> i64 {
+    let c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "m",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(pool, &c).await.unwrap();
+    sqlx::query_scalar("SELECT seq FROM checks WHERE id = ?")
+        .bind(c.id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Stage ping number `n` of a check, the way the writer does (into `pings_new`).
+async fn stage(pool: &SqlitePool, seq: i64, n: i64) {
+    sqlx::query(
+        "INSERT INTO pings_new (check_seq, n, kind, received_at, method, body) \
+         VALUES (?, ?, 0, 1000, 0, '')",
+    )
+    .bind(seq)
+    .bind(n)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The ping numbers a check has, merged or staged, in order.
+async fn ns(pool: &SqlitePool, seq: i64) -> Vec<i64> {
+    sqlx::query_scalar("SELECT n FROM pings WHERE check_seq = ? ORDER BY n")
+        .bind(seq)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn merge_keeps_newest_k_per_check() {
+    let (pool, _d) = test_pool().await;
+    let mut seqs = Vec::new();
+    for _ in 0..3 {
+        let seq = merge_check(&pool).await;
+        for n in 1..=5 {
+            stage(&pool, seq, n).await;
+        }
+        seqs.push(seq);
+    }
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
+    for &seq in &seqs {
+        for n in 6..=7 {
+            stage(&pool, seq, n).await;
+        }
+    }
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 3)
+        .await
+        .unwrap();
+    assert_eq!(stats.moved, 6);
+    for &seq in &seqs {
+        assert_eq!(ns(&pool, seq).await, vec![5, 6, 7]);
+    }
+    assert_eq!(count(&pool, "pings_new").await, 0);
+}
+
+/// Pinged more than K times between merges: only the newest K are copied.
+#[tokio::test]
+async fn merge_hot_check_keeps_newest_k() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    for n in 1..=10 {
+        stage(&pool, seq, n).await;
+    }
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 3)
+        .await
+        .unwrap();
+    assert_eq!(stats.moved, 3);
+    assert_eq!(ns(&pool, seq).await, vec![8, 9, 10]);
+    assert_eq!(count(&pool, "pings_new").await, 0);
+}
+
+/// K changes between merges: each merge keeps the newest K of the current K,
+/// with no number missing inside that window.
+#[tokio::test]
+async fn merge_after_k_change_keeps_newest() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    for n in 1..=6 {
+        stage(&pool, seq, n).await;
+    }
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 5)
+        .await
+        .unwrap();
+    assert_eq!(ns(&pool, seq).await, vec![2, 3, 4, 5, 6]);
+    stage(&pool, seq, 7).await;
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 2)
+        .await
+        .unwrap();
+    assert_eq!(ns(&pool, seq).await, vec![6, 7]);
+    // K raised again: the window 6..=9 is whole (6 and 7 were kept).
+    stage(&pool, seq, 8).await;
+    stage(&pool, seq, 9).await;
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 4)
+        .await
+        .unwrap();
+    assert_eq!(ns(&pool, seq).await, vec![6, 7, 8, 9]);
+}
+
+/// Lowering K trims a check at its next merge only: a check with nothing
+/// staged keeps all its rows.
+#[tokio::test]
+async fn merge_untouched_check_keeps_rows() {
+    let (pool, _d) = test_pool().await;
+    let (a, b) = (merge_check(&pool).await, merge_check(&pool).await);
+    for n in 1..=5 {
+        stage(&pool, a, n).await;
+        stage(&pool, b, n).await;
+    }
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
+    stage(&pool, a, 6).await;
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 2)
+        .await
+        .unwrap();
+    assert_eq!(ns(&pool, a).await, vec![5, 6]);
+    assert_eq!(ns(&pool, b).await, vec![1, 2, 3, 4, 5]);
+}
+
+/// More staged checks than two groups: every group is trimmed and copied.
+#[tokio::test]
+async fn merge_spans_several_groups() {
+    const CHECKS: usize = 2_500;
+    const { assert!(CHECKS > 2 * pings::MERGE_GROUP_CHECKS) };
+    let (pool, _d) = test_pool().await;
+    for _ in 0..CHECKS {
+        merge_check(&pool).await;
+    }
+    let stage_all = |n: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO pings_new (check_seq, n, kind, received_at, method, body) \
+                 SELECT seq, ?, 0, 1000, 0, '' FROM checks ORDER BY seq",
+            )
+            .bind(n)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    stage_all(1).await;
+    stage_all(2).await;
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
+    assert_eq!(count(&pool, "pings_main").await, 2 * CHECKS as i64);
+    stage_all(3).await;
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 1)
+        .await
+        .unwrap();
+    assert_eq!(stats.moved, CHECKS as u64);
+    assert_eq!(count(&pool, "pings_main").await, CHECKS as i64);
+    let not_newest: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings_main WHERE n <> 3")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(not_newest, 0);
+}
+
+/// A check deleted while its pings are staged: the cascade removed them, the
+/// merge succeeds and leaves nothing for it.
+#[tokio::test]
+async fn merge_skips_deleted_check() {
+    let (pool, _d) = test_pool().await;
+    let c = Check::new(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "gone",
+        period_secs(300),
+        Duration::seconds(60),
+        t0(),
+    );
+    checks::insert(&pool, &c).await.unwrap();
+    let gone: i64 = sqlx::query_scalar("SELECT seq FROM checks WHERE id = ?")
+        .bind(c.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let kept = merge_check(&pool).await;
+    for n in 1..=4 {
+        stage(&pool, gone, n).await;
+        stage(&pool, kept, n).await;
+    }
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
+    stage(&pool, gone, 5).await;
+    stage(&pool, kept, 5).await;
+    checks::delete(&pool, c.id).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 3)
+        .await
+        .unwrap();
+    assert!(ns(&pool, gone).await.is_empty());
+    assert_eq!(ns(&pool, kept).await, vec![3, 4, 5]);
+}
+
+/// The `detail` lines of a merge statement's query plan, run on `conn` (the
+/// one that holds `temp.merge_max`).
+async fn merge_plan(conn: &mut sqlx::SqliteConnection, sql: &'static str) -> Vec<String> {
+    let rows: Vec<(i64, i64, i64, String)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .bind(100i64)
+            .bind(1i64)
+            .bind(1000i64)
+            .fetch_all(conn)
+            .await
+            .unwrap();
+    rows.into_iter().map(|r| r.3).collect()
+}
+
+/// Whether a plan reads every row of `table` (named by its alias).
+fn scans(plan: &[String], alias: &str) -> bool {
+    let full = format!("SCAN {alias}");
+    plan.iter()
+        .any(|l| *l == full || l.starts_with(&format!("{full} ")))
+}
+
+/// Both merge statements keep `merge_max` as the outer loop and range-search
+/// the `(check_seq, n)` indexes: no full scan of either ping table.
+#[tokio::test]
+async fn merge_trim_and_insert_use_check_n_index() {
+    let (pool, _d) = test_pool().await;
+    // The temp table belongs to one connection, so plan on that connection.
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query(pings::MERGE_MAX_SQL)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let trim = merge_plan(&mut conn, pings::MERGE_TRIM_SQL).await;
+    assert!(
+        trim.iter().any(|l| l.contains("pings_main_check_n")),
+        "{trim:?}"
+    );
+    assert!(
+        !scans(&trim, "m") && !scans(&trim, "pings_main"),
+        "{trim:?}"
+    );
+    // The INSERT reads pings_new; pings_main is only probed by ON CONFLICT
+    // through its unique (check_seq, n) index, which the plan does not list.
+    let insert = merge_plan(&mut conn, pings::MERGE_INSERT_SQL).await;
+    assert!(
+        insert.iter().any(|l| l.contains("pings_new_check_n")),
+        "{insert:?}"
+    );
+    assert!(
+        !scans(&insert, "p") && !scans(&insert, "pings_new"),
+        "{insert:?}"
+    );
+    // Rows already come in (check_seq, n, id) order: no sort step.
+    assert!(
+        !insert.iter().any(|l| l.contains("TEMP B-TREE")),
+        "{insert:?}"
+    );
+}
+
+#[test]
+fn pending_migrations_counts_unapplied() {
+    // Count the files instead of hard-coding, so adding a migration
+    // does not break this test.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let files = std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "sql")
+        })
+        .count();
+    assert_eq!(pending_migrations(&[]), files);
+    assert_eq!(pending_migrations(&[1]), files - 1);
+}
+
+/// Why the merge takes the write lock up front. In WAL mode a deferred
+/// transaction that read first and writes later cannot wait for the lock: if
+/// another connection committed in between, its snapshot is stale and the
+/// write fails at once with SQLITE_BUSY_SNAPSHOT (517); `busy_timeout` does not
+/// apply. This pins that SQLite behaviour, the cause of merge failures seen
+/// under load while retention committed.
+#[tokio::test]
+async fn deferred_read_then_write_fails_after_another_commit() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    let mut a = pool.acquire().await.unwrap();
+    let mut b = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *a).await.unwrap();
+    let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings_new")
+        .fetch_one(&mut *a)
+        .await
+        .unwrap();
+    stage_on(&mut b, seq, 1).await;
+    let err = sqlx::query("DELETE FROM pings_main")
+        .execute(&mut *a)
+        .await
+        .unwrap_err();
+    let code = err.as_database_error().and_then(|e| e.code()).unwrap();
+    assert_eq!(code, "517", "{err}");
+    sqlx::query("ROLLBACK").execute(&mut *a).await.unwrap();
+}
+
+/// Stage ping `n` on a given connection (autocommit).
+async fn stage_on(conn: &mut sqlx::SqliteConnection, seq: i64, n: i64) {
+    sqlx::query(
+        "INSERT INTO pings_new (check_seq, n, kind, received_at, method, body) \
+         VALUES (?, ?, 0, 1000, 0, '')",
+    )
+    .bind(seq)
+    .bind(n)
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+/// A merge started while another connection holds the write lock waits for it
+/// (`busy_timeout`) instead of failing, and then merges everything.
+#[tokio::test]
+async fn merge_waits_for_another_writer() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    for n in 1..=3 {
+        stage(&pool, seq, n).await;
+    }
+    let mut other = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    stage_on(&mut other, seq, 4).await;
+    let merge = tokio::spawn({
+        let pool = pool.clone();
+        async move { pings::merge_staged(&mut pool.acquire().await.unwrap(), 100).await }
+    });
+    // Let the merge start and run into the held lock, then release it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    if merge.is_finished() {
+        panic!("the merge did not wait: {:?}", merge.await.unwrap());
+    }
+    sqlx::query("COMMIT").execute(&mut *other).await.unwrap();
+    let stats = merge.await.unwrap().expect("merge waits, then succeeds");
+    assert_eq!(stats.moved, 4);
+    assert_eq!(ns(&pool, seq).await, vec![1, 2, 3, 4]);
+    assert_eq!(count(&pool, "pings_new").await, 0);
 }

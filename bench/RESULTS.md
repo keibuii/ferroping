@@ -619,3 +619,806 @@ Reproduce (a bigbody run writes a ~2.5 GB database):
 bench/ringbench/run.sh                                    # all strategies x workloads, 90 s each
 STRATEGIES="logical compact" MERGE_GROUP=1000 DURATION=60 bench/ringbench/run.sh
 ```
+
+## 2026-12-04: ping storage 0002 before/after, with flips under load
+
+Spec `docs/superpowers/specs/2026-12-04-ping-storage-0002-design.md` §7. Branch
+`feat/ping-storage-0002` at `3d459057cc734b6bed8dfc2b736c88af76466761` against `main` at
+`1ffff11e2dfc8be365676171bf0008a1fc16b3c6` with the flip-delay metric (`36235fd`)
+cherry-picked onto it in a throwaway worktree (`e0aae750a116e4d5a23b3822a282b8e979e12def`,
+never merged). Both built from their own `Dockerfile`, which use the same build image
+(`rust:1.100.1-alpine3.22@sha256:419cec9d…`); the only difference between the two
+Dockerfiles is the `HEALTHCHECK --start-period`. Same host and layout as the sections
+above (Colima VM, 2 CPUs, ferroping pinned to CPU 0). Host load (1 min) 1.8–3.1.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| main + `36235fd` (`ferroping-bench:baseline-main`) | `sha256:5a8b223e7891843cc38d93f79dc2187b106dae7a689f20ef6d453f70fe507397` |
+| branch (`ferroping-bench:branch-0002`) | `sha256:82221c00fa3cc083539dbe6eac1c37ae2e8691d92084403f1eb459ce55fc0e13` |
+| loadgen, both sides (`ferroping-loadgen:bench-0002`) | `sha256:06001c863118bf309dc83fded474f2f4b648b135a5da4ccbea4f2e7f4ba0dac8` |
+
+**New in the bench (committed with this section).** `loadgen run --flip-checks F`:
+requests that land on one of the first F ids alternate `/ping/{key}/fail` and
+`/ping/{key}` (one toggle per check, shared by all workers), so each of them flips the
+check. `bench/run.sh` passes `FLIP_CHECKS` to the measured runs (not the prefill), prints
+`ferroping_flip_commit_delay_max_seconds`, `ferroping_ping_number_conflicts_total` and the
+fail-ping count when present, lists the database files after the final graceful stop
+(`bench/out/db-size.txt`), and takes `FP_IMAGE`, `LOADGEN_IMAGE` and `VOLUME`, so two
+builds can be measured from one checkout. The run.sh and loadgen used for every run below
+are the committed ones (uncommitted at run time, as `meta.txt` shows). Every run started
+from a fresh volume.
+
+**Flip latency** is `ferroping_flip_commit_delay_max_seconds`: the longest time since
+start from a flip's own time to the commit that stored it. It includes the time the flip
+sat in the writer queue behind other events, so under overload it mostly measures the
+queue's backlog. There is no p99: the metric is a maximum only.
+
+### Retention under load, with flips
+
+`PREFILL=1 DURATION=600 RETENTION_INTERVAL=60 CHECKS=10000 SAMPLE_SECS=2 FLIP_CHECKS=100`,
+one run each.
+
+| | req/s | 2xx/s | **saved/s (600 s)** | p99 | load RSS | flip delay max | DB after stop |
+|---|---|---|---|---|---|---|---|
+| main | 46 935 | 12 317 | **12 158** | 4.55 ms | 151 MiB | **28.04 s** | **224 264 192 B** |
+| branch | 48 657 | 31 868 | **31 701** (2.6×, inflated: see below) | 3.82 ms | 90 MiB | **8.22 s** | **79 446 016 B** |
+
+Saved/s in non-overlapping 20 s windows, from the 2 s samples. Each window runs from one
+sample to the first sample at least 19.5 s later; the first and last sample of the run
+are dropped:
+
+| | median | min (% of median) | windows below 70% of median |
+|---|---|---|---|
+| main | 10 665 | 3 966 (37%) | 7 of 29: +0, +20, +40, +61, +121, +363, +483 s |
+| branch | 32 338 | 24 602 (**76%**) | **none** |
+
+- main: `4.4k 4.5k 4.0k 4.7k 12.6k 13.4k 6.2k 10.7k 13.4k 9.9k 10.4k 8.7k 10.7k 12.4k 9.9k 17.4k 28.6k 8.7k 5.7k 7.7k 16.6k 16.6k 23.6k 12.7k 5.7k 9.4k 17.4k 11.7k 34.3k`.
+  Nine retention passes deleted 0.58–1.53 M pings each; 111 of 297 2 s intervals saved
+  under 5 000/s. 155 "slow statement" warnings.
+- branch: `33.6k 33.8k 32.0k 33.3k 33.1k 30.6k 32.3k 32.1k 32.8k 24.6k 32.1k 29.3k 31.8k 32.1k 28.8k 32.4k 31.8k 30.6k 32.6k 32.8k 29.6k 32.8k 33.1k 30.1k 32.6k 32.3k 30.6k 32.3k 32.6k`.
+  Retention deletes only flips now (up to 17k per pass, from the flipping checks).
+  3 of 297 2 s intervals saved nothing. `ferroping_ping_number_conflicts_total` 0.
+
+**Confounders.** The prefill runs 30 s rounds until the DB holds 120 pings per check:
+main needed two rounds (2 309 661 pings saved, ~230 per check), the branch one
+(1 270 495, ~127 per check), 1.8× more. Main's retention passes therefore had more to
+delete, which weighs on its whole run, not only its first minute. **The 2.6× saved/s is
+inflated by this and is not the speed-up of the design.** The rerun below had an equal
+prefill by chance (two rounds on both sides) and gives 2.5×. The windows target does not
+depend on main's run: it compares the branch with its own median. The DB size is a
+high-water mark: SQLite files never shrink, so the size after stop also counts the
+freelist and the extra prefill main wrote. See the verdict table, and the live-data
+numbers in the rerun below.
+
+**Merge failures on the branch (not on main).** The branch logged 20 `merging staged
+pings failed; will retry` warnings, `database is locked` (18 × code 5 `SQLITE_BUSY`,
+2 × code 517 `SQLITE_BUSY_SNAPSHOT`), in bursts of 1–5 around each 60 s retention pass.
+No write batch failed (`ferroping_writer_errors_total` 0) and the next merge retried, so
+nothing was lost, but `ferroping_merge_failing` was 1 for those seconds. The likely cause,
+not verified: `merge_staged` opens a deferred transaction, reads the main database (the
+conflict count) and then writes to it. If retention holds the write lock or has committed
+since that read, SQLite returns `SQLITE_BUSY` at the upgrade at once, without the busy
+timeout. `BEGIN IMMEDIATE` for the merge would avoid that. *Fixed in `fa08c97`; no merge failure
+in the rerun below.*
+
+### 2026-12-04, later: branch rerun after the merge lock fix
+
+Branch at `fa08c97679c64db06f92d46b74872ca2e54fac2e` (the merge transaction starts with
+`BEGIN IMMEDIATE`), ferroping
+`sha256:355e3b6343af321e7ed644609ec1d8d0cbcbe39c32bdad795d280061202e6aeb`, loadgen
+`sha256:ec26e8cfe3d7b62ca8a64d09c6e0ebc436b1ee4aaf782eb88e422730bdae1ba0` (the same code
+plus a comment). Same command, fresh volume, one run, host load 3.0–4.1. `run.sh` now also
+prints `ferroping_merge_errors_total`.
+
+This time the prefill also took two rounds and saved 2 282 561 pings (~228 per check),
+close to main's 2 309 661 (~231). **So this run, not the first branch run, is the
+fair comparison with main's retention run.**
+
+| | main (above) | branch, first run | **branch after fix** |
+|---|---|---|---|
+| prefill pings saved | 2 309 661 | 1 270 495 | **2 282 561** |
+| saved/s (600 s) | 12 158 | 31 701 | **30 459** (2.5× main, equal prefill) |
+| 20 s windows: min / median | 3 966 / 10 665 (37%) | 24 602 / 32 338 (76%) | **22 592 / 30 815 (73%)**, none below 70% |
+| 2 s intervals with 0 saved | 5 | 3 | **0** (none below 5 000/s) |
+| merge warnings / `ferroping_merge_errors_total` | n/a | 20 / not printed | **0 / 0** (so `ferroping_merge_failing` never set) |
+| flip delay max | 28.04 s | 8.22 s | 5.87 s |
+| p99 | 4.55 ms | 3.82 ms | 4.12 ms |
+| DB file after stop | 224 264 192 B | 79 446 016 B | **67 551 232 B** |
+| live data, (page_count − freelist_count) × page_size | not available | not available | **61 046 784 B** (4 123 pages, 397 free, 16 KiB) |
+| pings stored | not available | not available | **1 000 000** (exactly 100 per check, all in `pings_main`) |
+
+Main's live size is not available: its volume was removed after the run, and getting it
+needs a full rerun. With an equal prefill the branch's file is 30% of main's, so the
+size target is met on a fair basis for the file size. It is not met on a fair basis for
+live data, which was not measured on main.
+
+**One retention error after the fix.** No merge failed, but one retention pass
+failed: `retention failed`, `database is locked` (code 5, at +12 min). With the merge now
+taking the write lock at its start, a retention transaction can lose the same race. The
+next pass (60 s later) succeeded. Retention now only trims flips and the outbox, so
+nothing was lost, but it is logged at ERROR. Not investigated further. *Addressed in
+`4d0137e` (not benchmarked): a pass opened one write transaction per 200 pinged checks,
+because it keyed "changed" on the ping count; it now visits only checks with a new flip,
+and the outbox cleanup runs even when the flip trim fails.*
+
+### Paced 20 000/s, 100 000 checks, with flips
+
+`RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2`, 30 s, ten runs each, interleaved, in this
+order by run number: main 1, branch 1, main 2, branch 2, main 3, branch 3, branch 4,
+main 4, main 5, branch 5, branch 6, main 6, main 7, branch 7, branch 8, main 8, main 9,
+branch 9, branch 10, main 10. Runs 3–10 were added after the first two pairs disagreed
+(main 14 989 / 18 771, branch 14 758 / 14 743).
+
+| Run | main saved/s | main flip max | branch saved/s | branch flip max |
+|---|---|---|---|---|
+| 1 | 14 989 | 9.603 s | 14 758 | 9.376 s |
+| 2 | 18 771 (no 503) | 5.002 s | 14 743 | 9.611 s |
+| 3 | 16 110 | 8.140 s | 16 516 | 7.104 s |
+| 4 | 15 145 | 9.416 s | 14 630 | 9.546 s |
+| 5 | 19 636 (no 503) | 3.994 s | 14 696 | 9.497 s |
+| 6 | 15 286 | 9.539 s | 18 446 (no 503) | 4.327 s |
+| 7 | 17 463 | 6.606 s | 14 625 | 9.622 s |
+| 8 | 15 581 | 9.043 s | 15 454 | 8.949 s |
+| 9 | 15 273 | 9.303 s | 14 769 | 9.607 s |
+| 10 | 14 169 | 9.659 s | 17 085 | 6.232 s |
+| **mean** | **16 242** | 8.03 s | **15 572 (95.9%)** | 8.39 s |
+| **median** | **15 434** | 9.17 s | **14 764 (95.7%)** | 9.44 s |
+| **max** | | **9.659 s** | | **9.622 s** |
+
+p99 2.89–3.70 ms (main) and 2.91–3.16 ms (branch); CPU 88–95% on both.
+
+**The runs are bimodal, on both sides.** The first ping of each of the 100 000 new checks
+flips it `new → up`, and a flip forces a commit with `synchronous = FULL`. For the first
+~10–14 s the writer saves only ~7 400/s, the queue fills and ferroping answers 503s; then
+it saves 20–25k/s. In some runs the flip phase ends after ~4 s and nothing is rejected
+(main runs 2 and 5, branch run 6), and those runs dominate the spread. The flip-delay
+maximum follows the same split (~4–5 s in a fast run, ~9.5 s in a slow one): it is the
+queue wait of the flip phase, not merge time. The 100 `FLIP_CHECKS` add only 200–400
+fail pings per run. Outside the flip phase both builds save the same 20–25k/s.
+
+### Against the §7 targets
+
+| Target | Result |
+|---|---|
+| Retention scenario: no 20 s window below 70% of the run's median saved/s (branch) | **Pass**: min 76% in the first run, 73% after the lock fix with an equal prefill (main: 37%, 7 windows below). One retention pass in the rerun failed with `database is locked` (see "One retention error after the fix"); addressed in `4d0137e`, where a pass visits only checks with new flips, not every pinged check. Not rerun |
+| Paced 20 000/s: saved/s within 5% of main | **Pass, narrowly; not distinguishable from main.** 95.9% of the mean, 95.7% of the median. That is within run-to-run noise: single runs spread 14 169–19 636 on main and 14 625–18 446 on the branch, and the result rests on how many runs left the flip phase early |
+| Flip delay max ≤ main + 0.5 s (paced) | **Pass, but not discriminating**: 9.622 s against 9.659 s. The delay is the queue wait of the initial `new → up` flip phase under backlog, the same on both sides; no run measures flip latency while a merge runs |
+| Flip delay max ≤ main + 0.5 s (retention) | **Pass, but not discriminating**: 8.22 s against 28.04 s. Under overload the delay is again mostly queue wait (main's is long because its retention passes stall the writer), not a flip waiting on a merge |
+| DB size at the end of the retention scenario ≤ main | First run: **met in letter only**: the branch's file was not larger (79.4 MB against 224.3 MB), but the runs started from different amounts of data (1.8×). After the fix, with an equal prefill: **pass on file size** (67.6 MB against 224.3 MB; branch live data 61.0 MB, 100 pings per check). Main's live data was not measured |
+
+Spec §7 also asks for flip-latency p99. Only the maximum is measured. A discriminating
+flip-latency test would send flips at a light paced load (so the queue is short) and
+time each one, separating those that land during a merge.
+
+## 2026-12-04: ping storage 0002 system benchmark (branch only)
+
+Branch `feat/ping-storage-0002` at `37086288a2fdc0839a3ff54b702584e0618de518`. First
+measurement of `2f4bc40` (migration numbers pings in a narrow temp table), `4d0137e`
+(retention visits only checks with new flips) and `3708628` (recent pings read by
+`ORDER BY n DESC`, no sort). **Only the branch was run.** Every "main" number below is
+copied from the sections above (earlier runs, other host load): a cross-session
+comparison, low confidence.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| ferroping, built from HEAD (`fp0002sys:head`) | `sha256:a4135dbc505bdc087f676d32805ee21273852987a7f18126e48e644ade5584bd` |
+| loadgen, with the additions below (`fp0002sys-loadgen:bench`) | `sha256:706ae8d965f19e798aa9763f0bd98defbe054a255bb28e88ba0549863fb288f1` |
+
+Same host and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping pinned to
+CPU 0 with `--cpus=1 --memory=1g`, the load generators on CPU 1. Host load (1 min) at
+the start of each run: paced 3.0, 3.7, 4.8; retention 4.1; flips 3.2; reads 1.5 and
+2.5 (the earlier paced runs had 1.8–3.1). Every run used `FP_IMAGE`, `LOADGEN_IMAGE` and
+`VOLUME=fp0002sys-data`, and started from a fresh volume.
+
+**New in the bench (committed with this section).**
+- `loadgen run --body-bytes B` (`BODY_BYTES` in `run.sh`): pings are POSTs with a B-byte
+  body, in the prefill and the measured runs.
+- `loadgen flips` (`FLIP_WATCH=1`, `FLIP_INTERVAL_MS`): creates 5 checks of its own and
+  flips one of them (`/fail`, then a success ping, ...) at random gaps of 0.5–1.5 × the
+  interval. Each flip is timed from sending its ping until
+  `GET /api/v1/checks/{id}/flips?limit=1` shows a new flip, polled every 5 ms. A flip
+  row is only readable once committed, so this is ping-to-committed-and-visible,
+  including the ping's HTTP round trip and up to 5 ms of polling.
+- `loadgen reads` (`READS=C`, `READ_LIMIT`): C connections send
+  `GET /api/v1/checks/{id}/pings?limit=L` back to back on random checks (ids from the
+  paged `GET /api/v1/checks`), with the API key. The API caps `limit` at 100.
+- `KEPT` sets `pings_kept_per_check` for the prefill and the measured runs.
+- `bench/migrate.sh` with `bench/migration/build_v01.sql`: the migration measurement of
+  step 5, below.
+
+### Paced 20 000/s, 100 000 checks, with flips
+
+`RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain`, 30 s, 3 runs.
+
+| Run | saved/s | 503s | p99 | flip delay max |
+|---|---|---|---|---|
+| 1 | 14 198 | 88 912 | 3.15 ms | 9.556 s |
+| 2 | 11 727 | 155 821 | 4.09 ms | 12.920 s |
+| 3 | 11 794 | 154 784 | 3.55 ms | 12.224 s |
+| **mean** | **12 573** | | | |
+| **median** | **11 794** | | | **max 12.920 s** |
+
+| | mean | median | flip delay max |
+|---|---|---|---|
+| this run (3 runs) | 12 573 | 11 794 | 12.920 s |
+| branch at `3d45905`, recorded above (10 runs) | 15 572 | 14 764 | 9.622 s |
+| main, recorded above (10 runs) | 16 242 | 15 434 | 9.659 s |
+| this run / main | 77% | 76% | +3.26 s |
+
+CPU 93–94%, load RSS 129–137 MiB, 264–364 fail pings per run, no write or merge error.
+**All three runs were slow-mode runs** of the bimodal pattern described above: per 2 s
+interval the writer saved 3–7.5k/s for the first 16–18 s (the `new → up` flip phase of
+the 100 000 new checks, each flip a `synchronous = FULL` commit) and 15–22k/s after. In
+the earlier sessions the flip phase lasted 10–14 s in slow runs and ~4 s in fast runs.
+The longer flip phase explains both the lower saved/s and the longer flip delay (the
+queue wait of that phase). Whether it comes from the host (load 3.0–4.8 against
+1.8–3.1 before) or from the code since `3d45905` is not separated: with three runs, no
+fast run and no main run in this session, this result does not show a regression or
+rule one out.
+
+Run 1 per 2 s interval: `0 2947 7463 7463 4950 9950 7426 7463 19802 17413 19802 19802 19900 22277 19900 19802`.
+
+### Retention under load, with flips
+
+`PREFILL=1 DURATION=600 RETENTION_INTERVAL=60 CHECKS=10000 SAMPLE_SECS=2 FLIP_CHECKS=100 bench/run.sh plain`,
+one run. Prefill: two rounds, 2 277 026 pings saved (~228 per check; the fair rerun
+above had 2 282 561, main 2 309 661).
+
+| | main (recorded) | branch after the lock fix (recorded) | **this run** |
+|---|---|---|---|
+| saved/s (600 s) | 12 158 | 30 459 | **31 216** |
+| 20 s windows: min / median | 3 966 / 10 665 (37%) | 22 592 / 30 815 (73%) | **28 635 / 31 375 (91%)**, none below 70% |
+| 2 s intervals: min saved/s | 0 | 5 000+ | **24 631** |
+| "database is locked" log lines (merge / retention) | n/a | 0 / 1 | **0 / 0** |
+| `ferroping_merge_errors_total` | n/a | 0 | **0** |
+| flip delay max | 28.04 s | 5.87 s | **3.811 s** |
+| p99 | 4.55 ms | 4.12 ms | 4.11 ms |
+| DB file after stop | 224 264 192 B | 67 551 232 B | **65 519 616 B** |
+| live data, (page_count − freelist_count) × page_size | not measured | 61 046 784 B | **61 030 400 B** (3 999 pages, 274 free, 16 KiB) |
+| pings stored | not measured | 1 000 000 | **1 000 000** (exactly 100 per check, all in `pings_main`) |
+
+Windows (same method as above: non-overlapping 20 s windows from the 2 s samples,
+first and last sample dropped): `32.9k 32.3k 31.6k 30.6k 29.9k 28.6k 29.9k 29.1k 31.8k 32.3k 30.4k 31.1k 30.8k 32.1k 29.8k 32.3k 30.6k 31.6k 32.1k 32.6k 31.1k 31.6k 31.6k 30.1k 31.4k 32.1k 31.1k 32.4k 30.6k`.
+
+Retention: 11 passes. The first after the start visited all 10 000 checks; every later
+pass visited only the 100 flipping checks (as `4d0137e` intends) and deleted 7–16k
+flips. No pass failed. The log has 6 `slow statement` warnings, all the per-check flip
+`DELETE` of retention (70 rows each) taking 1.43–2.43 s: most likely the busy wait for
+the write lock while a merge holds it; it no longer fails. Load RSS 96 MiB.
+
+### Flip latency under light load (new)
+
+`PREFILL=1 CHECKS=10000 RATE=10000 DURATION=305 SAMPLE_SECS=2 FLIP_WATCH=1 FLIP_INTERVAL_MS=1000 bench/run.sh plain`.
+Background: 10 000 pings/s on 10 000 prefilled checks (1 288 034 pings, so every merge
+trims), half the paced rate: all 10 001/s saved, no 503, server CPU 42%, ping p99
+3.53 ms. The writer merges every 10 batches, about every 1.5 s at this rate.
+
+| timed flips | not visible in 30 s | min | p50 | p90 | **p99** | **max** |
+|---|---|---|---|---|---|---|
+| 287 | 0 | 8.3 ms | 31.6 ms | 58.3 ms | **250.8 ms** | **282.8 ms** |
+
+252 of 287 flips were visible within 50 ms, 35 took longer, 6 over 200 ms: those landed
+while a merge held the write lock. The server's own `ferroping_flip_commit_delay_max_seconds`
+(flip time to commit, no HTTP or polling) agrees: 0.279 s. The measured maximum is well
+below the ~0.9 s full-load merge the spec names. There is no main number for this
+measurement.
+
+### Read path: `GET /api/v1/checks/{id}/pings?limit=100` (new)
+
+4 reader connections, back to back, random checks, beside 5 000 pings/s with 200-byte
+bodies; 60 s of reads. Every answer held 100 pings (36 901 bytes).
+
+```
+PREFILL=1 CHECKS=10000 BODY_BYTES=200 RATE=5000 DURATION=65 READS=4 SAMPLE_SECS=2 bench/run.sh plain
+PREFILL=1 PREFILL_PINGS=10000 KEPT=10000 CHECKS=200 BODY_BYTES=200 RATE=5000 DURATION=65 READS=4 SAMPLE_SECS=2 bench/run.sh plain
+```
+
+| K (`pings_kept_per_check`) | checks | pings saved in prefill | DB after stop | **reads/s** | **p50** | **p99** | p99.9 | ping p99 | pings saved/s |
+|---|---|---|---|---|---|---|---|---|---|
+| 100 | 10 000 | 1 736 921 | 311 771 136 B | **803** | **4.54 ms** | **12.41 ms** | 17.35 ms | 5.82 ms | 5 001 (all) |
+| 10 000 | 200 | 2 486 727 | 571 949 056 B | **2 010** | **1.71 ms** | **5.88 ms** | 8.81 ms | 4.32 ms | 5 001 (all) |
+
+Server CPU 100% in both (the readers are not paced), and the ping load still saved
+everything. The read cost does not grow with K: the K=10 000 history is 100× deeper per
+check, yet reads were faster. The plan reads the newest rows from the `(check_seq, n)`
+indexes and stops after 100 (no sort, `3708628`). The K=100 case is slower because its
+reads touch 10 000 checks whose rows are spread over a 312 MB file (more cold pages per
+read), while 200 checks' newest rows sit in a few hot pages. These are two shapes, not
+a K sweep with everything else equal.
+
+### Migration 0002 in Docker (new)
+
+`bench/migrate.sh` (it builds the database and runs the steps below). The run recorded
+here used the same steps from a scratch script before they were moved into
+`bench/migrate.sh`. The committed script was then run once more end to end, on an
+image rebuilt from the same commit (`sha256:093118c5…`): migration 11 497 ms, `VmHWM`
+160 636 kB, cgroup at its limit with oom 0, volume peak 2 348 992 kB, healthy at ~17 s,
+ping 200, 100 migrated pings read back.
+
+- Database: `bench/migration/build_v01.sql` builds a 0001-schema file of
+  1 207 173 120 B with sqlite3 on the host (16 KiB pages, WAL): 10 000 checks with
+  UUID ids and ping keys, 2 000 000 pings with 500-character bodies (1 990 000 in
+  `pings_main`, 10 000 staged in `pings_new`), and the `_sqlx_migrations` row for 0001
+  (checksum = SHA-384 of `migrations/0001_init.sql`), so only 0002 is pending.
+- Copied into a fresh volume; the branch image started on it with `--cpus=1
+  --memory=1g`, the image's own `HEALTHCHECK --start-period=10m --interval=30s`.
+
+| | result |
+|---|---|
+| migration time (`database migrations done`, `elapsed_ms`) | **11 759 ms** (the 0002 statement alone 8.9 s; 6 000 011 rows affected) |
+| peak process memory (`VmHWM`) | **157 MiB** (160 740 kB) |
+| container cgroup `memory.peak` | 1 GiB, the limit: page cache of the 2.3 GB file. `memory.events`: max 23 160, **oom 0, oom_kill 0**; anon 58 MiB after |
+| peak disk of the volume (2 s samples) | **2 348 992 kB**: DB file 2 337 652 736 B + WAL 67 108 864 B. The file grew from 1.21 GB to 2.34 GB (1.94×) and keeps that size |
+| health | `starting` (2 failed probes, "connection refused", while migrating) → **`healthy` at ~15 s; never `unhealthy`** |
+| afterwards | ping `200 OK`; `GET .../pings` returned the new ping and the migrated ones (body, method, address, millisecond time); `n_pings` 201; `ferroping_checks_unreadable` 0, writer and merge errors 0 |
+
+The container memory figure is not the program's: the cgroup charges the kernel's file
+cache to the container, which filled to the limit and was reclaimed without any OOM.
+
+### Against the §7 targets
+
+| Target | Result |
+|---|---|
+| Retention scenario: no 20 s window below 70% of the run's median saved/s | **Pass (absolute)**: min 91% of median, none below 70% |
+| No "database is locked" in the retention scenario (merge and retention) | **Pass (absolute)**: 0 log lines, `ferroping_merge_errors_total` 0, no failed retention pass |
+| Paced 20 000/s: saved/s within 5% of main | **Fail vs recorded main numbers (cross-session, low confidence)**: 77% of main's mean, 76% of its median; also 80% of the branch's own earlier mean. All three runs were in the slow mode of the bimodal flip phase, with higher host load. Needs an interleaved main/branch rerun in one session before it can be called a regression |
+| Flip latency: p99 and max reported; max ≤ main + 0.5 s | Light load: **p99 250.8 ms, max 282.8 ms (absolute: bounded, below the ~0.9 s merge)**. Paced: max 12.920 s, **fail vs recorded main numbers (cross-session, low confidence)** (main 9.659 s + 0.5 s); it is the queue wait of the longer flip phase above, not merge time. Retention: 3.811 s against main's 28.04 s, **pass vs recorded main numbers (cross-session, low confidence)** |
+| DB size at the end of the retention scenario ≤ main | **Pass vs recorded main numbers (cross-session, low confidence)**: 65.5 MB file against main's 224.3 MB, with an equal prefill; live data 61.0 MB, 100 pings per check |
+| Read path (not in §7) | K=100: p99 12.4 ms at 803 reads/s; K=10 000: p99 5.9 ms at 2 010 reads/s. No growth with K |
+| Upgrade cost (not in §7; spec 6.7) | 1.2 GB / 2M pings migrate in 11.8 s, 157 MiB peak RSS, 1.94× disk; never unhealthy |
+
+## 2026-12-04: interleaved paced runs, main vs ping storage 0002
+
+Is the branch's paced saved/s really lower than main's? The branch-only session above
+measured 77% of main, but across sessions. This time main and the branch ran in one
+session, interleaved, and a short bisection followed.
+
+**Setup.** Branch `feat/ping-storage-0002` at `1749837` (`run.sh` and loadgen from this
+commit for every run). Main baseline built as before: `main` (`1ffff11`) with `36235fd`
+cherry-picked in a throwaway worktree (`7cd2daa`, same tree as the earlier `e0aae75`,
+other commit date). Each image was built from its own checkout's `Dockerfile`. Same host
+and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping on CPU 0 with
+`--cpus=1 --memory=1g`, the loadgen on CPU 1. Each run was one invocation of
+`RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain` (100 000 checks, 30 s),
+with `FP_IMAGE`, `LOADGEN_IMAGE` and its own fresh volume. Host load (1 min) was read at
+the start of each run.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| main + `36235fd` | `sha256:3a8e46402a2fbec738dadc979075dab73ef87853bb237b8bb0c921c0c6e73592` |
+| branch HEAD `1749837` | `sha256:95bdf197e1fb0b799549a33dc50621a7e7e4e3fad18c8034d85f61b155cdb86c` |
+| `bbf8e05` (before the merge lock fix) | `sha256:18aa5ca490b3e2f80a15ddc972dbaef9ddcc6e711f8443b47c5a3ed715b478b0` |
+| `fa08c97` (merge `BEGIN IMMEDIATE`) | `sha256:ac2a308c3c98591a6512e48f53e8ffa75aacbbc230a7a3afc178a333169c5d91` |
+| loadgen (all runs) | `sha256:a4d3ea509df584b423f2e8a156d931c7c28c1805c77ac04513c7e5cb014e89e9` |
+
+**Mode.** The flip phase is the time from the first 2 s interval that saved over
+1 000/s to the first interval that saved at least 15 000/s: the `new → up` flips of the
+100 000 new checks, each committed with `synchronous = FULL`, at 5–7.5k/s. The runs fall
+into three phase lengths:
+- **fast**: ~8 s, no 503;
+- **mid**: 10–12 s, some 503s;
+- **slow**: 14 s or more, 60–115k 503s.
+
+The earlier section's "fast" (no 503) corresponds to fast here plus one 10 s mid run.
+
+### Main against the branch, ABBA
+
+The run order was main, branch, branch, main, main, branch, branch, main, main, branch.
+
+| Run | side | host load | saved/s | 2xx/s | p99 | 503s | flip delay max | flip phase | mode |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | main | 2.07 | 14 625 | 16 906 | 3.22 ms | 92 864 | 9.891 s | 14 s | slow |
+| 2 | branch | 2.69 | 14 925 | 17 251 | 2.99 ms | 82 512 | 9.345 s | 14 s | slow |
+| 3 | branch | 1.98 | 16 256 | 18 470 | 3.06 ms | 45 952 | 7.545 s | 12 s | mid |
+| 4 | main | 2.09 | 19 454 | 20 002 | 3.13 ms | 0 | 4.096 s | 8 s | fast |
+| 5 | main | 2.24 | 16 100 | 17 967 | 3.13 ms | 61 056 | 8.301 s | 12 s | mid |
+| 6 | branch | 1.82 | 15 796 | 17 876 | 3.41 ms | 63 768 | 8.379 s | 14 s | slow |
+| 7 | branch | 3.78 | 14 149 | 16 218 | 3.57 ms | 113 496 | 10.753 s | **16 s** | slow |
+| 8 | main | 2.67 | 15 313 | 17 143 | 2.96 ms | 85 760 | 9.537 s | 14 s | slow |
+| 9 | main | 2.49 | 18 093 | 19 596 | 2.98 ms | 12 169 | 5.859 s | 10 s | mid |
+| 10 | branch | 2.75 | 15 046 | 17 333 | 2.88 ms | 80 088 | 9.226 s | 14 s | slow |
+
+CPU 89–92%, 264–396 fail pings per run. In every run: write errors 0, merge errors 0,
+`ferroping_ping_number_conflicts_total` 0 (branch).
+
+| | main | branch | branch / main |
+|---|---|---|---|
+| mean | 16 717 | 15 234 | **91.1%** |
+| median | 16 100 | 15 046 | **93.5%** |
+| modes (fast / mid / slow) | 1 / 2 / 2 | 0 / 1 / 4 | |
+| slow mode only, mean | 14 969 (2 runs) | 14 979 (4 runs) | **100.1%** |
+| mid mode only, mean | 17 096 (2 runs) | 16 256 (1 run) | 95.1% |
+| flip delay max | 9.891 s | 10.753 s | +0.86 s |
+
+Within a mode the two builds save the same. After the flip phase both save
+20–25k/s, as before. The whole gap comes from the mode mix: main had a fast run and two
+mid runs, the branch one mid run, and the branch also had a 16 s flip phase. The
+branch's median is below 95% of main's, so the bisection below was run.
+
+### Bisection: `bbf8e05`, `fa08c97`, HEAD
+
+Nine runs, interleaved in the order `bbf8e05`, `fa08c97`, HEAD, HEAD, `fa08c97`,
+`bbf8e05`, `fa08c97`, `bbf8e05`, HEAD (runs 11–19). Same command, image and volume rules.
+
+| Run | build | host load | saved/s | p99 | 503s | flip delay max | flip phase | mode |
+|---|---|---|---|---|---|---|---|---|
+| 11 | `bbf8e05` | 2.34 | 16 271 | 2.77 ms | 74 368 | 8.967 s | 14 s | slow |
+| 12 | `fa08c97` | 1.96 | 16 431 | 2.90 ms | 59 248 | 8.032 s | 12 s | mid |
+| 13 | HEAD | 1.98 | 15 262 | 3.26 ms | 90 888 | 9.793 s | 14 s | slow |
+| 14 | HEAD | 2.13 | 17 157 | 2.91 ms | 37 016 | 7.053 s | 12 s | mid |
+| 15 | `fa08c97` | 2.18 | 15 736 | 2.88 ms | 77 976 | 9.116 s | 14 s | slow |
+| 16 | `bbf8e05` | 2.00 | 17 245 | 3.02 ms | 33 632 | 6.901 s | 12 s | mid |
+| 17 | `fa08c97` | 1.93 | 16 108 | 3.06 ms | 52 352 | 7.866 s | 12 s | mid |
+| 18 | `bbf8e05` | 1.98 | 15 038 | 3.06 ms | 78 808 | 9.111 s | 14 s | slow |
+| 19 | HEAD | 2.26 | 13 031 | 3.29 ms | 115 184 | 9.498 s | **16 s** | slow |
+
+| build | mean | median | modes (mid / slow) | slow-mode mean |
+|---|---|---|---|---|
+| `bbf8e05` | 16 185 | 16 271 | 1 / 2 | 15 654 |
+| `fa08c97` | 16 092 (99.4% of `bbf8e05`) | 16 108 | 2 / 1 | 15 736 |
+| HEAD | 15 150 (94.1% of `fa08c97`) | 15 262 | 1 / 2 | 14 146 |
+
+**`fa08c97` does not cause the drop.** The first build with lower saved/s is HEAD, so
+the drop, if it is real, comes after `fa08c97`. Of the commits after it, `2f4bc40`
+only changes the migration SQL (it runs once, on an empty database, before the load)
+and `3708628` only changes the read query, which the paced run never calls. That
+leaves **`4d0137e`** (retention visits only checks with new flips) as the only
+candidate by elimination. Its hot-path change is one `Relaxed` `fetch_add` per status
+change in `transition()`, which is too small to add seconds. Retention's first pass
+(it visits every check) runs at start, before the load. So no mechanism is known,
+and this attribution is weak.
+
+Over all 19 runs, the eight HEAD runs (mean 15 203, median 15 154) are against the
+eleven runs of main, `bbf8e05` and `fa08c97` (mean 16 401): 92.7%. A Mann-Whitney test
+gives p ≈ 0.08 two-sided, which is suggestive, not significant. The one pattern that
+separates the builds is the **16 s flip phase**. It appeared in 2 of 8 HEAD runs here
+(runs 7 and 19, the two lowest saved/s of the session) and in all 3 runs of the
+`3708628` session (16–18 s). It never appeared in the 31 runs of main, `3d45905`,
+`bbf8e05` and `fa08c97` across both sessions, whose phases were all 14 s or less.
+Host load does not explain it alone: run 7 had the session's highest load (3.78), but
+run 19 had 2.26. HEAD runs with a 14 s phase saved as much as main's (15 257 against
+14 969).
+
+### Was the 77% host noise?
+
+**Mostly yes.** The 77% (mean 12 573) came from three runs, all with a 16–18 s flip
+phase, under host load 3.0–4.8. In this session, at load 1.8–3.8, HEAD averaged
+15 203 over eight runs. That is 91–93% of main in the same session, not 77%. Main
+itself measured 16 717 here and 16 242 in the first paired session, so main is
+stable. A gap of about 6–9% does remain, carried by the mode mix and by the
+occasional 16 s flip phase seen only on code after `fa08c97`.
+
+### Against §7: paced saved/s within 5% of main
+
+**Not met in this session, and not shown to be a regression.** The branch got 91.1%
+of main's mean and 93.5% of its median, over 5 runs per side. Same mode against same
+mode it is equal (slow 100.1%, mid 95.1% on a single branch run). The previous paired
+session gave 95.9% / 95.7%. Combining both paired sessions (15 main runs, mean 16 400;
+10 branch runs at `3d45905` and 5 at HEAD, mean 15 459) gives 94.3%. The spread
+between runs (13 031–19 454) is 3–4× the gap being judged. Settling it needs either a
+benchmark without the bimodal `new → up` phase (for example, starting the measurement
+after every check has had its first ping), or about 20 runs per side. If the 16 s
+phase is real, the place to look is a build at `4d0137e` against `2f4bc40`.
+
+## 2026-12-04: steady-state paced runs; isolating the flip-phase change
+
+Two follow-ups to the interleaved session above. First, does `4d0137e` (retention visits
+only checks with new flips) make the initial `new → up` phase longer? Second, a paced
+benchmark without that phase, and with it the main against branch comparison again.
+
+**Setup.** Same host and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping on
+CPU 0 with `--cpus=1 --memory=1g`, the loadgen on CPU 1, nothing else running. Each run
+was one invocation of `RATE=20000 FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain`
+(100 000 checks, 30 s), with its own `FP_IMAGE`, a fresh volume and the host's 1-minute
+load read at the start. Every image was built from its own worktree's `Dockerfile`.
+The main baseline is `main` (`1ffff11`) with `36235fd` cherry-picked, as before.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| `2f4bc40` (parent of `4d0137e`) | `sha256:ce954e6ec545d2de869823c9cd2fd912c9c9ece6ab9965b7ecc8507d2c69379f` |
+| `4d0137e` | `sha256:11596f85b2c324582b3f00d94d77ba2e5978de7def7f53b49151aedf673c351c` |
+| main + `36235fd` | `sha256:36460ff449490f0fc31e728e3719c4ca0c003bf95722102a6f6f470151912546` |
+| branch HEAD `907700c` | `sha256:c5400b8a5be4553d37cd00d0e6e75f594a50e225307cf3d467d70ee397e32f54` |
+| loadgen (all runs; this commit's source) | `sha256:15673a540d31ab0d44b32125bfc76e3e2f86f998c73ef9e9eb373a7b9cc6b5a7` |
+
+The loadgen's `run` subcommand is unchanged by this commit (only `warmup` was added), so
+the `WARMUP=0` runs below measure what every earlier paced run measured.
+
+### Does `4d0137e` slow the flip phase? No
+
+**The diff.** On the ping path `4d0137e` adds one thing: `transition()` stamps
+`check.flip_mark = FLIP_MARKS.fetch_add(1, Relaxed) + 1`. That runs once per status change,
+under the check's DashMap shard lock that `apply_ping_then` already holds; it adds no
+lock, no registry pass, no work in the writer or the scheduler. The counter is one
+static cache line. Only the HTTP workers touch it, and with a 1-CPU limit they never run
+in parallel, so the line cannot bounce between cores. `Check` grows by 8 bytes (100 000 ×
+8 B = 0.8 MB more registry memory). Everything else in the commit is in retention. Its
+first pass after a start still visits every check, before and after the commit, and the
+next pass comes after `retention_interval_secs` (300 s), past the end of the run. So
+during a run, retention does the same work on both builds. No mechanism was found.
+
+**A/B, `2f4bc40` (A) against `4d0137e` (B), ABBA ×3 (A B B A A B B A A B B A), twice.**
+In the first set (runs 1–12) the `/metrics` samples were lost. The worktree the script
+ran from sat outside the paths Colima shares with the VM, so the sampler wrote inside
+the VM. For that set the 503 count stands in for the phase: in the 19 runs of the
+previous session, 0 503s meant an 8 s phase, about 50k a 12 s phase, 75–95k a 14 s
+phase, and 113–115k a 16 s phase. The second set (runs 13–24) ran from the main
+checkout with `WARMUP=0`, and has real samples. Flip phase, as above: from the first
+2 s interval that saved over 1 000/s to the first that saved at least 15 000/s.
+
+| Run | build | host load | saved/s | p99 | 503s | flip delay max | flip phase | mode |
+|---|---|---|---|---|---|---|---|---|
+| 1 | `2f4bc40` | 3.37 | 12 869 | 3.42 ms | 124 680 | 10.699 s | (≥16 s) | slow |
+| 2 | `4d0137e` | 4.49 | 14 925 | 3.33 ms | 63 232 | 8.172 s | (12–14 s) | slow |
+| 3 | `4d0137e` | 3.61 | 13 927 | 3.10 ms | 97 296 | 10.024 s | (14–16 s) | slow |
+| 4 | `2f4bc40` | 3.17 | 14 758 | 2.60 ms | 90 236 | 9.702 s | (14 s) | slow |
+| 5 | `2f4bc40` | 2.56 | 13 493 | 3.54 ms | 104 152 | 9.308 s | (14–16 s) | slow |
+| 6 | `4d0137e` | 2.64 | 13 145 | 3.12 ms | 111 488 | 10.645 s | (16 s) | slow |
+| 7 | `4d0137e` | 3.45 | 13 478 | 2.96 ms | 109 191 | 10.612 s | (16 s) | slow |
+| 8 | `2f4bc40` | 3.33 | 14 927 | 2.49 ms | 96 196 | 9.972 s | (14–16 s) | slow |
+| 9 | `2f4bc40` | 3.14 | 15 080 | 2.89 ms | 80 520 | 9.275 s | (14 s) | slow |
+| 10 | `4d0137e` | 2.12 | 14 944 | 2.99 ms | 80 464 | 9.245 s | (14 s) | slow |
+| 11 | `4d0137e` | 2.31 | 16 589 | 2.95 ms | 41 920 | 7.344 s | (12 s) | mid |
+| 12 | `2f4bc40` | 2.43 | 15 335 | 2.85 ms | 77 784 | 9.123 s | (14 s) | slow |
+| 13 | `2f4bc40` | 2.33 | 15 961 | 3.01 ms | 65 984 | 8.548 s | 14 s | slow |
+| 14 | `4d0137e` | 2.41 | 15 587 | 2.93 ms | 76 672 | 9.080 s | 14 s | slow |
+| 15 | `4d0137e` | 2.10 | 18 660 | 2.96 ms | 0 | 4.529 s | 10 s | fast |
+| 16 | `2f4bc40` | 3.05 | 17 617 | 2.89 ms | 20 120 | 6.232 s | 10 s | mid |
+| 17 | `2f4bc40` | 3.08 | 15 431 | 2.90 ms | 77 632 | 9.130 s | 14 s | slow |
+| 18 | `4d0137e` | 3.18 | 15 107 | 2.69 ms | 79 229 | 9.127 s | 14 s | slow |
+| 19 | `4d0137e` | 2.85 | 15 219 | 2.83 ms | 79 624 | 9.230 s | 14 s | slow |
+| 20 | `2f4bc40` | 2.08 | 15 469 | 2.86 ms | 80 104 | 9.114 s | 14 s | slow |
+| 21 | `2f4bc40` | 1.88 | 15 593 | 3.02 ms | 73 344 | 8.918 s | 14 s | slow |
+| 22 | `4d0137e` | 3.26 | 16 119 | 2.91 ms | 46 736 | 7.580 s | 12 s | mid |
+| 23 | `4d0137e` | 2.17 | 19 129 | 3.09 ms | 0 | 4.194 s | 8 s | fast |
+| 24 | `2f4bc40` | 1.98 | 16 617 | 2.89 ms | 47 040 | 7.600 s | 12 s | mid |
+
+(Phases in brackets are estimated from the 503 count.) Write errors, merge errors and
+ping-number conflicts were 0 in every run.
+
+| | `2f4bc40` | `4d0137e` | B / A |
+|---|---|---|---|
+| saved/s, runs 1–12: mean / median | 14 410 / 14 843 | 14 501 / 14 426 | 100.6% |
+| saved/s, runs 13–24: mean / median | 16 115 / 15 777 | 16 637 / 15 853 | 103.2% |
+| saved/s, all 12 per build: mean / median | 15 262 / 15 383 | 15 569 / 15 163 | **102.0%** |
+| flip phase (measured, runs 13–24): mean / median | 13.0 s / 14 s | 12.0 s / 13 s | −1.0 s |
+| 503s, all 12: mean / median | 78 149 / 78 944 | 65 488 / 77 951 | 83.8% |
+
+**Verdict.** `4d0137e` makes neither the flip phase longer nor saved/s lower. On saved/s
+it is +2.0% (Mann-Whitney p ≈ 0.95, permutation test on the mean p ≈ 0.64). On the
+measured phase it is −1.0 s (p ≈ 0.6). The 95% interval of the saved/s difference is
+roughly −4.5% to +8.5%, so an effect as large as the 6–9% gap seen before is unlikely.
+No measured run had a 16 s phase. Two runs of the first set may have had one (by their
+503 count), and both were `4d0137e` runs. But the slowest run of all, run 1, was
+`2f4bc40`, and the first set ran at higher host load (2.1–4.5, against 1.9–3.3). The
+16 s phases of the earlier sessions are best read as the slow end of the same host-noise
+distribution, not as a property of code after `fa08c97`. No product change is proposed.
+
+### Steady-state method (`WARMUP=1`, now the default)
+
+`bench/run.sh` now runs a warm-up before each measured run, in the same ferroping
+container:
+1. `loadgen warmup` sends exactly one success ping per check, as fast as the server
+   takes them, retrying a 503 after 50 ms.
+2. The script then polls `/metrics` until four conditions hold:
+   - `ferroping_writer_events_total` has grown by at least `CHECKS`;
+   - that count is unchanged since the previous poll, 1 s earlier;
+   - `ferroping_checks{status="new"}` is 0 or absent;
+   - `ferroping_writer_queue_depth` is 0.
+3. The 3 s pause, the idle RSS and the `w0` snapshot of the saved-event counter follow as
+   before, so saved/s, the 2xx/503 counts, p99, the samples and the CPU figure now cover
+   only the window after the burst.
+
+The warm-up's figures go to `bench/out/<scenario>.warmup`. In this session it took
+13–17 s, with 0 503s (the queue takes the 100 000 pings in about 2.3 s). Its
+first-start retention pass, which visits every check, also falls inside the warm-up.
+`WARMUP=0` gives the old behaviour.
+
+**Why it is the default.** Every scenario's number should describe a running server.
+Each check makes its `new → up` flip once in its life, so on a live server that phase
+is rare. Here it is a startup transient. Its 8–16 s length is decided by host timing,
+and it is what made paced runs bimodal. Results recorded before this section are
+`WARMUP=0` numbers. Compare them only with `WARMUP=0` runs. Note also that
+`flip_commit_delay_max` is a since-start maximum, so with the warm-up it includes the
+warm-up burst (10–13 s here).
+
+**Validation: three HEAD runs.** saved/s was 20 002, 20 002 and 20 002. p99 was 3.06,
+3.06 and 3.08 ms, with 0 503s; the 2 s samples ranged from 17.3k to 22.4k. Before the
+change, the twelve `WARMUP=0` runs of this session spread from 15 107 to 19 129 (range
+4 022, ±12%), and the 22 paced runs of the earlier sessions from 13 031 to 19 454. After
+it, three runs span 0 and the ten runs below span 3 (20 000–20 003), which is ±0.01%.
+
+### Main against the branch, steady state
+
+Order M H H M M H H M M H, `WARMUP=1` (default), otherwise as above.
+
+| Run | build | host load | saved/s | p50 | p99 | p99.9 | 503s | CPU | warm-up |
+|---|---|---|---|---|---|---|---|---|---|
+| 28 | main | 2.46 | 20 002 | 0.55 ms | 3.17 ms | 4.69 ms | 0 | 81.8% | 16 s |
+| 29 | HEAD | 2.59 | 20 002 | 0.64 ms | 3.20 ms | 5.49 ms | 0 | 83.5% | 16 s |
+| 30 | HEAD | 2.24 | 20 000 | 0.56 ms | 3.08 ms | 6.19 ms | 0 | 82.7% | 17 s |
+| 31 | main | 2.65 | 20 002 | 0.72 ms | 3.36 ms | 5.50 ms | 0 | 83.9% | 17 s |
+| 32 | main | 2.40 | 20 003 | 0.70 ms | 3.26 ms | 5.15 ms | 0 | 82.5% | 17 s |
+| 33 | HEAD | 2.35 | 20 002 | 0.65 ms | 3.07 ms | 6.35 ms | 0 | 85.5% | 16 s |
+| 34 | HEAD | 2.04 | 20 003 | 0.59 ms | 3.09 ms | 5.63 ms | 0 | 86.0% | 17 s |
+| 35 | main | 1.78 | 20 002 | 0.62 ms | 3.16 ms | 5.94 ms | 0 | 84.8% | 13 s |
+| 36 | main | 2.26 | 20 003 | 0.69 ms | 3.05 ms | 5.76 ms | 0 | 78.9% | 17 s |
+| 37 | HEAD | 1.86 | 20 002 | 0.70 ms | 3.08 ms | 5.45 ms | 0 | 89.7% | 17 s |
+
+| | main | HEAD | HEAD / main |
+|---|---|---|---|
+| saved/s mean | 20 002.4 | 20 001.8 | **100.0%** |
+| saved/s median | 20 002 | 20 002 | **100.0%** |
+| saved/s range | 20 002–20 003 | 20 000–20 003 | |
+| p99 mean | 3.20 ms | 3.10 ms | |
+| p99.9 mean | 5.41 ms | 5.82 ms | |
+| CPU (one `docker stats` reading mid-run), mean | 82.4% | 85.5% | +3.1 points |
+
+Write errors, merge errors and ping-number conflicts were 0 in every run.
+
+**Against §7 (paced saved/s within 5% of main): met.** HEAD saves 100.0% of main's paced
+rate, by mean and by median, with no 503 on either side. In steady state, both builds
+sustain 20 000 pings/s on one CPU, and saved/s equals the offered rate. The earlier
+91–96% figures came from the flip-phase mix, not from steady-state throughput.
+
+**What this does not show.** At 20 000/s both builds keep up, so this paced rate
+cannot reveal a headroom difference. Two hints that HEAD has slightly less headroom:
+- CPU is about 3 points higher, from one noisy reading per run.
+- A short overload check (`RATE=0`, `WARMUP=1`; order M H H M M H, runs 38–43):
+
+  | | saved/s, three runs | mean |
+  |---|---|---|
+  | main | 16 031, 15 172, 15 691 | 15 631 |
+  | HEAD | 15 186, 15 025, 14 870 | 15 027 (96.1%) |
+
+  Overload runs answer about 1 million 503s in 30 s, and that HTTP work lowers saved/s
+  below the paced figure.
+
+To measure the headroom itself, the next step is a paced run above 20 000/s (for
+example `RATE=22000` and `RATE=24000`) with `WARMUP=1`.
+
+## 2026-12-04: headroom above 20k/s, main against ping storage 0002
+
+At 20 000/s both builds keep up (section above), so that rate cannot show a difference
+in capacity. This session raises the paced rate until both fall behind.
+
+**Setup.** Same host and layout as above: Colima VM with 2 CPUs and 2 GiB, ferroping on
+CPU 0 with `--cpus=1 --memory=1g`, the loadgen on CPU 1. Each run was one invocation of
+`RATE=<r> FLIP_CHECKS=100 SAMPLE_SECS=2 bench/run.sh plain` (100 000 checks, 30 s,
+`WARMUP=1`), with a fresh volume. Per rate, 5 runs per build in the order
+M H H M M H H M M H. Rates in the order run: 22 000, 24 000, 30 000, then 21 000 to
+place the knee. Every image was built from its own worktree's `Dockerfile`.
+
+| | image (`docker image inspect --format '{{.Id}}'`) |
+|---|---|
+| main `1ffff11` + `36235fd` | `sha256:c0331ca8ff3cd604de3beb2370f6c05623a0c8b16241adb047a998a907319492` |
+| branch HEAD `9116424` | `sha256:7a4ed1900b7a6b19c5a93feb9957f0fbf68f5d7f5bcbf2ca946a950bfdd7fcab` |
+| loadgen | `sha256:9381c1df07b3960e4d25cc81fbe7805584a176ec8f81a6fe10751783e4bb5d58` |
+
+Besides `run.sh`'s own output, two side recorders ran per run (not part of `run.sh`):
+- a sampler container on CPU 1 that read `/metrics` every second
+  (`ferroping_writer_queue_depth`, `ferroping_pings_rejected_total`, events);
+- `docker stats` streamed on the host. "CPU" below is the mean of its readings from
+  3 s to 28 s into the load (about 50 readings), not the single mid-run reading.
+
+"Queue max" is the largest writer queue depth seen during the load. The queue holds
+100 000 events; once full, pings get 503. "Adj. saved/s" is (2xx count − queue max) / 30:
+what was accepted minus what was still queued. It is finer-grained than saved/s
+whenever the queue only grows (22k and up). Under backlog every batch is a full 5 000
+events, so saved/s moves in steps of 5 000 / 30 ≈ 167. At 21k the queue drains and
+refills, so queue max overstates the backlog at the end, and adj. is too low there.
+
+### Per run
+
+Runs numbered in their order within each rate. Write errors, merge errors and
+ping-number conflicts were 0 in all 40 runs.
+
+| Rate | Run | build | host load | saved/s | 2xx/s | 503s | p99 | CPU | queue max | adj. saved/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 21k | 1 | main | 1.93 | 20 972 | 21 001 | 0 | 3.65 ms | 88.2% | 7 952 | 20 738 |
+| 21k | 2 | HEAD | 1.84 | 20 967 | 21 002 | 0 | 3.36 ms | 87.5% | 10 074 | 20 667 |
+| 21k | 3 | HEAD | 3.12 | 20 984 | 21 000 | 0 | 3.42 ms | 88.0% | 10 552 | 20 649 |
+| 21k | 4 | main | 2.17 | 20 979 | 21 001 | 0 | 3.44 ms | 88.3% | 7 061 | 20 766 |
+| 21k | 5 | main | 2.27 | 20 972 | 21 002 | 0 | 3.38 ms | 88.4% | 7 432 | 20 755 |
+| 21k | 6 | HEAD | 2.73 | 20 974 | 21 001 | 0 | 3.33 ms | 88.4% | 9 488 | 20 686 |
+| 21k | 7 | HEAD | 2.28 | 20 965 | 21 002 | 0 | 3.25 ms | 86.8% | 9 316 | 20 692 |
+| 21k | 8 | main | 2.57 | 20 961 | 21 002 | 0 | 3.53 ms | 88.2% | 8 003 | 20 737 |
+| 21k | 9 | main | 2.65 | 20 967 | 21 001 | 0 | 3.39 ms | 88.1% | 7 288 | 20 760 |
+| 21k | 10 | HEAD | 3.20 | 20 809 | 21 003 | 0 | 3.37 ms | 87.5% | 10 189 | 20 664 |
+| 22k | 1 | main | 1.92 | 21 811 | 22 002 | 0 | 3.43 ms | 90.8% | 12 448 | 21 588 |
+| 22k | 2 | HEAD | 2.43 | 21 309 | 22 001 | 0 | 3.30 ms | 89.7% | 26 080 | 21 133 |
+| 22k | 3 | HEAD | 2.89 | 20 647 | 22 000 | 0 | 3.34 ms | 93.1% | 48 283 | 20 391 |
+| 22k | 4 | main | 2.36 | 21 305 | 22 002 | 0 | 3.35 ms | 89.3% | 22 681 | 21 247 |
+| 22k | 5 | main | 2.25 | 21 640 | 22 002 | 0 | 3.11 ms | 92.0% | 19 888 | 21 340 |
+| 22k | 6 | HEAD | 2.26 | 20 976 | 22 000 | 0 | 3.29 ms | 89.9% | 37 362 | 20 756 |
+| 22k | 7 | HEAD | 2.32 | 21 480 | 22 002 | 0 | 3.30 ms | 92.2% | 22 321 | 21 258 |
+| 22k | 8 | main | 1.98 | 21 647 | 22 002 | 0 | 3.42 ms | 90.2% | 17 546 | 21 418 |
+| 22k | 9 | main | 1.97 | 20 978 | 22 001 | 0 | 3.55 ms | 89.9% | 31 273 | 20 959 |
+| 22k | 10 | HEAD | 2.09 | 21 642 | 22 001 | 0 | 3.33 ms | 91.8% | 17 376 | 21 277 |
+| 24k | 1 | main | 2.26 | 20 983 | 23 999 | 0 | 3.59 ms | 90.9% | 94 782 | 20 841 |
+| 24k | 2 | HEAD | 3.50 | 20 822 | 23 877 | 3 672 | 3.34 ms | 94.3% | 100 000 | 20 544 |
+| 24k | 3 | HEAD | 2.36 | 20 822 | 23 927 | 2 208 | 3.44 ms | 91.3% | 98 036 | 20 661 |
+| 24k | 4 | main | 2.04 | 20 655 | 23 608 | 11 744 | 3.67 ms | 90.8% | 99 160 | 20 304 |
+| 24k | 5 | main | 2.23 | 20 656 | 23 714 | 8 632 | 3.66 ms | 91.8% | 100 000 | 20 382 |
+| 24k | 6 | HEAD | 2.51 | 20 491 | 23 490 | 15 361 | 3.23 ms | 92.8% | 96 888 | 20 262 |
+| 24k | 7 | HEAD | 2.28 | 20 830 | 23 915 | 2 577 | 3.12 ms | 92.3% | 91 824 | 20 583 |
+| 24k | 8 | main | 2.88 | 21 510 | 24 001 | 0 | 3.32 ms | 92.5% | 76 186 | 21 177 |
+| 24k | 9 | main | 1.95 | 20 653 | 23 822 | 5 328 | 3.42 ms | 93.5% | 97 267 | 20 581 |
+| 24k | 10 | HEAD | 3.00 | 20 491 | 23 767 | 7 072 | 3.31 ms | 92.1% | 98 060 | 20 499 |
+| 30k | 1 | main | 2.05 | 19 838 | 22 840 | 214 880 | 3.39 ms | 95.3% | 100 000 | 19 507 |
+| 30k | 2 | HEAD | 2.26 | 19 364 | 22 531 | 224 099 | 3.44 ms | 92.2% | 100 000 | 19 198 |
+| 30k | 3 | HEAD | 1.75 | 19 506 | 22 817 | 215 416 | 3.34 ms | 95.8% | 100 000 | 19 484 |
+| 30k | 4 | main | 2.83 | 19 529 | 22 695 | 219 197 | 3.56 ms | 92.0% | 100 000 | 19 362 |
+| 30k | 5 | main | 2.19 | 19 532 | 22 634 | 221 000 | 3.46 ms | 92.2% | 100 000 | 19 302 |
+| 30k | 6 | HEAD | 2.12 | 19 174 | 22 273 | 231 860 | 3.39 ms | 94.8% | 100 000 | 18 940 |
+| 30k | 7 | HEAD | 1.82 | 20 034 | 23 090 | 207 216 | 3.47 ms | 94.2% | 100 000 | 19 758 |
+| 30k | 8 | main | 2.36 | 20 011 | 23 109 | 206 745 | 3.49 ms | 92.8% | 100 000 | 19 777 |
+| 30k | 9 | main | 2.21 | 20 182 | 23 222 | 203 342 | 3.39 ms | 95.3% | 100 000 | 19 890 |
+| 30k | 10 | HEAD | 2.38 | 19 536 | 22 737 | 217 917 | 3.42 ms | 96.5% | 100 000 | 19 404 |
+
+### Per rate
+
+Mann-Whitney is exact and two-sided, 5 against 5. The CI is a 95% bootstrap of the
+ratio of means.
+
+| Rate | saved/s main: mean / median | saved/s HEAD: mean / median | HEAD / main (mean) | MW p | 95% CI | adj. HEAD / main | CPU main / HEAD | queue max main / HEAD | 503s main / HEAD |
+|---|---|---|---|---|---|---|---|---|---|
+| 21k | 20 970 / 20 972 | 20 940 / 20 967 | 99.9% | 0.91 | 99.5–100.0% | (99.6%) | 88.2 / 87.6% | 7 547 / 9 924 | 0 / 0 |
+| 22k | 21 476 / 21 640 | 21 211 / 21 309 | 98.8% | 0.31 | 96.9–100.6% | 98.4% | 90.4 / 91.3% | 20 767 / 30 284 | 0 / 0 |
+| 24k | 20 891 / 20 656 | 20 691 / 20 822 | 99.0% | 0.53 | 97.4–100.5% | 99.3% | 91.9 / 92.6% | 93 479 / 96 962 | 5 141 / 6 178 |
+| 30k | 19 818 / 19 838 | 19 523 / 19 506 | 98.5% | 0.22 | 96.9–100.2% | 98.9% | 93.5 / 94.7% | 100 000 / 100 000 | 213 033 / 219 302 |
+
+Pooled over the three rates where both fall behind (22k, 24k, 30k), the mean of the
+per-rate ratios is **98.8%**. A permutation test that shuffles labels only within each
+rate gives p ≈ 0.037 (bootstrap 95% CI 97.8–99.8%). Adj. saved/s gives 98.9%,
+p ≈ 0.033 (CI 98.0–99.8%). No single rate is significant on its own; the pooled
+result is just under 0.05.
+
+### Where each build stops keeping up
+
+- **21 000/s: both keep up.** The queue drains to 0 again and again during the load.
+  Saved/s is within 0.2% of the offered rate on both builds (one HEAD run 0.9%); the
+  small shortfall is what was still queued when the window closed. No 503s.
+- **22 000/s: neither keeps up.** In all ten runs the queue only grows: by the end of
+  30 s it holds 12k–31k events on main and 17k–48k on HEAD. Neither run answered a 503
+  yet, only because the queue holds 100 000 events. A longer run would reach 503s.
+- **24 000/s: the queue fills** within the 30 s on almost every run, and 503s start
+  (0–15k per run, on both builds).
+- So the knee is between 21k and 22k on both builds. Maximum sustained saved/s, with
+  the queue full of backlog: main about 21.3–21.5k, HEAD about 21.0–21.2k (22k row).
+  At 30k, the HTTP work for about 210 000 503s per run takes CPU from the writer, and
+  saved/s falls to about 19.8k (main) and 19.5k (HEAD).
+
+### Mechanism (where the 1–1.5% goes)
+
+At 21k, where both keep up, HEAD's queue peaks are about 2 400 events (≈ 0.11 s of
+input) higher than main's, with the same mean CPU. The 1 s queue samples show a
+saw-tooth on HEAD that reaches 7–10k every few seconds, which fits `merge_staged`
+running every `MERGE_EVERY_BATCHES` (10) batches. Each merge moves about 50 000 rows
+from `pings_new` into `pings_main` on the writer's own connection, so for its length
+the writer saves nothing new. Main writes each ping once, into one indexed table; HEAD
+writes it twice (staged, then merged) and deletes the staged copy. In these runs the
+database starts empty and every `pings` index page stays in cache, so main does not pay
+the random index-page writes that 0002 was built to avoid (see "ping storage 0002
+before/after"). This setup is therefore main's best case, and the ~1.2% is the fixed
+cost of the second write while the writer is the bottleneck.
+
+A possible fix, not tried: defer the merge while the writer has a backlog, for example
+skip it while `writer_queue_depth` is above one batch, up to a cap on staged rows
+(e.g. 3× the usual 50 000), so that a merge never stalls the writer under backlog and
+still always runs. Merging every 20 batches instead of 10 would halve the number of
+merge starts at a higher peak per merge. Both would need the merge-stall and flip-delay
+measurements repeated.
+
+### Verdict
+
+**Against §7 (paced saved/s within 5% of main): met at every rate measured.** HEAD/main
+is 99.9% at 21k, 98.8% at 22k, 99.0% at 24k and 98.5% at 30k. Every 95% interval has
+its lower end at 96.9% or above. Both builds stop keeping up between 21 000 and
+22 000 pings/s on one CPU; neither has more headroom than the other in a way that
+changes that knee. Pooled, HEAD is about 1.2% slower when the writer is saturated
+(p ≈ 0.04). That is a real but small cost, within the §7 budget. The earlier overload
+figure of 96.1% (`RATE=0`, 3 runs each) is not repeated here: paced at 30k, 5 runs
+each, the ratio is 98.5%. p99 latency is not worse on HEAD (3.3–3.4 ms against
+3.4–3.5 ms). CPU differs by at most 1.2 points, not the 3 points of the single
+readings above.

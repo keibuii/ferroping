@@ -190,8 +190,11 @@ if every ping carries a full body. Most pings carry none, so real use is a small
 fraction of that. Add the indexes (roughly the same order as the row data) and the
 write-ahead log, which a burst can grow and which is cut back to 64 MiB after
 a checkpoint. `ferroping_db_size_bytes` and `ferroping_db_wal_size_bytes` show the
-current size. Retention trims history every `retention_interval_secs`, so the
-database does not grow without bound. Keep free space for `ferroping backup` too,
+current size. The writer trims each check's pings to `pings_kept_per_check` at every
+merge, and retention trims status changes every `retention_interval_secs`, so the
+database does not grow without bound. Deleted ping bodies stay in the database's free
+pages until new rows reuse them, so the file does not shrink; `secure_delete` is not
+enabled, so the old bytes are not overwritten. Keep free space for `ferroping backup` too,
 since it writes a copy about the size of the database.
 
 **RAM**, roughly:

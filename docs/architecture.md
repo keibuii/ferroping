@@ -41,8 +41,8 @@ an in-memory registry of checks and one SQLite file.
                                               │ sends due outbox │    Discord, webhook
                                               │ rows, retries    │
                                               └──────────────────┘
-   Retention: every 5 min, trims old pings/flips of checks that changed, and
-   drops sent/failed outbox rows older than 7 days.
+   Retention: every 5 min, trims old flips of checks with new flips, drops
+   sent/failed outbox rows older than 7 days and old login-limiter entries.
 ```
 
 ### The hot path, step by step
@@ -98,10 +98,21 @@ grace period before it flips.
 - **`pings_new`** is where the writer appends. It stays small.
 - **`pings_main`** holds everything older.
 
-Every 10 batches the writer moves staged rows into `pings_main` in one sorted
-statement. Retention does the same before it trims. This matters because with many checks, appending each ping straight
-into the big `(check_seq, id)` index would touch a random page per ping (see
-`bench/RESULTS.md`). Readers use the `pings` view over both tables.
+Each ping carries a per-check number `n` (the check's `n_pings` right after the ping).
+`pings_main` has a unique index on `(check_seq, n)`.
+
+Every 10 batches, and at shutdown, the writer merges the staged rows into
+`pings_main` in one transaction. The same merge trims history: for each check it
+deletes the stored rows older than the newest `pings_kept_per_check` pings and then
+copies in the staged ones, in sorted order, in groups of 1000 checks (the delete loads
+the pages the insert needs next). A staged ping whose `(check_seq, n)` already exists
+replaces the stored one and is counted in `ferroping_ping_number_conflicts_total`.
+Retention no longer touches pings. This matters because with many checks, appending each
+ping straight into the big `(check_seq, n)` index would touch a random page per ping
+(see `bench/RESULTS.md`). Readers use the `pings` view over both tables.
+
+A check that gets no more pings is not trimmed (for example after lowering
+`pings_kept_per_check`) until its next ping.
 
 ### Shutdown
 

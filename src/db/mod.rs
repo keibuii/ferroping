@@ -80,8 +80,44 @@ pub async fn connect_tuned(path: &Path, cache_mb: u32) -> DbResult<SqlitePool> {
         .max_connections(SHARED_CONNECTIONS + 1)
         .connect_with(opts)
         .await?;
-    sqlx::migrate!("./migrations").run(&pool).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    // Migration 0002 rewrites every ping row, so on a big database it can take
+    // minutes. Say so in the log, or the server looks hung.
+    let pending = pending_migrations(&applied_versions(&pool).await);
+    let started = std::time::Instant::now();
+    if pending > 0 {
+        tracing::info!(
+            pending,
+            "running database migrations; a large database can take minutes"
+        );
+    }
+    migrator.run(&pool).await?;
+    if pending > 0 {
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "database migrations done"
+        );
+    }
     Ok(pool)
+}
+
+/// Versions already applied, from sqlx's bookkeeping table. A missing table
+/// (fresh database) or any read error gives an empty list: this is only used
+/// for logging, and `migrate!().run` reports real errors itself.
+async fn applied_versions(pool: &SqlitePool) -> Vec<i64> {
+    sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success = 1")
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+}
+
+/// How many embedded migrations are not in `applied`. Pure, so it is easy to test.
+fn pending_migrations(applied: &[i64]) -> usize {
+    sqlx::migrate!("./migrations")
+        .migrations
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration() && !applied.contains(&m.version))
+        .count()
 }
 
 /// The connection options shared by the server and `ferroping backup`: WAL,

@@ -167,6 +167,11 @@ impl Config {
                 "sqlite_cache_mb must be at most {MAX_SQLITE_CACHE_MB}"
             )));
         }
+        if !(1..=MAX_PINGS_KEPT).contains(&self.pings_kept_per_check) {
+            return Err(ConfigError::Invalid(format!(
+                "pings_kept_per_check must be between 1 and {MAX_PINGS_KEPT}"
+            )));
+        }
         if self.writer_queue_bytes < self.ping_body_limit {
             // The byte budget is reserved per ping; a budget smaller than one
             // body means even a single full-size ping could never be queued.
@@ -272,6 +277,9 @@ impl Config {
 /// Largest `sqlite_cache_mb` accepted (4 GiB per connection is already far
 /// beyond the 1 CPU / 4 GB target).
 const MAX_SQLITE_CACHE_MB: u32 = 4096;
+/// Largest `pings_kept_per_check` accepted. The writer trims each check to
+/// this many pings on every merge, so 0 would empty every pinged check.
+const MAX_PINGS_KEPT: u32 = 10_000;
 /// Ping bodies are cut to this many bytes whatever `ping_body_limit` says.
 const MAX_PING_BODY_LIMIT: usize = 1024 * 1024;
 
@@ -634,6 +642,14 @@ mod tests {
                 .to_string()
                 .contains("sqlite_cache_mb")
         );
+    }
+
+    #[test]
+    fn pings_kept_range_is_checked() {
+        assert!(cfg(|c| c.pings_kept_per_check = 0).validate().is_err());
+        assert!(cfg(|c| c.pings_kept_per_check = 10_001).validate().is_err());
+        assert!(cfg(|c| c.pings_kept_per_check = 1).validate().is_ok());
+        assert!(cfg(|c| c.pings_kept_per_check = 10_000).validate().is_ok());
     }
 
     #[test]

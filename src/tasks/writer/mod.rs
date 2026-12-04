@@ -11,6 +11,10 @@
 //! outbox rows are written in the same transaction, so a committed flip always
 //! has its notifications queued.
 //!
+//! Every few batches (and on shutdown) the writer merges staged pings into
+//! `pings_main`, which also trims each pinged check to its newest
+//! `pings_kept_per_check`: ping history is trimmed here, not by retention.
+//!
 //! Rust concepts shown here:
 //! - `tokio::sync::mpsc`: a multi-producer, single-consumer channel. Many request
 //!   handlers send, one task receives. Ownership of each event moves into the
@@ -21,9 +25,8 @@
 //!   the "drain" flag to `true`; the writer sees it even while other `Sender`s
 //!   of its channel are still alive.
 //! - `PoolConnection`: a connection checked out of the pool. The writer keeps
-//!   one for its whole life, so its per-connection settings stay its own.
-//! - `impl Acquire<'c>`: one function that accepts either a pool or a single
-//!   connection (`merge_or_warn`, which calls `db::pings::merge_staged`).
+//!   one for its whole life, so its per-connection settings stay its own (the
+//!   merge, `merge_or_warn` → `db::pings::merge_staged`, runs on it too).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +40,7 @@ use tokio::task::JoinHandle;
 
 use crate::common::clock::Clock;
 use crate::common::metrics::{Metrics, add};
-use crate::db::pings::merge_staged;
+use crate::db::pings::{addr_to_blob, kind_code, merge_staged, method_code, ms};
 use crate::db::ts;
 use crate::domain::model::{CheckId, Flip};
 use crate::domain::state::{PingRecord, RuntimeSnapshot};
@@ -80,6 +83,8 @@ pub struct WriterConfig {
     pub batch_max: usize,
     /// …or once the oldest buffered event is this old.
     pub flush_interval: Duration,
+    /// Pings kept per check (`pings_kept_per_check`): each merge trims to it.
+    pub pings_kept: u32,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -135,7 +140,7 @@ async fn insert_flip(
     Ok(())
 }
 
-/// Rows per multi-row statement. 500 rows × 10 columns stays far below
+/// Rows per multi-row statement. 500 rows × 12 columns stays far below
 /// SQLite's limit of 32 766 bound parameters.
 const CHUNK_ROWS: usize = 500;
 
@@ -150,19 +155,49 @@ async fn insert_pings(
 ) -> Result<u64, sqlx::Error> {
     let mut inserted = 0;
     for chunk in records.chunks(CHUNK_ROWS) {
+        // Encode first: the method is the only field that can fail, and the
+        // `push_values` closure below cannot return an error. `http/ping.rs`
+        // accepts only GET, HEAD and POST, so a failure means a bug upstream.
+        // That one ping is logged and skipped, never the whole batch: a failed
+        // batch is retried forever, which would stop ingestion for everyone.
+        let rows: Vec<(&PingRecord, i64)> = chunk
+            .iter()
+            .filter_map(|r| match method_code(&r.method) {
+                Ok(code) => Some((*r, code)),
+                Err(e) => {
+                    // The public check id is fine to log; the ping key never is.
+                    tracing::error!(check_id = %r.check_id, error = %e, "skipping a ping that cannot be stored");
+                    None
+                }
+            })
+            .collect();
+        // `push_values` with no rows would build invalid SQL.
+        if rows.is_empty() {
+            continue;
+        }
+        // The address goes in as 4 or 16 raw bytes (column8). Text that is not an
+        // IP (cannot come from `on_ping`) is kept as text (column9) rather than lost.
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "INSERT INTO pings_new (check_seq, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
+            "INSERT INTO pings_new (check_seq, n, kind, exit_code, rid, received_at, method, remote_addr, user_agent, body, duration_ms) \
              SELECT * FROM (SELECT (SELECT seq FROM checks WHERE id = v.column1) AS seq, \
-             column2, column3, column4, column5, column6, column7, column8, column9, column10 FROM (",
+             column2, column3, column4, column5, column6, column7, COALESCE(column8, column9), column10, column11, column12 FROM (",
         );
-        qb.push_values(chunk, |mut row, r| {
+        qb.push_values(rows, |mut row, (r, method)| {
+            let blob = r.remote_addr.as_deref().and_then(addr_to_blob);
+            let text = if blob.is_none() {
+                r.remote_addr.clone()
+            } else {
+                None
+            };
             row.push_bind(r.check_id.to_string())
-                .push_bind(r.kind.as_str())
+                .push_bind(r.n)
+                .push_bind(kind_code(&r.kind))
                 .push_bind(r.kind.exit_code().map(i64::from))
                 .push_bind(r.rid.clone())
-                .push_bind(ts(r.at))
-                .push_bind(r.method.clone())
-                .push_bind(r.remote_addr.clone())
+                .push_bind(ms(r.at))
+                .push_bind(method)
+                .push_bind(blob)
+                .push_bind(text)
                 .push_bind(r.user_agent.clone())
                 .push_bind(r.body.clone())
                 .push_bind(r.duration_ms);
@@ -317,14 +352,29 @@ pub fn spawn_writer(
 const MERGE_EVERY_BATCHES: u32 = 10;
 
 /// A failed merge loses nothing (the rows stay staged and visible), so it is
-/// only logged and counted; the next merge retries. Shared by the writer and
-/// retention so both feed the same metrics.
-pub(crate) async fn merge_or_warn<'c>(
-    conn: impl sqlx::Acquire<'c, Database = Sqlite>,
-    metrics: &Metrics,
-) {
-    match merge_staged(conn).await {
-        Ok(_) => metrics.merge_failing.store(false, Ordering::Relaxed),
+/// only logged and counted; the next merge retries (nothing is trimmed
+/// meanwhile). `keep` is passed on to [`merge_staged`], which trims each
+/// staged check to its newest `keep` pings.
+///
+/// Staged pings that replaced a stored one with the same number are counted
+/// and logged once per merge: they mean the history was edited or restored.
+pub(crate) async fn merge_or_warn(conn: &mut sqlx::SqliteConnection, metrics: &Metrics, keep: u32) {
+    note_merge(metrics, merge_staged(conn, keep).await);
+}
+
+/// Count and log the outcome of one merge (see [`merge_or_warn`]).
+fn note_merge(metrics: &Metrics, res: Result<crate::db::pings::MergeStats, sqlx::Error>) {
+    match res {
+        Ok(stats) => {
+            metrics.merge_failing.store(false, Ordering::Relaxed);
+            if stats.conflicts > 0 {
+                add(&metrics.ping_number_conflicts_total, stats.conflicts);
+                tracing::warn!(
+                    conflicts = stats.conflicts,
+                    "staged pings replaced stored pings with the same number"
+                );
+            }
+        }
         Err(e) => {
             add(&metrics.merge_errors_total, 1);
             metrics.merge_failing.store(true, Ordering::Relaxed);
@@ -392,6 +442,8 @@ struct WriterDb {
     wake: Arc<Notify>,
     metrics: Arc<Metrics>,
     clock: Arc<dyn Clock>,
+    /// Pings kept per check, passed to every merge.
+    keep: u32,
 }
 
 impl WriterDb {
@@ -400,6 +452,14 @@ impl WriterDb {
     /// because dropping it could drop a flip and with it an alert.
     async fn flush(&mut self, buf: &mut Vec<WriteEvent>) -> bool {
         let n = buf.len() as u64;
+        // Taken before the write: on success `buf` is cleared below.
+        let buf_flip_times: Vec<chrono::DateTime<chrono::Utc>> = buf
+            .iter()
+            .filter_map(|ev| match ev {
+                WriteEvent::Flip { flip, .. } => Some(flip.at),
+                WriteEvent::Ping { flip, .. } => flip.as_ref().map(|f| f.at),
+            })
+            .collect();
         let res = match self.conn.as_mut() {
             Some(conn) => write_batch_on(conn, buf).await,
             // Bounded, so a shutdown budget still means something.
@@ -425,6 +485,19 @@ impl WriterDb {
                     .writer_last_batch_secs
                     .store(clock.now().timestamp(), Ordering::Relaxed);
                 add(&metrics.writer_events_total, n);
+                // A flip is urgent, so how long it waited for this commit is
+                // the number to watch. `max(0)`: a clock that moved backwards
+                // must not wrap the unsigned value.
+                let now = clock.now();
+                let waited = buf_flip_times
+                    .iter()
+                    .map(|at| (now - *at).num_milliseconds().max(0) as u64)
+                    .max();
+                if let Some(ms) = waited {
+                    metrics
+                        .flip_commit_delay_max_ms
+                        .fetch_max(ms, Ordering::Relaxed);
+                }
                 add(
                     &metrics.writer_batch_micros_sum,
                     stats.elapsed.as_micros() as u64,
@@ -488,9 +561,17 @@ impl WriterDb {
     }
 
     async fn merge(&mut self) {
-        match self.conn.as_mut() {
-            Some(conn) => merge_or_warn(&mut **conn, &self.metrics).await,
-            None => merge_or_warn(&self.pool, &self.metrics).await,
+        // Without a connection (a broken one was dropped), get one the way a
+        // batch does, and keep it: `merge_staged` runs on one connection.
+        if self.conn.is_none() {
+            match tokio::time::timeout(RETRY_MAX, self.pool.acquire()).await {
+                Ok(Ok(conn)) => self.conn = Some(conn),
+                Ok(Err(e)) => return note_merge(&self.metrics, Err(e)),
+                Err(_) => return note_merge(&self.metrics, Err(sqlx::Error::PoolTimedOut)),
+            }
+        }
+        if let Some(conn) = self.conn.as_mut() {
+            merge_or_warn(conn, &self.metrics, self.keep).await;
         }
     }
 
@@ -526,6 +607,7 @@ async fn run_writer(
         wake: outbox_wake,
         metrics: metrics.clone(),
         clock,
+        keep: cfg.pings_kept,
     };
     let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
     let mut stop = false;

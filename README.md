@@ -31,6 +31,7 @@ on one CPU.
 - **`/metrics`** in Prometheus format and **`/livez`** and **`/readyz`** for restarts and load balancers.
   Besides ping and writer counters it exposes what you need to alert on ferroping itself:
   `ferroping_build_info`, `ferroping_writer_failing`, `ferroping_merge_failing`,
+  `ferroping_ping_number_conflicts_total`, `ferroping_flip_commit_delay_max_seconds`,
   `ferroping_writer_last_batch_timestamp_seconds`, `ferroping_writer_batch_seconds_sum`/`_count`,
   `ferroping_outbox_oldest_pending_age_seconds`, `ferroping_db_size_bytes`, `ferroping_db_wal_size_bytes`,
   `ferroping_process_open_fds` (Linux only) and `ferroping_metrics_scrape_errors_total`.
@@ -195,9 +196,9 @@ variables.
 | `FERROPING_WRITER_FLUSH_MS` | `150` | Longest time a ping waits before it is written |
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Pings that may wait for the database; beyond that, `503` |
 | `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Body bytes that may wait for the database (64 MiB); beyond that, `503`. The bytes are released when the writer takes a ping off the queue, not when it is saved: while database writes are failing, the batch being retried holds its bodies too, so body memory can approach twice this value |
-| `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check |
+| `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check, `1` to `10000` (anything else is a startup error). Applied at each merge of staged pings (every 10 writer batches): a check is trimmed when it next gets a ping, so lowering it does not shrink a check that no longer gets pings |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check |
-| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old history is trimmed |
+| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old status changes, sent/failed alerts and login-limiter entries are trimmed (pings are trimmed by the writer, not by this) |
 | `FERROPING_SQLITE_CACHE_MB` | `16` | SQLite page cache per connection |
 | `FERROPING_TRUSTED_PROXIES` | empty | IPs/CIDRs allowed to set the client IP through `X-Forwarded-For` / `Forwarded` |
 | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` | unset | PEM files: serve HTTPS with this certificate |
@@ -284,6 +285,10 @@ never opens the database:
   ping URL is its secret: anyone who has it can send pings. ferroping masks ping
   keys in its own logs, but your proxy logs every full URL. `examples/nginx.conf` shows
   `access_log off` for that location.
+- **A ping key can push out ping history.** Whoever has a check's ping key can send
+  enough pings to replace its newest `pings_kept_per_check` pings within seconds
+  (older ones are trimmed at the next merge). Status changes and sent alerts are not
+  affected. Treat ping URLs as secrets; ferroping has no per-check rate limit yet.
 
 ## REST API
 
@@ -474,6 +479,17 @@ The derivation is in [`docs/operations.md`](docs/operations.md#capacity).
 Migrations run at start. Take a backup first (`ferroping backup`). Rolling back after a
 new migration is not supported: restore the pre-upgrade backup with the old binary
 instead. See [`docs/operations.md`](docs/operations.md#upgrading-and-rolling-back).
+
+The migration `0002` (ping storage) rewrites the ping tables. It needs free disk about
+twice the size of the database (the new tables plus the WAL) and about 0.5 GB of RAM
+(measured on a 1.2 GB database with 2 million pings), and on a large database it can
+take minutes. Afterwards the file stays about that much larger: SQLite reuses the freed
+pages but never shrinks the file. To get a compact file, `ferroping backup` writes a
+compacted copy (`VACUUM INTO`); stop the server and restore from that copy. During the
+migration the server does not answer `/livez`; the log shows when it starts and ends.
+The Docker image's health check waits 10 minutes (`--start-period=10m`). On Kubernetes
+give the first start enough time (a startup probe) or relax the probes for that upgrade.
+`pings_kept_per_check` must now be between 1 and 10000; any other value stops the start.
 
 ## Performance
 
