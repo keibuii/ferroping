@@ -41,6 +41,7 @@ CPU-bound by HTTP at ~23k saved/s, well below these database rates.
 - `PRAGMA secure_delete` (see §8.4: unchanged, documented).
 - Time-based retention ("keep 30 days").
 - Exposing the ping number `n` in REST v1 (additive later; not needed now).
+- A dictionary table for `user_agent`.
 - Another storage engine (fjall, etc.).
 - Changes to `flips` or `outbox` retention.
 
@@ -92,7 +93,7 @@ CREATE TABLE pings_main (
   rid TEXT,
   received_at INTEGER NOT NULL,    -- Unix time in milliseconds, UTC
   method INTEGER NOT NULL,         -- code, see below
-  remote_addr TEXT,
+  remote_addr BLOB,                -- new rows: 4 or 16 raw bytes; migrated rows: the old text
   user_agent TEXT,
   body TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER
@@ -107,9 +108,14 @@ CREATE INDEX pings_new_check_n ON pings_new(check_seq, n);
   `method` codes cover the methods `http/ping.rs` accepts (today GET, HEAD, POST).
   Decoding an unknown code is `DbError::Corrupt`, like an unknown text today.
 - `received_at` in milliseconds loses nothing: `db::ts` already stores milliseconds.
-- **Call (mine): `remote_addr` stays TEXT.** The benchmark used a 4/16-byte BLOB, but a
-  SQL migration cannot parse IP text, and the saving is ~10 bytes per row. Revisit with a
-  later migration if size matters.
+- **`remote_addr` is stored as raw bytes from now on** (owner's decision, 2026-12-04):
+  4 bytes for IPv4, 16 for IPv6. A SQL migration cannot parse IP text, so migrated rows
+  keep their text value; SQLite lets one column hold both, and the old rows disappear as
+  each check's history is trimmed. Reads decide by `typeof(remote_addr)` (`'blob'` → raw
+  bytes, `'text'` → the old string), never by length: some IPv6 texts are 16 bytes long.
+  The API and dashboard still show the same IP string. Saves about 8–30 bytes per row.
+- **Not in this change:** a dictionary table for `user_agent` (repeated long strings).
+  It needs its own benchmark with long user agents; a later spec.
 - The old index `pings_check (check_seq, id)` is gone: `(check_seq, n)` serves reads too.
 - The view `pings` (UNION ALL of both tables) and its `INSTEAD OF INSERT` trigger are
   recreated with the new columns. **Call (mine):** the trigger requires `n` (tests pass it).
@@ -245,6 +251,9 @@ Tests (unit or integration, builder's choice where):
    and body; `list_for_check` returns the same pings as before the migration.
 8. Retention no longer touches pings; flips and outbox trimming still work.
 9. Config: `pings_kept_per_check` 0 and 10 001 are rejected.
+10. `remote_addr`: IPv4 and IPv6 round-trip through the raw-byte form; a migrated text
+    value (including a 16-character IPv6 text such as `2001:db8::1:2:34`) reads back
+    unchanged; a NULL stays NULL.
 
 Benchmarks (`bench/run.sh`, recorded in `bench/RESULTS.md`, before and after):
 
