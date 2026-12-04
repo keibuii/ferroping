@@ -1476,3 +1476,22 @@ async fn merge_trim_and_insert_use_check_n_index() {
         "{insert:?}"
     );
 }
+
+#[test]
+fn pending_migrations_counts_unapplied() {
+    // Count the files instead of hard-coding, so adding a migration
+    // does not break this test.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let files = std::fs::read_dir(dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "sql")
+        })
+        .count();
+    assert_eq!(pending_migrations(&[]), files);
+    assert_eq!(pending_migrations(&[1]), files - 1);
+}
