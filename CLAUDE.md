@@ -119,12 +119,19 @@ state.
 
 **Ping storage is split.**
 - The writer appends to `pings_new`.
-- Every 10 batches (and on shutdown, and before a retention pass that has checks to
-  trim) `merge_staged` moves the
-  rows into `pings_main` with one `INSERT … ORDER BY check_seq, id`.
+- Every 10 batches (and on shutdown) `merge_staged` moves the rows into `pings_main`
+  and trims history in the same transaction: each check keeps its newest
+  `pings_kept_per_check` pings (1..=10000). It works in groups of `MERGE_GROUP_CHECKS`
+  (1000) checks, deleting a group's old rows, then inserting its staged rows in
+  `(check_seq, n)` order. Retention does not touch pings or run the merge.
+- Each ping has a per-check number `n` (the check's `n_pings` after the ping);
+  `pings_main` has `UNIQUE (check_seq, n)`. A staged row that hits an existing
+  `(check_seq, n)` replaces it and is counted (`ping_number_conflicts_total`).
 - `pings` is a **VIEW** (UNION ALL of both), with an `INSTEAD OF INSERT` trigger that
   routes inserts to `pings_new`. Read through `pings`; write only `pings_new`.
-- Ping ids come from `pings_new`'s AUTOINCREMENT and are copied on merge.
+- Ping ids come from `pings_new`'s AUTOINCREMENT and are copied on merge. `kind`, `method`
+  and `received_at` (Unix ms) are integers; new `remote_addr` values are 4/16 raw bytes
+  (migrated rows keep text; read by `typeof`).
 - Pings reference checks by the integer `checks.seq` (AUTOINCREMENT, never reused),
   not the UUID text.
 - `page_size` is 16 KiB and must be set before WAL is enabled.
@@ -144,10 +151,10 @@ state.
   channel) only the oldest pending row is sent. The writer wakes it through a `Notify`
   after commits that created outbox rows. Targets are checked against SSRF rules in
   `notify/target.rs`.
-- **`tasks/retention.rs`**: every `retention_interval_secs`, trims history only for checks
-  whose `(n_pings, status)` changed since the last pass. It works per check through
-  the `(check_seq, id)` index, 200 checks per transaction. It also deletes `sent` and
-  `failed` outbox rows older than 7 days.
+- **`tasks/retention.rs`**: every `retention_interval_secs`, trims flips only for checks
+  whose `(n_pings, status)` changed since the last pass, 200 checks per transaction. It
+  also deletes `sent` and `failed` outbox rows older than 7 days and old login-limiter
+  rows. It does not trim pings (the merge does).
 
 **Shared logic.** `service/checks.rs` and `service/channels.rs` hold the operations
 used by both the REST API (`http/api/v1/`, which keeps only JSON shapes, handlers and
