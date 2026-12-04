@@ -1185,7 +1185,9 @@ async fn merge_conflict_replaces_and_counts() {
     // The same number staged twice: the later one (higher id) wins.
     ins("pings_new", 22, 9, "plain again").await;
 
-    let stats = pings::merge_staged(&pool, 100).await.unwrap();
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
     assert_eq!(stats.conflicts, 2);
     assert_eq!(stats.moved, 3);
     let rows: Vec<(i64, i64, String)> =
@@ -1203,7 +1205,9 @@ async fn merge_conflict_replaces_and_counts() {
     );
     assert_eq!(count(&pool, "pings_new").await, 0);
     // A merge with nothing staged moves and counts nothing.
-    let stats = pings::merge_staged(&pool, 100).await.unwrap();
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
     assert_eq!((stats.moved, stats.conflicts), (0, 0));
 }
 
@@ -1224,7 +1228,9 @@ async fn merge_conflict_outside_k_is_not_counted() {
     for n in [7, 8, 9, 10] {
         stage(&pool, seq, n).await;
     }
-    let stats = pings::merge_staged(&pool, 2).await.unwrap();
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 2)
+        .await
+        .unwrap();
     assert_eq!((stats.moved, stats.conflicts), (2, 0));
     assert_eq!(ns(&pool, seq).await, vec![9, 10]);
 }
@@ -1282,13 +1288,17 @@ async fn merge_keeps_newest_k_per_check() {
         }
         seqs.push(seq);
     }
-    pings::merge_staged(&pool, 100).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
     for &seq in &seqs {
         for n in 6..=7 {
             stage(&pool, seq, n).await;
         }
     }
-    let stats = pings::merge_staged(&pool, 3).await.unwrap();
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 3)
+        .await
+        .unwrap();
     assert_eq!(stats.moved, 6);
     for &seq in &seqs {
         assert_eq!(ns(&pool, seq).await, vec![5, 6, 7]);
@@ -1304,7 +1314,9 @@ async fn merge_hot_check_keeps_newest_k() {
     for n in 1..=10 {
         stage(&pool, seq, n).await;
     }
-    let stats = pings::merge_staged(&pool, 3).await.unwrap();
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 3)
+        .await
+        .unwrap();
     assert_eq!(stats.moved, 3);
     assert_eq!(ns(&pool, seq).await, vec![8, 9, 10]);
     assert_eq!(count(&pool, "pings_new").await, 0);
@@ -1319,15 +1331,21 @@ async fn merge_after_k_change_keeps_newest() {
     for n in 1..=6 {
         stage(&pool, seq, n).await;
     }
-    pings::merge_staged(&pool, 5).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 5)
+        .await
+        .unwrap();
     assert_eq!(ns(&pool, seq).await, vec![2, 3, 4, 5, 6]);
     stage(&pool, seq, 7).await;
-    pings::merge_staged(&pool, 2).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 2)
+        .await
+        .unwrap();
     assert_eq!(ns(&pool, seq).await, vec![6, 7]);
     // K raised again: the window 6..=9 is whole (6 and 7 were kept).
     stage(&pool, seq, 8).await;
     stage(&pool, seq, 9).await;
-    pings::merge_staged(&pool, 4).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 4)
+        .await
+        .unwrap();
     assert_eq!(ns(&pool, seq).await, vec![6, 7, 8, 9]);
 }
 
@@ -1341,9 +1359,13 @@ async fn merge_untouched_check_keeps_rows() {
         stage(&pool, a, n).await;
         stage(&pool, b, n).await;
     }
-    pings::merge_staged(&pool, 100).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
     stage(&pool, a, 6).await;
-    pings::merge_staged(&pool, 2).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 2)
+        .await
+        .unwrap();
     assert_eq!(ns(&pool, a).await, vec![5, 6]);
     assert_eq!(ns(&pool, b).await, vec![1, 2, 3, 4, 5]);
 }
@@ -1372,10 +1394,14 @@ async fn merge_spans_several_groups() {
     };
     stage_all(1).await;
     stage_all(2).await;
-    pings::merge_staged(&pool, 100).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
     assert_eq!(count(&pool, "pings_main").await, 2 * CHECKS as i64);
     stage_all(3).await;
-    let stats = pings::merge_staged(&pool, 1).await.unwrap();
+    let stats = pings::merge_staged(&mut pool.acquire().await.unwrap(), 1)
+        .await
+        .unwrap();
     assert_eq!(stats.moved, CHECKS as u64);
     assert_eq!(count(&pool, "pings_main").await, CHECKS as i64);
     let not_newest: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings_main WHERE n <> 3")
@@ -1409,11 +1435,15 @@ async fn merge_skips_deleted_check() {
         stage(&pool, gone, n).await;
         stage(&pool, kept, n).await;
     }
-    pings::merge_staged(&pool, 100).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+        .await
+        .unwrap();
     stage(&pool, gone, 5).await;
     stage(&pool, kept, 5).await;
     checks::delete(&pool, c.id).await.unwrap();
-    pings::merge_staged(&pool, 3).await.unwrap();
+    pings::merge_staged(&mut pool.acquire().await.unwrap(), 3)
+        .await
+        .unwrap();
     assert!(ns(&pool, gone).await.is_empty());
     assert_eq!(ns(&pool, kept).await, vec![3, 4, 5]);
 }
@@ -1494,4 +1524,75 @@ fn pending_migrations_counts_unapplied() {
         .count();
     assert_eq!(pending_migrations(&[]), files);
     assert_eq!(pending_migrations(&[1]), files - 1);
+}
+
+/// Why the merge takes the write lock up front. In WAL mode a deferred
+/// transaction that read first and writes later cannot wait for the lock: if
+/// another connection committed in between, its snapshot is stale and the
+/// write fails at once with SQLITE_BUSY_SNAPSHOT (517); `busy_timeout` does not
+/// apply. This pins that SQLite behaviour, the cause of merge failures seen
+/// under load while retention committed.
+#[tokio::test]
+async fn deferred_read_then_write_fails_after_another_commit() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    let mut a = pool.acquire().await.unwrap();
+    let mut b = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *a).await.unwrap();
+    let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pings_new")
+        .fetch_one(&mut *a)
+        .await
+        .unwrap();
+    stage_on(&mut b, seq, 1).await;
+    let err = sqlx::query("DELETE FROM pings_main")
+        .execute(&mut *a)
+        .await
+        .unwrap_err();
+    let code = err.as_database_error().and_then(|e| e.code()).unwrap();
+    assert_eq!(code, "517", "{err}");
+    sqlx::query("ROLLBACK").execute(&mut *a).await.unwrap();
+}
+
+/// Stage ping `n` on a given connection (autocommit).
+async fn stage_on(conn: &mut sqlx::SqliteConnection, seq: i64, n: i64) {
+    sqlx::query(
+        "INSERT INTO pings_new (check_seq, n, kind, received_at, method, body) \
+         VALUES (?, ?, 0, 1000, 0, '')",
+    )
+    .bind(seq)
+    .bind(n)
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+/// A merge started while another connection holds the write lock waits for it
+/// (`busy_timeout`) instead of failing, and then merges everything.
+#[tokio::test]
+async fn merge_waits_for_another_writer() {
+    let (pool, _d) = test_pool().await;
+    let seq = merge_check(&pool).await;
+    for n in 1..=3 {
+        stage(&pool, seq, n).await;
+    }
+    let mut other = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    stage_on(&mut other, seq, 4).await;
+    let merge = tokio::spawn({
+        let pool = pool.clone();
+        async move { pings::merge_staged(&mut pool.acquire().await.unwrap(), 100).await }
+    });
+    // Let the merge start and run into the held lock, then release it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    if merge.is_finished() {
+        panic!("the merge did not wait: {:?}", merge.await.unwrap());
+    }
+    sqlx::query("COMMIT").execute(&mut *other).await.unwrap();
+    let stats = merge.await.unwrap().expect("merge waits, then succeeds");
+    assert_eq!(stats.moved, 4);
+    assert_eq!(ns(&pool, seq).await, vec![1, 2, 3, 4]);
+    assert_eq!(count(&pool, "pings_new").await, 0);
 }

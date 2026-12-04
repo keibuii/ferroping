@@ -25,9 +25,8 @@
 //!   the "drain" flag to `true`; the writer sees it even while other `Sender`s
 //!   of its channel are still alive.
 //! - `PoolConnection`: a connection checked out of the pool. The writer keeps
-//!   one for its whole life, so its per-connection settings stay its own.
-//! - `impl Acquire<'c>`: one function that accepts either a pool or a single
-//!   connection (`merge_or_warn`, which calls `db::pings::merge_staged`).
+//!   one for its whole life, so its per-connection settings stay its own (the
+//!   merge, `merge_or_warn` → `db::pings::merge_staged`, runs on it too).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -359,12 +358,13 @@ const MERGE_EVERY_BATCHES: u32 = 10;
 ///
 /// Staged pings that replaced a stored one with the same number are counted
 /// and logged once per merge: they mean the history was edited or restored.
-pub(crate) async fn merge_or_warn<'c>(
-    conn: impl sqlx::Acquire<'c, Database = Sqlite>,
-    metrics: &Metrics,
-    keep: u32,
-) {
-    match merge_staged(conn, keep).await {
+pub(crate) async fn merge_or_warn(conn: &mut sqlx::SqliteConnection, metrics: &Metrics, keep: u32) {
+    note_merge(metrics, merge_staged(conn, keep).await);
+}
+
+/// Count and log the outcome of one merge (see [`merge_or_warn`]).
+fn note_merge(metrics: &Metrics, res: Result<crate::db::pings::MergeStats, sqlx::Error>) {
+    match res {
         Ok(stats) => {
             metrics.merge_failing.store(false, Ordering::Relaxed);
             if stats.conflicts > 0 {
@@ -561,9 +561,17 @@ impl WriterDb {
     }
 
     async fn merge(&mut self) {
-        match self.conn.as_mut() {
-            Some(conn) => merge_or_warn(&mut **conn, &self.metrics, self.keep).await,
-            None => merge_or_warn(&self.pool, &self.metrics, self.keep).await,
+        // Without a connection (a broken one was dropped), get one the way a
+        // batch does, and keep it: `merge_staged` runs on one connection.
+        if self.conn.is_none() {
+            match tokio::time::timeout(RETRY_MAX, self.pool.acquire()).await {
+                Ok(Ok(conn)) => self.conn = Some(conn),
+                Ok(Err(e)) => return note_merge(&self.metrics, Err(e)),
+                Err(_) => return note_merge(&self.metrics, Err(sqlx::Error::PoolTimedOut)),
+            }
+        }
+        if let Some(conn) = self.conn.as_mut() {
+            merge_or_warn(conn, &self.metrics, self.keep).await;
         }
     }
 

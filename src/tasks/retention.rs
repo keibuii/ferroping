@@ -181,7 +181,9 @@ mod tests {
     async fn retention_leaves_pings_alone() {
         let (pool, _d) = db::tests::test_pool().await;
         let id = check_with_pings(&pool, 10).await;
-        crate::db::pings::merge_staged(&pool, 100).await.unwrap();
+        crate::db::pings::merge_staged(&mut pool.acquire().await.unwrap(), 100)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO pings (check_seq, n, kind, received_at, method, body) VALUES ((SELECT seq FROM checks WHERE id = ?), 11, 0, ?, 0, 'x')")
             .bind(id.to_string())
             .bind(t0().timestamp_millis())

@@ -6,9 +6,8 @@
 //! `merge_staged` touches the two tables directly.
 //!
 //! Rust concepts shown here:
-//! - `impl Acquire<'c>`: one function that accepts either a pool or a single
-//!   connection, so the writer can merge on its own connection and tests on the
-//!   pool.
+//! - `Connection::begin_with`: a transaction opened by a chosen statement
+//!   (`BEGIN IMMEDIATE`) instead of sqlx's default deferred `BEGIN`.
 //! - `slice::chunks(n)`: cutting the merged checks into fixed-size groups, each
 //!   trimmed and copied before the next.
 //! - Iterator chains (`into_iter().map(..).collect::<Result<_, _>>()`) that turn
@@ -21,7 +20,6 @@ use super::{DbError, DbResult, SqlitePool, parse_enum, parse_ts};
 use crate::domain::model::{CheckId, Flip, PingKind};
 use crate::domain::state::PingRecord;
 use chrono::{DateTime, Utc};
-use sqlx::Sqlite;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // The helpers below are the compact column encodings of migration 0002: the
@@ -258,15 +256,22 @@ pub(crate) const MERGE_INSERT_SQL: &str = "INSERT INTO pings_main \
 /// `pings_new`'s AUTOINCREMENT makes that impossible on normal paths (only a
 /// hand edit could cause it).
 ///
-/// Safe to call from any connection at any time: it is one transaction, and
-/// SQLite runs write transactions one after another. The writer passes its own
-/// connection; tests pass the pool.
-pub async fn merge_staged<'c>(
-    conn: impl sqlx::Acquire<'c, Database = Sqlite>,
+/// Safe to call from any connection at any time: it is one `IMMEDIATE`
+/// transaction, so it waits (up to `busy_timeout`) for another writer instead
+/// of failing. It takes one connection, not a pool: the transaction and the
+/// temp table both live on it. The writer passes its own.
+pub async fn merge_staged(
+    conn: &mut sqlx::SqliteConnection,
     keep: u32,
 ) -> Result<MergeStats, sqlx::Error> {
     let keep = i64::from(keep);
-    let mut tx = conn.begin().await?;
+    // `BEGIN IMMEDIATE` takes the write lock now, waiting for it under
+    // `busy_timeout`. A plain (deferred) BEGIN would read pings_new first and
+    // ask for the lock only at the first write; SQLite cannot wait at that
+    // point (the read snapshot would go stale), so if another connection
+    // (retention, the API) writes meanwhile the merge fails at once with
+    // SQLITE_BUSY or SQLITE_BUSY_SNAPSHOT.
+    let mut tx = sqlx::Connection::begin_with(conn, "BEGIN IMMEDIATE").await?;
     sqlx::query(MERGE_MAX_SQL).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM temp.merge_max")
         .execute(&mut *tx)
