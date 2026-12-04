@@ -319,6 +319,9 @@ async fn run(
                 let id = &ids[idx];
                 i += concurrency;
                 // `fetch_xor(true)` flips the toggle and returns its old value.
+                // The toggle advances when the request is sent, whatever the
+                // answer: if this ping is lost (a 503), the next one to the same
+                // check repeats the state it already has and flips nothing.
                 let fail = next_fail
                     .get(idx)
                     .is_some_and(|t| t.fetch_xor(true, Ordering::Relaxed));

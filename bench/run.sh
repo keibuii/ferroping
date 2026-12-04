@@ -236,6 +236,7 @@ run_scenario() { # name base container-to-measure...
   # 0002 work, the conflict counter with migration 0002).
   local flip_delay; flip_delay=$(metric ferroping_flip_commit_delay_max_seconds)
   local conflicts; conflicts=$(metric ferroping_ping_number_conflicts_total)
+  local merge_errors; merge_errors=$(metric ferroping_merge_errors_total)
   local fails; fails=$(metric 'ferroping_pings_total{kind="fail"}')
   {
     # Rows actually committed to SQLite during the load window: the honest
@@ -250,6 +251,7 @@ run_scenario() { # name base container-to-measure...
     [ "$FLIP_CHECKS" != "0" ] && echo "fail_pings    ${fails:-n/a} (since start)"
     [ -n "$flip_delay" ] && echo "flip_commit_delay_max $flip_delay s"
     [ -n "$conflicts" ] && echo "ping_number_conflicts $conflicts"
+    [ -n "$merge_errors" ] && echo "merge_errors  $merge_errors (since start)"
     [ -n "$extra" ] && echo "extra        $extra"
     if [ -s "$OUT/$name.samples" ]; then
       # saved/s between consecutive samples: shows dips (e.g. retention passes).

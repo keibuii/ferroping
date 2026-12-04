@@ -661,9 +661,11 @@ one run each.
 | | req/s | 2xx/s | **saved/s (600 s)** | p99 | load RSS | flip delay max | DB after stop |
 |---|---|---|---|---|---|---|---|
 | main | 46 935 | 12 317 | **12 158** | 4.55 ms | 151 MiB | **28.04 s** | **224 264 192 B** |
-| branch | 48 657 | 31 868 | **31 701** (2.6×) | 3.82 ms | 90 MiB | **8.22 s** | **79 446 016 B** |
+| branch | 48 657 | 31 868 | **31 701** (2.6×, inflated: see below) | 3.82 ms | 90 MiB | **8.22 s** | **79 446 016 B** |
 
-Saved/s in 20 s windows (from the 2 s samples; the first and last sample are dropped):
+Saved/s in non-overlapping 20 s windows, from the 2 s samples. Each window runs from one
+sample to the first sample at least 19.5 s later; the first and last sample of the run
+are dropped:
 
 | | median | min (% of median) | windows below 70% of median |
 |---|---|---|---|
@@ -679,9 +681,14 @@ Saved/s in 20 s windows (from the 2 s samples; the first and last sample are dro
 
 **Confounders.** The prefill runs 30 s rounds until the DB holds 120 pings per check:
 main needed two rounds (2 309 661 pings saved, ~230 per check), the branch one
-(1 270 495, ~127 per check). Main's first retention passes therefore had more to delete,
-which weighs on its first minute and on its final DB size. The branch passes both targets
-by a wide margin, so this does not change the verdict.
+(1 270 495, ~127 per check), 1.8× more. Main's retention passes therefore had more to
+delete, which weighs on its whole run, not only its first minute. **The 2.6× saved/s is
+inflated by this and is not the speed-up of the design.** The rerun below had an equal
+prefill by chance (two rounds on both sides) and gives 2.5×. The windows target does not
+depend on main's run: it compares the branch with its own median. The DB size is a
+high-water mark: SQLite files never shrink, so the size after stop also counts the
+freelist and the extra prefill main wrote. See the verdict table, and the live-data
+numbers in the rerun below.
 
 **Merge failures on the branch (not on main).** The branch logged 20 `merging staged
 pings failed; will retry` warnings, `database is locked` (18 × code 5 `SQLITE_BUSY`,
@@ -691,8 +698,45 @@ nothing was lost, but `ferroping_merge_failing` was 1 for those seconds. The lik
 not verified: `merge_staged` opens a deferred transaction, reads the main database (the
 conflict count) and then writes to it. If retention holds the write lock or has committed
 since that read, SQLite returns `SQLITE_BUSY` at the upgrade at once, without the busy
-timeout. `BEGIN IMMEDIATE` for the merge would avoid that. Left to the owner (the merge code is
-out of scope for this task).
+timeout. `BEGIN IMMEDIATE` for the merge would avoid that. *Fixed in `fa08c97`; no merge failure
+in the rerun below.*
+
+### 2026-12-04, later: branch rerun after the merge lock fix
+
+Branch at `fa08c97679c64db06f92d46b74872ca2e54fac2e` (the merge transaction starts with
+`BEGIN IMMEDIATE`), ferroping
+`sha256:355e3b6343af321e7ed644609ec1d8d0cbcbe39c32bdad795d280061202e6aeb`, loadgen
+`sha256:ec26e8cfe3d7b62ca8a64d09c6e0ebc436b1ee4aaf782eb88e422730bdae1ba0` (the same code
+plus a comment). Same command, fresh volume, one run, host load 3.0–4.1. `run.sh` now also
+prints `ferroping_merge_errors_total`.
+
+This time the prefill also took two rounds and saved 2 282 561 pings (~228 per check),
+close to main's 2 309 661 (~231). **So this run, not the first branch run, is the
+fair comparison with main's retention run.**
+
+| | main (above) | branch, first run | **branch after fix** |
+|---|---|---|---|
+| prefill pings saved | 2 309 661 | 1 270 495 | **2 282 561** |
+| saved/s (600 s) | 12 158 | 31 701 | **30 459** (2.5× main, equal prefill) |
+| 20 s windows: min / median | 3 966 / 10 665 (37%) | 24 602 / 32 338 (76%) | **22 592 / 30 815 (73%)**, none below 70% |
+| 2 s intervals with 0 saved | 5 | 3 | **0** (none below 5 000/s) |
+| merge warnings / `ferroping_merge_errors_total` | n/a | 20 / not printed | **0 / 0** (so `ferroping_merge_failing` never set) |
+| flip delay max | 28.04 s | 8.22 s | 5.87 s |
+| p99 | 4.55 ms | 3.82 ms | 4.12 ms |
+| DB file after stop | 224 264 192 B | 79 446 016 B | **67 551 232 B** |
+| live data, (page_count − freelist_count) × page_size | not available | not available | **61 046 784 B** (4 123 pages, 397 free, 16 KiB) |
+| pings stored | not available | not available | **1 000 000** (exactly 100 per check, all in `pings_main`) |
+
+Main's live size is not available: its volume was removed after the run, and getting it
+needs a full rerun. With an equal prefill the branch's file is 30% of main's, so the
+size target is met on a fair basis for the file size. It is not met on a fair basis for
+live data, which was not measured on main.
+
+**One retention error after the fix.** No merge failed, but one retention pass
+failed: `retention failed`, `database is locked` (code 5, at +12 min). With the merge now
+taking the write lock at its start, a retention transaction can lose the same race. The
+next pass (60 s later) succeeded. Retention now only trims flips and the outbox, so
+nothing was lost, but it is logged at ERROR. Not investigated further.
 
 ### Paced 20 000/s, 100 000 checks, with flips
 
@@ -733,10 +777,12 @@ fail pings per run. Outside the flip phase both builds save the same 20–25k/s.
 
 | Target | Result |
 |---|---|
-| Retention scenario: no 20 s window below 70% of the run's median saved/s (branch) | **Pass**: min 76% (main: 37%, 7 windows below) |
-| Paced 20 000/s: saved/s within 5% of main | **Pass, narrowly**: 95.9% of the mean, 95.7% of the median (ten runs each; single runs spread 14 169–19 636) |
-| Flip delay max ≤ main + 0.5 s (paced) | **Pass**: 9.622 s against 9.659 s (median of the ten maxima 9.44 s against 9.17 s, +0.27 s) |
-| Flip delay max ≤ main + 0.5 s (retention) | **Pass**: 8.22 s against 28.04 s |
-| DB size at the end of the retention scenario ≤ main | **Pass**: 79.4 MB against 224.3 MB (main prefilled ~1.8× more pings, see above) |
+| Retention scenario: no 20 s window below 70% of the run's median saved/s (branch) | **Pass**: min 76% in the first run, 73% after the lock fix with an equal prefill (main: 37%, 7 windows below) |
+| Paced 20 000/s: saved/s within 5% of main | **Pass, narrowly; not distinguishable from main.** 95.9% of the mean, 95.7% of the median. That is within run-to-run noise: single runs spread 14 169–19 636 on main and 14 625–18 446 on the branch, and the result rests on how many runs left the flip phase early |
+| Flip delay max ≤ main + 0.5 s (paced) | **Pass, but not discriminating**: 9.622 s against 9.659 s. The delay is the queue wait of the initial `new → up` flip phase under backlog, the same on both sides; no run measures flip latency while a merge runs |
+| Flip delay max ≤ main + 0.5 s (retention) | **Pass, but not discriminating**: 8.22 s against 28.04 s. Under overload the delay is again mostly queue wait (main's is long because its retention passes stall the writer), not a flip waiting on a merge |
+| DB size at the end of the retention scenario ≤ main | First run: **met in letter only**: the branch's file was not larger (79.4 MB against 224.3 MB), but the runs started from different amounts of data (1.8×). After the fix, with an equal prefill: **pass on file size** (67.6 MB against 224.3 MB; branch live data 61.0 MB, 100 pings per check). Main's live data was not measured |
 
-Spec §7 also asks for flip-latency p99. Only the maximum is measured.
+Spec §7 also asks for flip-latency p99. Only the maximum is measured. A discriminating
+flip-latency test would send flips at a light paced load (so the queue is short) and
+time each one, separating those that land during a merge.
