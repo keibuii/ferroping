@@ -99,6 +99,8 @@ public `listen`). It exits 1 if the configuration is invalid.
 - `ferroping.env`: the secrets, a generated dashboard password and API key, for
   `docker --env-file`, Compose `env_file` or systemd `EnvironmentFile`. ferroping
   does not read it itself. Keep it out of git.
+  [`examples/ferroping.env.example`](examples/ferroping.env.example) is the same
+  file to fill in by hand.
 
 Edit them, then run `ferroping --config ferroping.toml` with the env file loaded.
 Other names: `ferroping init-config /etc/ferroping/ferroping.toml --env-file
@@ -267,7 +269,9 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 - `docker-compose.caddy-unix.yml` with `Caddyfile.unix`: behind Caddy over a unix
   socket (no TCP port between them; about 19% more pings/s on one CPU);
 - `ferroping.service`: a hardened systemd unit, ready for nginx over a unix socket
-  (`Group=www-data`, everything but the socket private).
+  (`Group=www-data`, everything but the socket private);
+- `ferroping.toml`: every key, explained, set up for a server behind a proxy;
+- `ferroping.env.example`: the secrets as an env file to fill in.
 
 **Unix socket checklist.** Whoever can connect to the socket is trusted to set
 `X-Forwarded-For`, so only the proxy may reach it:
@@ -282,7 +286,8 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
 The Compose files read the admin password (and, for `docker-compose.yml`, the API
 key) from your shell or an `.env` file next to them, and refuse to start without
-them: `FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`.
+them: `FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`, or
+`cp ferroping.env.example .env`, fill it in, then `docker compose up -d`.
 
 ### Health endpoints
 

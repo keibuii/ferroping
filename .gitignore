@@ -4,6 +4,7 @@
 *.db-shm
 *.db-wal
 .env
+ferroping.env
 .superpowers/
 bench/loadgen/target/
 bench/ringbench/target/

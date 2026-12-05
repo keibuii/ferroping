@@ -88,6 +88,8 @@ không bao giờ ghi đè file có sẵn:
 - `ferroping.env`: các giá trị bí mật, gồm mật khẩu dashboard và API key được sinh
   ngẫu nhiên, để dùng với `docker --env-file`, `env_file` của Compose hoặc
   `EnvironmentFile` của systemd. ferroping không tự đọc file này. Đừng đưa nó vào git.
+  [`examples/ferroping.env.example`](examples/ferroping.env.example) là file mẫu
+  tương tự để tự điền tay.
 
 Sửa hai file đó, rồi chạy `ferroping --config ferroping.toml` sau khi đã nạp file env.
 Đặt tên khác: `ferroping init-config /etc/ferroping/ferroping.toml --env-file
@@ -256,7 +258,9 @@ Thư mục [`examples/`](examples/) có:
 - `docker-compose.caddy-unix.yml` kèm `Caddyfile.unix`: chạy sau Caddy qua unix
   socket (không có cổng TCP giữa hai bên; lưu nhiều hơn khoảng 19% ping/s trên một CPU);
 - `ferroping.service`: unit systemd đã được siết bảo mật, sẵn sàng cho nginx qua unix
-  socket (`Group=www-data`, mọi thứ trừ socket đều riêng tư).
+  socket (`Group=www-data`, mọi thứ trừ socket đều riêng tư);
+- `ferroping.toml`: đủ mọi key kèm giải thích, cấu hình cho server chạy sau proxy;
+- `ferroping.env.example`: các giá trị bí mật dưới dạng file env để điền vào.
 
 **Danh sách kiểm tra cho unix socket.** Ai kết nối được vào socket thì được tin
 khi đặt `X-Forwarded-For`, nên chỉ proxy được phép chạm tới nó:
@@ -271,7 +275,8 @@ khi đặt `X-Forwarded-For`, nên chỉ proxy được phép chạm tới nó:
 
 Các file Compose đọc mật khẩu admin (và, với `docker-compose.yml`, cả API key) từ
 shell hoặc từ file `.env` nằm cạnh chúng, và không chịu khởi động nếu thiếu:
-`FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`.
+`FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`, hoặc
+`cp ferroping.env.example .env`, điền giá trị rồi `docker compose up -d`.
 
 ### Endpoint sức khỏe
 

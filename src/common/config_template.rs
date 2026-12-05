@@ -279,6 +279,25 @@ mod tests {
         });
     }
 
+    /// `examples/ferroping.env.example` names every variable the generated
+    /// env file sets, so the two cannot drift apart.
+    #[test]
+    fn the_env_example_has_every_generated_variable() {
+        let example = include_str!("../../examples/ferroping.env.example");
+        let generated = env_file("a", "b", "c");
+        for line in generated.lines() {
+            let line = line.trim_start_matches("# ");
+            if let Some((key, _)) = line.split_once('=')
+                && key.starts_with("FERROPING_")
+            {
+                assert!(
+                    example.contains(&format!("{key}=")),
+                    "{key} missing from the example"
+                );
+            }
+        }
+    }
+
     #[test]
     fn quoting_escapes_backslashes_and_quotes() {
         assert_eq!(quoted(r#"C:\a "b""#), r#""C:\\a \"b\"""#);
