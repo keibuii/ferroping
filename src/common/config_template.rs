@@ -1,5 +1,6 @@
-//! The config file `ferroping init-config` writes: every key, set to the
-//! built-in default, with a comment saying what it does.
+//! The files `ferroping init-config` writes: the config file (every key, set
+//! to the built-in default, with a comment saying what it does) and, on
+//! request, an env file with freshly generated secrets.
 //!
 //! The values are not typed into the text: they are formatted from
 //! [`Config::default`], so the file always shows the defaults of the binary that
@@ -93,7 +94,10 @@ max_connections = {max_connections}
 # startup, so give ferroping a folder of its own.
 data_dir = {data_dir}
 
-# --- Access (secrets: better set as environment variables) ---
+# --- Access ---
+# These are secrets: keep them out of this file and set them as environment
+# variables (`ferroping init-config --env-file ferroping.env` writes them,
+# generated), so this file can be shared or kept in git.
 
 # Dashboard password. Unset: nobody can log in to the dashboard.
 # admin_password = "change-me"
@@ -160,6 +164,7 @@ writer_cache_mb = {writer_cache_mb}
 # Serve Prometheus metrics at /metrics.
 metrics_enabled = {metrics_enabled}
 # Require "Authorization: Bearer <token>" on /metrics (must not be empty).
+# A secret: better FERROPING_METRICS_TOKEN.
 # metrics_token = "change-me"
 # "pretty" for people reading a terminal, "json" for a log collector.
 log_format = {log_format}
@@ -170,6 +175,36 @@ log_format = {log_format}
 # 192.168/16, 100.64/10, fc00::/7, fe80::/10). Cloud metadata, 0.0.0.0,
 # multicast and broadcast stay blocked either way.
 allow_private_targets = {allow_private_targets}
+"#
+    )
+}
+
+/// The env file with the secrets, given freshly generated values.
+///
+/// Values must be plain `[0-9a-f]` text: Docker's `--env-file` keeps quotes as
+/// part of the value while systemd's `EnvironmentFile=` and a shell strip them,
+/// so only a value that needs no quoting reads the same everywhere.
+pub fn env_file(admin_password: &str, api_key: &str, metrics_token: &str) -> String {
+    format!(
+        r#"# ferroping secrets, written by `ferroping init-config`. Keep this file private
+# (it was created with mode 0600) and out of git.
+#
+# ferroping does not read this file itself; load it with one of:
+#   docker run --env-file <this file> ...
+#   Docker Compose:  env_file: [<this file>]
+#   systemd:         EnvironmentFile=<this file>
+#   a shell:         set -a; . ./<this file>; set +a
+# Variables set here override the config file.
+
+# Dashboard password (the login form asks only for it).
+FERROPING_ADMIN_PASSWORD={admin_password}
+# REST API key: send it as "Authorization: Bearer <key>".
+FERROPING_API_KEY={api_key}
+# Uncomment to require "Authorization: Bearer <token>" on /metrics.
+# FERROPING_METRICS_TOKEN={metrics_token}
+# The session cookie key is generated into <data_dir>/secret.key on first start.
+# Set FERROPING_SECRET_KEY (base64, at least 64 bytes) only to share one key
+# between hosts.
 "#
     )
 }
@@ -213,6 +248,35 @@ mod tests {
                 "`{f}` is missing from the template"
             );
         }
+    }
+
+    /// The env file, loaded as environment variables over the template, gives
+    /// a valid config with those secrets; only `FERROPING_*` keys and values
+    /// that need no quoting.
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Jail's closure signature
+    fn the_env_file_loads_over_the_template() {
+        let text = env_file("pw0123", "abc456", "def789");
+        figment::Jail::expect_with(|jail| {
+            for line in text
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.is_empty())
+            {
+                let (key, value) = line.split_once('=').expect("KEY=VALUE");
+                assert!(key.starts_with("FERROPING_"), "{key}");
+                assert!(value.chars().all(|c| c.is_ascii_alphanumeric()), "{value}");
+                jail.set_env(key, value);
+            }
+            let cfg = Config::from_figment(
+                Figment::from(Toml::string(&default_toml()))
+                    .merge(figment::providers::Env::prefixed("FERROPING_")),
+            )
+            .expect("valid");
+            assert_eq!(cfg.admin_password.as_deref(), Some("pw0123"));
+            assert_eq!(cfg.api_key.as_deref(), Some("abc456"));
+            assert_eq!(cfg.metrics_token, None, "commented out");
+            Ok(())
+        });
     }
 
     #[test]

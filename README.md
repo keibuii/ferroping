@@ -95,6 +95,11 @@ public `listen`). It exits 1 if the configuration is invalid.
 its default and a comment on each; edit it and run `ferroping --config
 ferroping.toml`. It never overwrites a file; without a path it prints the file
 (`docker run --rm ghcr.io/keibuii/ferroping:latest init-config > ferroping.toml`).
+With `--env-file ferroping.env` it also writes the secrets (a generated dashboard
+password and API key) into an env file for `docker --env-file`, Compose `env_file`
+or systemd `EnvironmentFile`. Keep secrets (`admin_password`, `api_key`,
+`metrics_token`, `secret_key`) in the environment rather than in the TOML file, so
+the TOML file can be shared or kept in git.
 The Docker images set `FERROPING_LISTEN` and `FERROPING_DATA_DIR`, which override
 `listen` and `data_dir` in the file.
 

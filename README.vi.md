@@ -85,6 +85,11 @@ File chạy gửi thông báo qua HTTPS bằng chứng chỉ CA của hệ đi�
 ferroping.toml`. Lệnh không bao giờ ghi đè file có sẵn; không truyền đường dẫn thì
 in file ra màn hình
 (`docker run --rm ghcr.io/keibuii/ferroping:latest init-config > ferroping.toml`).
+Thêm `--env-file ferroping.env` thì lệnh ghi thêm các giá trị bí mật (mật khẩu
+dashboard và API key được sinh ngẫu nhiên) vào một file env để dùng với
+`docker --env-file`, `env_file` của Compose hoặc `EnvironmentFile` của systemd. Nên
+để các giá trị bí mật (`admin_password`, `api_key`, `metrics_token`, `secret_key`)
+trong biến môi trường thay vì file TOML, để file TOML có thể chia sẻ hoặc đưa vào git.
 Image Docker đặt sẵn `FERROPING_LISTEN` và `FERROPING_DATA_DIR`, nên hai biến này ghi
 đè `listen` và `data_dir` trong file.
 

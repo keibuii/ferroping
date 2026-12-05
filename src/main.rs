@@ -3,8 +3,9 @@
 //! the library crate so integration tests can start the app in-process.
 //!
 //! Subcommands: none (run the server), `check-config` (validate and print the
-//! configuration), `init-config [PATH]` (write a commented config file with the
-//! defaults), `healthcheck` (probe a running server, for container
+//! configuration), `init-config [PATH] [--env-file PATH]` (write a commented
+//! config file with the defaults, and an env file with generated secrets),
+//! `healthcheck` (probe a running server, for container
 //! `HEALTHCHECK`s) and `backup <DEST>` (copy the database, even while the
 //! server runs).
 //!
@@ -47,6 +48,11 @@ enum Command {
     InitConfig {
         /// Where to write it; created with mode 0600. Without it: standard output.
         path: Option<PathBuf>,
+        /// Also write an env file here (mode 0600, must not exist) holding
+        /// a generated dashboard password and API key, for `docker --env-file`,
+        /// Compose `env_file` or systemd `EnvironmentFile`.
+        #[arg(long, value_name = "PATH")]
+        env_file: Option<PathBuf>,
     },
     /// Probe a running server and exit 0 (healthy) or 1. For container HEALTHCHECKs.
     Healthcheck {
@@ -67,8 +73,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // Before loading the configuration: writing the defaults must work even
     // when the current file or environment is broken.
-    if let Some(Command::InitConfig { path }) = &cli.command {
-        return init_config(path.as_deref());
+    if let Some(Command::InitConfig { path, env_file }) = &cli.command {
+        return init_config(path.as_deref(), env_file.as_deref());
     }
     let cfg = Config::load(cli.config.as_deref()).context("failed to load configuration")?;
     match cli.command {
@@ -115,16 +121,48 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Write the default config file to `path`, or print it.
-fn init_config(path: Option<&Path>) -> anyhow::Result<()> {
+/// Write the default config file to `path` (or print it) and, if asked, an
+/// env file with generated secrets. Neither file may exist yet; both are
+/// checked before either is written.
+fn init_config(path: Option<&Path>, env_path: Option<&Path>) -> anyhow::Result<()> {
+    for p in path.into_iter().chain(env_path) {
+        anyhow::ensure!(
+            !p.exists(),
+            "{} already exists (an existing file is never overwritten)",
+            p.display()
+        );
+    }
+    if let Some(env_path) = env_path {
+        // 122 random bits per UUID v4, from the OS's random source.
+        let hex = || uuid::Uuid::new_v4().simple().to_string();
+        let text = config_template::env_file(&hex(), &format!("{}{}", hex(), hex()), &hex());
+        write_private(env_path, &text)?;
+        // Not printed: the output may end up in a log or a terminal recording.
+        eprintln!(
+            "wrote {} with a generated dashboard password and API key",
+            env_path.display()
+        );
+    }
     let text = config_template::default_toml();
-    let Some(path) = path else {
-        print!("{text}");
-        return Ok(());
-    };
+    match path {
+        Some(path) => {
+            write_private(path, &text)?;
+            eprintln!(
+                "wrote {}; run with --config {}",
+                path.display(),
+                path.display()
+            );
+        }
+        None => print!("{text}"),
+    }
+    Ok(())
+}
+
+/// Create `path` with mode 0600 (owner only) and write `text`; never
+/// overwrites an existing file.
+fn write_private(path: &Path, text: &str) -> anyhow::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    // Secrets may be added to it later, so only the owner can read it.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut file = opts.open(path).with_context(|| {
@@ -134,11 +172,5 @@ fn init_config(path: Option<&Path>) -> anyhow::Result<()> {
         )
     })?;
     file.write_all(text.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))?;
-    println!(
-        "wrote {}; run with --config {}",
-        path.display(),
-        path.display()
-    );
-    Ok(())
+        .with_context(|| format!("cannot write {}", path.display()))
 }
