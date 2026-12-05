@@ -129,6 +129,34 @@ impl ChannelForm {
     }
 }
 
+/// The config keys the form edits for `kind`. Any other key of a stored
+/// config (a Telegram `api_base`, set through the API) is not on the form.
+fn form_keys(kind: ChannelKind) -> &'static [&'static str] {
+    match kind {
+        ChannelKind::Webhook => &["url"],
+        ChannelKind::Telegram => &["bot_token", "chat_id", "message_thread_id"],
+        ChannelKind::Slack | ChannelKind::Discord => &["webhook_url"],
+    }
+}
+
+/// The stored config with the edit form's fields laid over it: keys the form
+/// does not show are kept, and a form key left out (an emptied topic id) is
+/// removed.
+fn merge_form_config(
+    kind: ChannelKind,
+    stored: &serde_json::Value,
+    form: serde_json::Value,
+) -> serde_json::Value {
+    let mut out = stored.clone();
+    if let (Some(o), serde_json::Value::Object(f)) = (out.as_object_mut(), form) {
+        for k in form_keys(kind) {
+            o.remove(*k);
+        }
+        o.extend(f);
+    }
+    out
+}
+
 /// One form for every kind; only the fields of the chosen kind are used.
 impl TryFrom<&ChannelForm> for NewChannel {
     type Error = ServiceError;
@@ -271,7 +299,7 @@ pub(super) async fn update_channel_form(
         Ok(config) => {
             let changes = ChannelChanges {
                 name: Some(form.name.clone()),
-                config: Some(config),
+                config: Some(merge_form_config(row.kind, &row.config, config)),
             };
             update_channel(&state, id, changes).await.map(|_| ())
         }
