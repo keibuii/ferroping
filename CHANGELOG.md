@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Telegram topics.** A Telegram channel takes an optional `message_thread_id` to
+  post in one topic of a forum group (dashboard: "Topic id"). Without it, messages go
+  to the chat (in a forum, its General topic) as before.
+- **Edit a channel in the dashboard** (Channels → Edit): name and settings; the kind
+  cannot change, and an empty secret field keeps the stored one. The New channel
+  form now shows only the fields of the selected kind.
+
+### Changed
+
+- **Telegram messages use HTML formatting**: the check name in bold, the reason
+  and last ping on their own lines, and a link to the dashboard (no link preview).
+  Recoveries (Up) are sent with `disable_notification`, so they arrive without a
+  sound; Down and test messages ring as before. Slack, Discord and webhooks are
+  unchanged.
+- **The API no longer shows channel secrets.** Channel answers show the Telegram
+  bot token as `123456:***`, the key of a Slack or Discord webhook URL as `***`, and a
+  generic webhook URL's query values and password as `***`. An update that sends the
+  hidden form back, or leaves the field out or empty, keeps the stored secret; a
+  config that still holds `***` is refused.
+- **An invalid channel URL is no longer repeated in the error message**, since it
+  may hold a secret.
+
 ### Fixed
 
 - **Times no longer change after a restart.** The running process kept times

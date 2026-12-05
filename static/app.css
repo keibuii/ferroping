@@ -55,3 +55,13 @@ pre.body { margin:0; max-height:6rem; white-space:pre-wrap; }
    (see the htmx-config meta tag in base.html), so the same rules live here. */
 .htmx-indicator { opacity:0; transition:opacity 200ms ease-in; }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity:1; }
+
+/* New channel form: show only the fields of the selected kind. Browsers
+   without :has() show every field, which still works. */
+@supports selector(:has(a)) {
+  .channel-form .kind-field, .channel-form .kind-hint { display:none; }
+  .channel-form:has(option[value=webhook]:checked) .kind-webhook,
+  .channel-form:has(option[value=telegram]:checked) .kind-telegram,
+  .channel-form:has(option[value=slack]:checked) .kind-slack,
+  .channel-form:has(option[value=discord]:checked) .kind-discord { display:block; }
+}

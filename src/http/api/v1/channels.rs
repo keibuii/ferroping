@@ -2,6 +2,11 @@
 //! the service inputs, and the handlers. The operations themselves live in
 //! `service::channels`, shared with the dashboard.
 //!
+//! A channel's secret (Telegram bot token, Slack/Discord webhook URL, a
+//! webhook's query and password) is shown hidden (see `notify::secrets`).
+//! Sending that form back in an update, or leaving the field out, keeps the
+//! stored secret.
+//!
 //! Rust concepts shown here: `From` impls between a serde request shape and a
 //! plain service input, so the service never depends on JSON details.
 
@@ -20,6 +25,7 @@ use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::domain::model::ChannelId;
 use crate::http::error::ApiError;
+use crate::notify::redact_config;
 use crate::service::channels::{
     ChannelChanges, NewChannel, create_channel, delete_channel, test_channel, update_channel,
 };
@@ -38,7 +44,7 @@ impl From<&ChannelRow> for ChannelView {
             id: c.id,
             name: c.name.clone(),
             kind: c.kind,
-            config: c.config.clone(),
+            config: redact_config(c.kind, &c.config),
         }
     }
 }

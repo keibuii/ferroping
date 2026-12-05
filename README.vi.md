@@ -395,7 +395,7 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 
 | `kind` | `config` |
 |---|---|
-| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Tạo bot bằng @BotFather và thêm bot vào nhóm chat |
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`, có thể thêm `"message_thread_id": 42`. Xem [Telegram](#telegram) |
 | `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
 | `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
 | `webhook` | `{"url": "https://example.com/hook"}`: nhận một POST JSON |
@@ -424,6 +424,42 @@ dashboard. Cách gửi cảnh báo:
   để một loạt cảnh báo dồn dập không chạm giới hạn tốc độ của kênh. Các kênh
   khác nhau được gửi song song, và một kênh hỏng hay chậm không làm chậm các
   kênh còn lại.
+
+### Telegram
+
+1. Tạo bot bằng @BotFather (`/newbot`); bạn nhận được **bot token**.
+2. Thêm bot vào nhóm, hoặc đặt bot làm admin của kênh. Với chat riêng, hãy nhắn
+   cho bot một tin trước.
+3. Tìm **chat id**: sau khi có một tin trong chat đó, mở
+   `https://api.telegram.org/bot<token>/getUpdates` và đọc `chat.id` (nhóm và kênh
+   bắt đầu bằng `-100`). Kênh công khai cũng có thể ghi là `"@ten_kenh"`.
+4. **Để gửi vào một topic của nhóm có Topics**, thêm `"message_thread_id"`. Đó là
+   số đứng trước số thứ tự tin nhắn trong link tin nhắn: với
+   `https://t.me/c/1234567890/42/100` thì topic là `42`. Tạo mỗi topic một channel
+   và gắn từng check vào channel của topic tương ứng. Không có trường này, tin sẽ
+   vào topic General.
+
+Tin nhắn dùng định dạng HTML của Telegram (tên check in đậm, có link tới dashboard).
+Tin hồi phục (Up) đến không kèm âm báo; tin Down và tin test vẫn báo như thường.
+
+### Bí mật trong config của channel
+
+Bot token và URL webhook cho phép gửi tin vào kênh, nên API và dashboard không bao
+giờ hiện lại chúng:
+
+| kind | hiển thị |
+|---|---|
+| `telegram` | `"bot_token": "123456:***"` (id của bot, phần bí mật bị ẩn) |
+| `slack`, `discord` | phần cuối URL (khóa) thành `***`; `?thread_id=` của Discord được giữ |
+| `webhook` | giá trị query và mật khẩu thành `***`; host và path vẫn hiện, nên hãy đặt bí mật của webhook trong query (`?token=…`) |
+
+Để sửa các trường khác, gửi lại config đúng như được hiển thị, hoặc bỏ trường bí
+mật (hay để trống): giá trị đã lưu được giữ nguyên. Trang **Edit** trên dashboard
+cũng vậy: để trống ô bí mật để giữ giá trị cũ. Config còn chứa `***` sẽ bị từ chối.
+Các bí mật được lưu dạng văn bản thường trong file cơ sở dữ liệu, nên hãy bảo vệ
+file đó và các bản sao lưu như một file mật khẩu.
+
+Webhook Discord có thể gửi vào một thread: thêm `?thread_id=<id>` vào cuối URL.
 
 ### Đích gửi webhook
 

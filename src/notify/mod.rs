@@ -9,6 +9,7 @@
 
 pub mod ca_roots;
 pub mod dispatcher;
+pub mod secrets;
 pub mod target;
 
 /// Version of the webhook JSON payload, sent as its `"version"` field.
@@ -26,6 +27,7 @@ use serde_json::json;
 use crate::common::clock::Clock;
 use crate::db::channels::ChannelKind;
 use crate::domain::model::{CheckId, Status};
+pub use secrets::{keep_secrets, redact_config};
 pub use target::{TargetPolicy, check_url};
 
 /// What happened, in a form every channel can render.
@@ -87,6 +89,37 @@ impl Notification {
         s
     }
 
+    /// The same message for Telegram, as HTML (`parse_mode: "HTML"`): the
+    /// check name in bold and the dashboard link as a link. Every value from
+    /// outside is escaped, so a check named `<b>` shows as typed.
+    pub fn telegram_html(&self) -> String {
+        if self.is_test {
+            return format!(
+                "✅ ferroping test notification for channel <b>{}</b>",
+                html_escape(&self.check_name)
+            );
+        }
+        let last = self
+            .last_ping_at
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .unwrap_or_else(|| "never".into());
+        let name = html_escape(&self.check_name);
+        let mut s = match self.status {
+            Status::Down => format!(
+                "🔴 <b>{name}</b> is DOWN\nReason: {}\nLast ping: {last}",
+                html_escape(&self.reason)
+            ),
+            _ => format!("🟢 <b>{name}</b> is UP again\nLast ping: {last}"),
+        };
+        if let Some(url) = &self.url {
+            s.push_str(&format!(
+                "\n<a href=\"{}\">Open in ferroping</a>",
+                html_escape(url)
+            ));
+        }
+        s
+    }
+
     fn webhook_json(&self) -> serde_json::Value {
         json!({
             "version": WEBHOOK_VERSION,
@@ -139,11 +172,22 @@ pub struct WebhookConfig {
     pub url: String,
 }
 
+/// Escape text for Telegram's HTML mode, which knows only these four entities.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
     pub bot_token: String,
     pub chat_id: String,
+    /// The topic of a forum supergroup to post in. Without it, messages go to
+    /// the chat itself (in a forum, its General topic).
+    pub message_thread_id: Option<i64>,
     /// Override for tests or self-hosted Bot API servers.
     pub api_base: Option<String>,
 }
@@ -268,12 +312,19 @@ impl Notifier for TelegramConfig {
             base.trim_end_matches('/'),
             self.bot_token
         );
-        post_json(
-            http,
-            &url,
-            &json!({ "chat_id": self.chat_id, "text": n.text() }),
-        )
-        .await
+        let mut body = json!({
+            "chat_id": self.chat_id,
+            "text": n.telegram_html(),
+            "parse_mode": "HTML",
+            // The link is to our own dashboard; a preview card adds nothing.
+            "link_preview_options": { "is_disabled": true },
+            // Recoveries arrive without a sound; a Down (and a test) rings.
+            "disable_notification": n.status == Status::Up && !n.is_test,
+        });
+        if let Some(thread) = self.message_thread_id {
+            body["message_thread_id"] = json!(thread);
+        }
+        post_json(http, &url, &body).await
     }
 }
 
@@ -305,6 +356,7 @@ pub fn build_notifier(
     config: &serde_json::Value,
     policy: TargetPolicy,
 ) -> Result<Box<dyn Notifier>, NotifyError> {
+    secrets::refuse_redacted(kind, config)?;
     Ok(match kind {
         ChannelKind::Webhook => {
             let c: WebhookConfig = parse(config)?;
@@ -316,6 +368,11 @@ pub fn build_notifier(
             if c.bot_token.is_empty() || c.chat_id.is_empty() {
                 return Err(NotifyError::InvalidConfig(
                     "bot_token and chat_id are required".into(),
+                ));
+            }
+            if c.message_thread_id.is_some_and(|t| t <= 0) {
+                return Err(NotifyError::InvalidConfig(
+                    "message_thread_id must be a positive number".into(),
                 ));
             }
             if let Some(b) = &c.api_base {

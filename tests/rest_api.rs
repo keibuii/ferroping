@@ -544,6 +544,99 @@ async fn channel_crud_and_invalid_config_400() {
     assert_eq!(c["channels"], json!([]));
 }
 
+/// The API never gives a Telegram bot token back, and a client can send the
+/// redacted form back in an update without losing the token.
+#[tokio::test]
+async fn telegram_token_is_redacted_and_kept_on_update() {
+    let app = TestApp::spawn(|_| {}).await;
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "tg", "kind": "telegram",
+                    "config": {"bot_token": "123456:SECRET", "chat_id": "-1001"}})),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["config"]["bot_token"], "123456:***");
+    let ch = v["id"].as_str().unwrap().to_string();
+
+    let mut config = v["config"].clone();
+    config["message_thread_id"] = json!(42);
+    let (s, v) = api(
+        &app,
+        reqwest::Method::PATCH,
+        &format!("/channels/{ch}"),
+        Some(json!({ "config": config })),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["config"]["message_thread_id"], 42);
+    let (_, list) = api(&app, reqwest::Method::GET, "/channels", None).await;
+    assert!(!list.to_string().contains("SECRET"), "{list}");
+
+    let stored = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored[0].config["bot_token"], "123456:SECRET");
+    assert_eq!(stored[0].config["message_thread_id"], 42);
+}
+
+/// Slack, Discord and webhook secrets are hidden like the Telegram token, and
+/// a rejected URL is not repeated in the error.
+#[tokio::test]
+async fn webhook_urls_are_redacted_and_kept_on_update() {
+    let app = TestApp::spawn(|_| {}).await;
+    let url = "https://hooks.slack.com/services/T0/B0/SECRET";
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "s", "kind": "slack", "config": {"webhook_url": url}})),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(
+        v["config"]["webhook_url"],
+        "https://hooks.slack.com/services/T0/B0/***"
+    );
+    let ch = v["id"].as_str().unwrap().to_string();
+    let (s, v) = api(
+        &app,
+        reqwest::Method::PATCH,
+        &format!("/channels/{ch}"),
+        Some(json!({"name": "s2", "config": v["config"].clone()})),
+    )
+    .await;
+    assert_eq!(s, 200, "{v}");
+    let stored = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored[0].config["webhook_url"], url);
+
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "w", "kind": "webhook",
+                    "config": {"url": "https://example.com/h?token=SECRET"}})),
+    )
+    .await;
+    assert_eq!(s, 201, "{v}");
+    assert_eq!(v["config"]["url"], "https://example.com/h?token=***");
+
+    let (s, v) = api(
+        &app,
+        reqwest::Method::POST,
+        "/channels",
+        Some(json!({"name": "bad", "kind": "discord",
+                    "config": {"webhook_url": "ftp://SECRET@example.com"}})),
+    )
+    .await;
+    assert_eq!(s, 400);
+    assert!(!v.to_string().contains("SECRET"), "{v}");
+}
+
 #[tokio::test]
 async fn channel_test_hits_webhook() {
     let server = MockServer::start().await;

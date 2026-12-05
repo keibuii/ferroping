@@ -84,7 +84,11 @@ async fn telegram_posts_send_message() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/botTOKEN/sendMessage"))
-        .and(body_partial_json(json!({"chat_id": "42"})))
+        .and(body_partial_json(json!({
+            "chat_id": "42",
+            "parse_mode": "HTML",
+            "disable_notification": false,
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
         .expect(1)
         .mount(&server)
@@ -95,6 +99,92 @@ async fn telegram_posts_send_message() {
         .send(&client(), &down())
         .await
         .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert!(body.get("message_thread_id").is_none(), "{body}");
+}
+
+/// A topic of a forum group gets `message_thread_id`; a recovery is silent.
+#[tokio::test]
+async fn telegram_posts_to_a_topic_and_mutes_recoveries() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/botTOKEN/sendMessage"))
+        .and(body_partial_json(json!({
+            "chat_id": "-1001234",
+            "message_thread_id": 42,
+            "disable_notification": true,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cfg = json!({
+        "bot_token": "TOKEN", "chat_id": "-1001234", "message_thread_id": 42,
+        "api_base": server.uri(),
+    });
+    let mut up = down();
+    up.status = Status::Up;
+    up.previous = Status::Down;
+    build_notifier(ChannelKind::Telegram, &cfg, ALLOW_PRIVATE)
+        .unwrap()
+        .send(&client(), &up)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn telegram_rejects_a_bad_topic_and_a_redacted_token() {
+    for cfg in [
+        json!({"bot_token": "1:x", "chat_id": "1", "message_thread_id": 0}),
+        json!({"bot_token": "1:x", "chat_id": "1", "message_thread_id": "a"}),
+        json!({"bot_token": "123:***", "chat_id": "1"}),
+    ] {
+        assert!(
+            build_notifier(ChannelKind::Telegram, &cfg, ALLOW_PRIVATE).is_err(),
+            "{cfg}"
+        );
+    }
+}
+
+#[test]
+fn telegram_html_escapes_and_links() {
+    let mut n = down();
+    n.check_name = "a<b>&c".into();
+    let h = n.telegram_html();
+    assert!(h.contains("<b>a&lt;b&gt;&amp;c</b> is DOWN"), "{h}");
+    assert!(h.contains("Reason: deadline missed"), "{h}");
+    assert!(
+        h.contains(
+            "<a href=\"https://ping.example.com/checks/00000000-0000-0000-0000-000000000000\">"
+        ),
+        "{h}"
+    );
+}
+
+#[test]
+fn redaction_hides_the_token_and_updates_keep_it() {
+    let tg = ChannelKind::Telegram;
+    let stored = json!({"bot_token": "123456:SECRET", "chat_id": "42"});
+    let shown = redact_config(tg, &stored);
+    assert_eq!(shown["bot_token"], "123456:***");
+    assert_eq!(shown["chat_id"], "42");
+
+    // Sent back as shown, or left out: the stored token stays.
+    let mut back = shown.clone();
+    back["message_thread_id"] = json!(7);
+    assert_eq!(
+        keep_secrets(tg, &stored, back)["bot_token"],
+        "123456:SECRET"
+    );
+    let no_token = json!({"chat_id": "43"});
+    assert_eq!(
+        keep_secrets(tg, &stored, no_token)["bot_token"],
+        "123456:SECRET"
+    );
+    // A new token replaces it.
+    let new = json!({"bot_token": "999:NEW", "chat_id": "42"});
+    assert_eq!(keep_secrets(tg, &stored, new)["bot_token"], "999:NEW");
 }
 
 #[tokio::test]
