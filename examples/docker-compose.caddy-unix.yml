@@ -33,6 +33,11 @@ services:
       # Caddy runs as root in its image, so the default socket mode lets it in
       # and keeps everyone else out. If your proxy runs as another user, give it
       # gid 65532 and set FERROPING_UNIX_SOCKET_MODE: "660". Never 666 or 777.
+      # nginx's image: its workers switch to the user `nginx` and take that user's
+      # groups from /etc/group, so `group_add` (which reaches only the master) is
+      # not enough. Add the user to the group before starting, e.g. entrypoint
+      # sh -c "addgroup -S -g 65532 ferroping && addgroup nginx ferroping
+      #        && exec nginx -g 'daemon off;'"   (Alpine image)
     volumes:
       - ferroping-data:/data
       - ferroping-sock:/sock
