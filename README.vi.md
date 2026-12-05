@@ -503,7 +503,9 @@ khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng prob
 ## Hiệu năng
 
 Đo ngày 2026-12-04 trong container Docker giới hạn **1 CPU** (máy ảo 2 CPU trên một
-laptop). Cách đo, số liệu thô và mọi thử nghiệm: [`bench/RESULTS.md`](bench/RESULTS.md).
+laptop), với cấu hình mặc định (mỗi check giữ 100 ping, `writer_cache_mb` = 64,
+`sqlite_cache_mb` = 16). Cách đo, số liệu thô và mọi thử nghiệm:
+[`bench/RESULTS.md`](bench/RESULTS.md).
 
 | Kịch bản | Ping lưu/s | Độ trễ p99 |
 |---|---|---|
@@ -515,6 +517,7 @@ laptop). Cách đo, số liệu thô và mọi thử nghiệm: [`bench/RESULTS.m
 | Sau Caddy chạy trên cùng CPU, qua Unix socket, quá tải ¹ | **~9.400** | 17,7 ms |
 | Sau nginx chạy trên cùng CPU (HTTP thường tới nginx), quá tải ¹ | **~10.300** | 5,8 ms |
 | Sau nginx chạy trên cùng CPU, qua Unix socket, quá tải ¹ | **~11.800** | 5,1 ms |
+| 100.000 check, database đầy (10,6 triệu ping, 583 MB), quá tải ² | **~12.250** | 4,0 ms |
 
 ¹ Đo ngày 2026-12-05, một ngày máy chậm hơn trên cùng máy: trong cùng các lần chạy đó
 HTTP thường lưu được khoảng 14.600/s, nên TLS gần như không tốn thêm. Khi chạy sau
@@ -522,12 +525,17 @@ Caddy, Caddy dùng phần lớn CPU chung (ferroping khoảng 42%); qua Unix soc
 TCP thì cả hai tốn ít hơn khoảng 14% CPU cho mỗi request. nginx tốn ít CPU hơn Caddy
 nhiều (khoảng 9 MiB bộ nhớ so với 55), nên khi chạy sau nginx, ferroping lại là nút thắt.
 
+² Đo ngày 2026-12-05. Database đầy thì chậm hơn vì mỗi lần merge chạm tới các trang
+nằm khắp file; page cache 64 MiB của writer (`writer_cache_mb`) giữ được phần lớn số
+trang đó, còn với 16 MiB thì chỉ lưu được khoảng 9.600/s.
+
 - **Cảnh báo:** thay đổi trạng thái đọc được qua API trong vòng 251 ms (p99) khi
   nhận 10.000 ping/s. Khi quá tải, thời gian chờ lâu nhất từ lúc đổi trạng thái đến
   lúc commit là 3,8 s.
 - **Đọc lịch sử:** `GET /api/v1/checks/{id}/pings?limit=100` trả lời trong 12,4 ms
   (p99), và 5,9 ms khi mỗi check giữ 10.000 ping.
-- **Bộ nhớ:** 96 MiB với 10.000 check khi có tải, khoảng 130 MiB với 100.000 check.
+- **Bộ nhớ:** 96 MiB với 10.000 check khi có tải, khoảng 130 MiB với 100.000 check,
+  và khoảng 195 MiB với 100.000 check khi database đầy (cache của writer đã đầy).
 - **Ổ đĩa:** giữ 100 ping mỗi check thì 10.000 check chiếm khoảng 65 MB.
 
 ## Lộ trình
