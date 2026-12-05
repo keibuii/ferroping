@@ -91,6 +91,13 @@ and one `warning:` line for each setting that is valid but probably wrong
 (for example no `admin_password` or `api_key`, or a loopback `base_url` with a
 public `listen`). It exits 1 if the configuration is invalid.
 
+`ferroping init-config ferroping.toml` writes a config file with every key set to
+its default and a comment on each; edit it and run `ferroping --config
+ferroping.toml`. It never overwrites a file; without a path it prints the file
+(`docker run --rm ghcr.io/keibuii/ferroping:latest init-config > ferroping.toml`).
+The Docker images set `FERROPING_LISTEN` and `FERROPING_DATA_DIR`, which override
+`listen` and `data_dir` in the file.
+
 ### Send a ping
 
 ```sh
@@ -175,7 +182,8 @@ Only the ping URLs are compatible; the REST API is ferroping's own.
 Settings are read in this order, later wins:
 
 1. built-in defaults;
-2. a TOML file (`--config path` or `FERROPING_CONFIG`; see
+2. a TOML file (`--config path` or `FERROPING_CONFIG`; `ferroping init-config`
+   writes one with every default, or see
    [`examples/ferroping.toml`](examples/ferroping.toml));
 3. environment variables.
 

@@ -47,6 +47,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `ferroping init-config [PATH]` writes a config file with every key set to its
+  default and explained, to PATH (never overwriting a file, mode 0600) or to standard
+  output. The values come from the binary's own defaults.
 - `writer_cache_mb` (`FERROPING_WRITER_CACHE_MB`, default 64): the SQLite page cache of
   the writer's own connection, apart from `sqlite_cache_mb` (still 16 MiB for each
   shared connection). The writer's merge touches pages all over a full database, so

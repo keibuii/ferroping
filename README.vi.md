@@ -80,6 +80,19 @@ File chạy gửi thông báo qua HTTPS bằng chứng chỉ CA của hệ đi�
 
 `ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi in mỗi cảnh báo trên một dòng `warning:` cho các thiết lập hợp lệ nhưng có thể sai (ví dụ chưa đặt `admin_password` hay `api_key`, hoặc `base_url` là loopback trong khi `listen` mở ra ngoài). Lệnh thoát với mã 1 nếu cấu hình không hợp lệ.
 
+`ferroping init-config ferroping.toml` ghi một file cấu hình có đủ mọi key, mỗi key
+đặt giá trị mặc định và có chú thích; sửa file đó rồi chạy `ferroping --config
+ferroping.toml`. Lệnh không bao giờ ghi đè file có sẵn; không truyền đường dẫn thì
+in file ra màn hình
+(`docker run --rm ghcr.io/keibuii/ferroping:latest init-config > ferroping.toml`).
+Image Docker đặt sẵn `FERROPING_LISTEN` và `FERROPING_DATA_DIR`, nên hai biến này ghi
+đè `listen` và `data_dir` trong file.
+
+`ferroping init-config ferroping.toml` ghi một file cấu hình có đủ mọi key, mỗi key
+đặt giá trị mặc định và có chú thích; sửa file đó rồi chạy `ferroping --config
+ferroping.toml`. Lệnh không bao giờ ghi đè file có sẵn; không truyền đường dẫn thì
+in file ra màn hình (`docker run --rm ghcr.io/keibuii/ferroping init-config > ferroping.toml`).
+
 ### Gửi ping
 
 ```sh
@@ -164,7 +177,8 @@ Chỉ URL ping là tương thích; REST API là thiết kế riêng của ferrop
 Cấu hình được đọc theo thứ tự sau, cái sau ghi đè cái trước:
 
 1. giá trị mặc định;
-2. file TOML (`--config đường-dẫn` hoặc `FERROPING_CONFIG`; xem
+2. file TOML (`--config đường-dẫn` hoặc `FERROPING_CONFIG`; `ferroping init-config`
+   ghi một file có đủ giá trị mặc định, hoặc xem
    [`examples/ferroping.toml`](examples/ferroping.toml));
 3. biến môi trường.
 
