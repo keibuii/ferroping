@@ -12,14 +12,17 @@ database tooling:
 ```sh
 cargo install sqlx-cli --no-default-features --features sqlite,rustls
 git clone https://github.com/KeiBuii/ferroping && cd ferroping
-echo 'DATABASE_URL=sqlite://dev.db' > .env
+cp .env.example .env   # DATABASE_URL for sqlx's compile-time checks
 sqlx database create && sqlx migrate run
 cargo run
 ```
 
 `sqlx::query!` checks SQL against a real database at compile time. Without
 `DATABASE_URL` (in CI, Docker, `cargo install`) it uses the saved query data in
-`.sqlx/` instead.
+`.sqlx/` instead. This `.env` is for the build only: the ferroping binary
+never reads it (its database is always `<data_dir>/ferroping.db`). Runtime settings
+come from `ferroping init-config`, or `examples/ferroping.toml` and
+`examples/ferroping.env.example`.
 
 **After changing any SQL in a `query!` macro or a migration:**
 
