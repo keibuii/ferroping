@@ -175,6 +175,7 @@ bằng dấu phẩy.
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
 | `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, hoặc `unix:/đường/dẫn.sock` |
+| `FERROPING_UNIX_SOCKET_MODE` | không đặt | Quyền của file unix socket, viết hệ bát phân (`660`); không đặt thì theo umask. Chỉ dùng với địa chỉ `unix:` |
 | `FERROPING_DATA_DIR` | `./data` (`/data` trong Docker) | Cơ sở dữ liệu, khóa bí mật và chứng chỉ ACME. Được đặt về chế độ 0700 khi khởi động, nên hãy dùng một thư mục riêng |
 | `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | URL công khai, dùng trong URL ping và link cảnh báo. Phải khớp địa chỉ bạn mở trên trình duyệt: form của dashboard (kể cả đăng nhập) bị từ chối `403` nếu origin khác |
 | `FERROPING_ADMIN_PASSWORD` | chưa đặt | Mật khẩu dashboard. Không đặt thì không đăng nhập dashboard được |
@@ -214,6 +215,13 @@ Mức chi tiết của log đặt bằng `RUST_LOG` (ví dụ `RUST_LOG=ferropin
 
 - **TLS tự động** dùng challenge TLS-ALPN-01, nên Let's Encrypt phải truy cập
   được ferroping ở cổng 443. Chứng chỉ được lưu ở `<data_dir>/acme`.
+- **Unix socket** do user của ferroping tạo, và proxy cần quyền ghi trên file đó
+  mới kết nối được. Proxy chạy bằng root (Caddy trong image chính thức) kết nối
+  được với quyền mặc định. Proxy chạy bằng user khác (nginx bằng `www-data`) cần
+  một group chung và `FERROPING_UNIX_SOCKET_MODE=660`, với thư mục chứa socket
+  thuộc group đó (ví dụ systemd `RuntimeDirectory=` kèm `Group=`). Qua socket,
+  proxy luôn được tin cho `X-Forwarded-For`, nên nó phải tự đặt header này (Caddy
+  và `proxy_set_header` của nginx đều làm).
 - **Cổng dưới 1024** cần quyền `CAP_NET_BIND_SERVICE` nếu không chạy bằng root.
   Unit systemd trong `examples/` đã đặt sẵn quyền này. Với Docker, map
   `443:8443` như trong `examples/docker-compose.yml`.

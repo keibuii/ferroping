@@ -50,7 +50,7 @@ pub enum Target {
 pub fn target_for(mode: &ListenMode) -> Target {
     match mode {
         ListenMode::Tcp(addr) => Target::Http(format!("http://{}/livez", dial_addr(*addr))),
-        ListenMode::Unix(path) => Target::Unix(path.clone()),
+        ListenMode::Unix { path, .. } => Target::Unix(path.clone()),
         ListenMode::TlsFiles { addr, .. } | ListenMode::Acme { addr, .. } => {
             Target::Connect(dial_addr(*addr))
         }
@@ -205,7 +205,10 @@ mod tests {
     #[test]
     fn unix_and_tls_modes() {
         assert_eq!(
-            target_for(&ListenMode::Unix("/run/f.sock".into())),
+            target_for(&ListenMode::Unix {
+                path: "/run/f.sock".into(),
+                mode: None,
+            }),
             Target::Unix("/run/f.sock".into())
         );
         let tls = ListenMode::TlsFiles {

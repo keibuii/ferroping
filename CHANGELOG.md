@@ -36,6 +36,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `unix_socket_mode` (`FERROPING_UNIX_SOCKET_MODE`): permission bits, in octal, set
+  on the unix socket right after it is created, so a proxy running as another user
+  (in a shared group) can connect. Unset keeps the old behaviour (the umask decides).
 - Metrics `ferroping_ping_number_conflicts_total` and
   `ferroping_flip_commit_delay_max_seconds` (longest time from a status change to its
   commit, since start).
