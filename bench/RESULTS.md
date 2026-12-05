@@ -1904,3 +1904,50 @@ the host was busier (load average ~3.3). In the first 7 caddy-http runs of the f
 the postponed pass was still logged as an error; the warning came with the final build. Main and fix ran interleaved, so they compare
 with each other; the difference (mean -1.4%) is within the spread of main's own runs.
 
+
+## 2026-12-05: SQLite page cache with a full database (`writer_cache_mb`)
+
+`PREFILL=1 PREFILL_PINGS=105 PREFILL_ROUNDS=40 DURATION=60 bench/run.sh plain`: 100 000
+checks, a database filled to 10.6 million pings (each check just over its
+`pings_kept_per_check` of 100, so every merge trims), 583 MB on disk, then 60 s of
+overload. 1 CPU, 1 GiB memory limit. The prefill always ran with the default cache, so
+every run measured the same database. Host load average 2.3 to 4.8.
+
+On an empty database (the other scenarios here) the cache hardly matters: the pages
+the writer touches stay in it anyway.
+
+### One cache for every connection (`CACHE_MB`, main `ad8a069`, one run each)
+
+| `sqlite_cache_mb` | saved/s | vs 16 | RSS under load | RSS idle | p99.9 | write errors |
+|---|---|---|---|---|---|---|
+| 4 | 7 666 | -8% | 132 MiB | 93 MiB | 5.1 ms | 0 |
+| 16 (default) | 8 333 | | 147 MiB | 111 MiB | 6.0 ms | 0 |
+| 64 | 10 833 | +30% | 195 MiB | 171 MiB | 8.8 ms | 0 |
+| 256 | 12 500 | +50% | 400 MiB | 357 MiB | 7.5 ms | 0 |
+
+Each merge deletes and inserts the pings of thousands of checks in `pings_main`, so it
+touches pages all over the 583 MB file. A page missing from SQLite's cache is read
+again from the kernel's page cache: no disk I/O, but a system call and a page copy of
+CPU each time, and on one CPU that is the limit. The RSS grows by about the cache
+size: only one connection fills its cache, the writer's.
+
+### A cache for the writer only (`writer_cache_mb`, default 64)
+
+Hence `writer_cache_mb`: a page cache for the writer's connection alone (set with
+`PRAGMA cache_size` when the writer takes it; it never goes back to the pool), while
+the 8 shared connections keep `sqlite_cache_mb` = 16. Main (writer at 16 MiB) against
+the branch (writer at 64 MiB), defaults otherwise, runs interleaved:
+
+| | main | branch |
+|---|---|---|
+| saved/s, run 1 / run 2 | 9 166 / 10 000 | **12 250 / 12 250** |
+| RSS under load | 142 / 139 MiB | 193 / 196 MiB |
+| RSS idle | 117 / 111 MiB | 166 / 172 MiB |
+| p99 / p99.9 | 4.1 / 5.2 ms | 4.0 / 5.2–6.2 ms |
+| prefill (10.5 M pings at overload) | 1 063 / 1 028 s | 808 / 782 s |
+| write errors | 0 | 0 |
+
++28% saved/s (mean of two) for about 55 MiB more RSS. The prefill, which runs with
+each image's defaults, was 25% shorter for the same reason. Main's two runs here are
+higher than the 16 MiB row of the table above (8 333): host noise between batches.
+Within a batch the runs alternated.

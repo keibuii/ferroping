@@ -200,21 +200,26 @@ since it writes a copy about the size of the database.
 **RAM**, roughly:
 
 ```
-600 B x checks  +  sqlite_cache_mb x 9 connections  +  writer_queue_bytes
+600 B x checks  +  writer_cache_mb  +  sqlite_cache_mb x 8 connections  +  writer_queue_bytes
 ```
 
 - 600 B per check: every check lives in memory, at about 500-600 bytes each
   (measured, see [`bench/RESULTS.md`](../bench/RESULTS.md)).
 - The pool has 9 connections: 8 shared by HTTP handlers, the dispatcher and
   retention, and 1 that the writer keeps (`SHARED_CONNECTIONS + 1` in
-  `src/db/mod.rs`). Each can fill a page cache of `sqlite_cache_mb` (default 16 MiB),
-  so the worst case is 144 MiB. In practice the caches fill only as pages are used.
+  `src/db/mod.rs`). Each shared one can fill a page cache of `sqlite_cache_mb`
+  (default 16 MiB); the writer's can fill `writer_cache_mb` (default 64 MiB). The
+  worst case is 192 MiB. In practice the caches fill only as pages are used, and
+  only the writer's fills up under load: it is the one that touches pages all over
+  the file (the ping merge).
 - `writer_queue_bytes` (default 64 MiB) is the most body data that may wait for the
   writer.
 
 With the defaults, 100 000 checks measured 113-155 MB RSS under load in
-`bench/RESULTS.md`. On a 1 CPU / 4 GB host, memory is rarely the limit; lower
-`sqlite_cache_mb` first if you must save RAM.
+`bench/RESULTS.md` (with a 16 MiB writer cache). On a 1 CPU / 4 GB host, memory is
+rarely the limit: a bigger `writer_cache_mb` buys write throughput once the
+database is full (with 100 000 checks, 256 MiB saved 50% more pings/s than 16 MiB).
+To save RAM, lower `writer_cache_mb` first, then `sqlite_cache_mb`.
 
 ## Upgrading and rolling back
 

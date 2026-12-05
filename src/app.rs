@@ -252,6 +252,7 @@ pub async fn build_with(
                     batch_max: cfg.writer_batch_max,
                     flush_interval: Duration::from_millis(cfg.writer_flush_ms),
                     pings_kept: cfg.pings_kept_per_check,
+                    cache_mb: cfg.writer_cache_mb,
                 },
                 outbox_wake.clone(),
                 metrics.clone(),

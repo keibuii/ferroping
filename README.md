@@ -200,7 +200,8 @@ variables.
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check, `1` to `10000` (anything else is a startup error). Applied at each merge of staged pings (every 10 writer batches): a check is trimmed when it next gets a ping, so lowering it does not shrink a check that no longer gets pings |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check |
 | `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old status changes, sent/failed alerts and login-limiter entries are trimmed (pings are trimmed by the writer, not by this) |
-| `FERROPING_SQLITE_CACHE_MB` | `16` | SQLite page cache per connection |
+| `FERROPING_SQLITE_CACHE_MB` | `16` | SQLite page cache of each shared connection (API, dashboard, alerts, retention) |
+| `FERROPING_WRITER_CACHE_MB` | `64` | SQLite page cache of the writer's connection; sets the write throughput with a full database of many checks |
 | `FERROPING_TRUSTED_PROXIES` | empty | IPs/CIDRs allowed to set the client IP through `X-Forwarded-For` / `Forwarded` |
 | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` | unset | PEM files: serve HTTPS with this certificate |
 | `FERROPING_ACME_DOMAINS` | empty | Get certificates from Let's Encrypt for these domains |
@@ -491,7 +492,7 @@ works for continuous backups. Details and a runbook for failures:
 
 ## Capacity
 
-- **RAM** ≈ 600 B per check + `sqlite_cache_mb` × 9 connections + `writer_queue_bytes`.
+- **RAM** ≈ 600 B per check + `writer_cache_mb` + `sqlite_cache_mb` × 8 connections + `writer_queue_bytes`.
 - **Disk**, worst case: `pings_kept_per_check` × `ping_body_limit` × checks, plus indexes.
 
 The derivation is in [`docs/operations.md`](docs/operations.md#capacity).
