@@ -80,23 +80,22 @@ File chạy gửi thông báo qua HTTPS bằng chứng chỉ CA của hệ đi�
 
 `ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi in mỗi cảnh báo trên một dòng `warning:` cho các thiết lập hợp lệ nhưng có thể sai (ví dụ chưa đặt `admin_password` hay `api_key`, hoặc `base_url` là loopback trong khi `listen` mở ra ngoài). Lệnh thoát với mã 1 nếu cấu hình không hợp lệ.
 
-`ferroping init-config ferroping.toml` ghi một file cấu hình có đủ mọi key, mỗi key
-đặt giá trị mặc định và có chú thích; sửa file đó rồi chạy `ferroping --config
-ferroping.toml`. Lệnh không bao giờ ghi đè file có sẵn; không truyền đường dẫn thì
-in file ra màn hình
-(`docker run --rm ghcr.io/keibuii/ferroping:latest init-config > ferroping.toml`).
-Thêm `--env-file ferroping.env` thì lệnh ghi thêm các giá trị bí mật (mật khẩu
-dashboard và API key được sinh ngẫu nhiên) vào một file env để dùng với
-`docker --env-file`, `env_file` của Compose hoặc `EnvironmentFile` của systemd. Nên
-để các giá trị bí mật (`admin_password`, `api_key`, `metrics_token`, `secret_key`)
-trong biến môi trường thay vì file TOML, để file TOML có thể chia sẻ hoặc đưa vào git.
+`ferroping init-config` ghi hai file vào thư mục hiện tại, cả hai có quyền 0600 và
+không bao giờ ghi đè file có sẵn:
+
+- `ferroping.toml`: đủ mọi key, mỗi key đặt giá trị mặc định và có chú thích. Không
+  chứa giá trị bí mật, nên có thể chia sẻ hoặc đưa vào git.
+- `ferroping.env`: các giá trị bí mật, gồm mật khẩu dashboard và API key được sinh
+  ngẫu nhiên, để dùng với `docker --env-file`, `env_file` của Compose hoặc
+  `EnvironmentFile` của systemd. ferroping không tự đọc file này. Đừng đưa nó vào git.
+
+Sửa hai file đó, rồi chạy `ferroping --config ferroping.toml` sau khi đã nạp file env.
+Đặt tên khác: `ferroping init-config /etc/ferroping/ferroping.toml --env-file
+/etc/ferroping/env`. `--stdout` in file cấu hình ra màn hình và không ghi file nào,
+dùng cho image Docker vốn không có thư mục ghi được:
+`docker run --rm ghcr.io/keibuii/ferroping:latest init-config --stdout > ferroping.toml`.
 Image Docker đặt sẵn `FERROPING_LISTEN` và `FERROPING_DATA_DIR`, nên hai biến này ghi
 đè `listen` và `data_dir` trong file.
-
-`ferroping init-config ferroping.toml` ghi một file cấu hình có đủ mọi key, mỗi key
-đặt giá trị mặc định và có chú thích; sửa file đó rồi chạy `ferroping --config
-ferroping.toml`. Lệnh không bao giờ ghi đè file có sẵn; không truyền đường dẫn thì
-in file ra màn hình (`docker run --rm ghcr.io/keibuii/ferroping init-config > ferroping.toml`).
 
 ### Gửi ping
 

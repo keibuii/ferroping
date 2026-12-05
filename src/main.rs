@@ -3,8 +3,8 @@
 //! the library crate so integration tests can start the app in-process.
 //!
 //! Subcommands: none (run the server), `check-config` (validate and print the
-//! configuration), `init-config [PATH] [--env-file PATH]` (write a commented
-//! config file with the defaults, and an env file with generated secrets),
+//! configuration), `init-config` (write `ferroping.toml` with the defaults,
+//! commented, and `ferroping.env` with generated secrets),
 //! `healthcheck` (probe a running server, for container
 //! `HEALTHCHECK`s) and `backup <DEST>` (copy the database, even while the
 //! server runs).
@@ -46,13 +46,18 @@ enum Command {
     /// PATH (which must not exist) or to standard output. Edit it, then run with
     /// `--config PATH`.
     InitConfig {
-        /// Where to write it; created with mode 0600. Without it: standard output.
-        path: Option<PathBuf>,
-        /// Also write an env file here (mode 0600, must not exist) holding
-        /// a generated dashboard password and API key, for `docker --env-file`,
-        /// Compose `env_file` or systemd `EnvironmentFile`.
-        #[arg(long, value_name = "PATH")]
-        env_file: Option<PathBuf>,
+        /// Where to write the config file (mode 0600, must not exist).
+        #[arg(default_value = "ferroping.toml")]
+        path: PathBuf,
+        /// Where to write the env file with a generated dashboard password and
+        /// API key (mode 0600, must not exist), for `docker --env-file`, Compose
+        /// `env_file` or systemd `EnvironmentFile`.
+        #[arg(long, value_name = "PATH", default_value = "ferroping.env")]
+        env_file: PathBuf,
+        /// Print the config file to standard output and write nothing (no
+        /// secrets are generated). For the Docker image, which cannot write files.
+        #[arg(long, conflicts_with_all = ["path", "env_file"])]
+        stdout: bool,
     },
     /// Probe a running server and exit 0 (healthy) or 1. For container HEALTHCHECKs.
     Healthcheck {
@@ -73,8 +78,17 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // Before loading the configuration: writing the defaults must work even
     // when the current file or environment is broken.
-    if let Some(Command::InitConfig { path, env_file }) = &cli.command {
-        return init_config(path.as_deref(), env_file.as_deref());
+    if let Some(Command::InitConfig {
+        path,
+        env_file,
+        stdout,
+    }) = &cli.command
+    {
+        if *stdout {
+            print!("{}", config_template::default_toml());
+            return Ok(());
+        }
+        return init_config(path, env_file);
     }
     let cfg = Config::load(cli.config.as_deref()).context("failed to load configuration")?;
     match cli.command {
@@ -121,40 +135,43 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Write the default config file to `path` (or print it) and, if asked, an
-/// env file with generated secrets. Neither file may exist yet; both are
-/// checked before either is written.
-fn init_config(path: Option<&Path>, env_path: Option<&Path>) -> anyhow::Result<()> {
-    for p in path.into_iter().chain(env_path) {
+/// Write the default config file to `path` and the env file with generated
+/// secrets to `env_path`. Neither may exist yet; both are checked before
+/// either is written.
+fn init_config(path: &Path, env_path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path != env_path,
+        "the config file and the env file must differ"
+    );
+    for p in [path, env_path] {
         anyhow::ensure!(
             !p.exists(),
             "{} already exists (an existing file is never overwritten)",
             p.display()
         );
     }
-    if let Some(env_path) = env_path {
-        // 122 random bits per UUID v4, from the OS's random source.
-        let hex = || uuid::Uuid::new_v4().simple().to_string();
-        let text = config_template::env_file(&hex(), &format!("{}{}", hex(), hex()), &hex());
-        write_private(env_path, &text)?;
-        // Not printed: the output may end up in a log or a terminal recording.
-        eprintln!(
-            "wrote {} with a generated dashboard password and API key",
-            env_path.display()
-        );
-    }
-    let text = config_template::default_toml();
-    match path {
-        Some(path) => {
-            write_private(path, &text)?;
-            eprintln!(
-                "wrote {}; run with --config {}",
-                path.display(),
-                path.display()
-            );
-        }
-        None => print!("{text}"),
-    }
+    write_private(path, &config_template::default_toml())?;
+    // 122 random bits per UUID v4, from the OS's random source.
+    let hex = || uuid::Uuid::new_v4().simple().to_string();
+    let env = config_template::env_file(&hex(), &format!("{}{}", hex(), hex()), &hex());
+    write_private(env_path, &env)?;
+    // The secrets are not printed: the output may end up in a log.
+    println!(
+        "wrote {} (settings) and {} (generated dashboard password and API key)",
+        path.display(),
+        env_path.display()
+    );
+    // `.` looks a name without a slash up in PATH, so say `./name`.
+    let sourced = if env_path.components().count() == 1 {
+        Path::new(".").join(env_path)
+    } else {
+        env_path.to_path_buf()
+    };
+    println!(
+        "run: set -a; . {}; set +a; ferroping --config {}",
+        sourced.display(),
+        path.display()
+    );
     Ok(())
 }
 

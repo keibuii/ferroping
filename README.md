@@ -91,15 +91,20 @@ and one `warning:` line for each setting that is valid but probably wrong
 (for example no `admin_password` or `api_key`, or a loopback `base_url` with a
 public `listen`). It exits 1 if the configuration is invalid.
 
-`ferroping init-config ferroping.toml` writes a config file with every key set to
-its default and a comment on each; edit it and run `ferroping --config
-ferroping.toml`. It never overwrites a file; without a path it prints the file
-(`docker run --rm ghcr.io/keibuii/ferroping:latest init-config > ferroping.toml`).
-With `--env-file ferroping.env` it also writes the secrets (a generated dashboard
-password and API key) into an env file for `docker --env-file`, Compose `env_file`
-or systemd `EnvironmentFile`. Keep secrets (`admin_password`, `api_key`,
-`metrics_token`, `secret_key`) in the environment rather than in the TOML file, so
-the TOML file can be shared or kept in git.
+`ferroping init-config` writes two files into the current folder, both with mode
+0600 and never over an existing file:
+
+- `ferroping.toml`: every key set to its default, with a comment on each. No
+  secrets, so it can be shared or kept in git.
+- `ferroping.env`: the secrets, a generated dashboard password and API key, for
+  `docker --env-file`, Compose `env_file` or systemd `EnvironmentFile`. ferroping
+  does not read it itself. Keep it out of git.
+
+Edit them, then run `ferroping --config ferroping.toml` with the env file loaded.
+Other names: `ferroping init-config /etc/ferroping/ferroping.toml --env-file
+/etc/ferroping/env`. `--stdout` prints the config file instead and writes nothing,
+for the Docker image, which has no folder to write to:
+`docker run --rm ghcr.io/keibuii/ferroping:latest init-config --stdout > ferroping.toml`.
 The Docker images set `FERROPING_LISTEN` and `FERROPING_DATA_DIR`, which override
 `listen` and `data_dir` in the file.
 

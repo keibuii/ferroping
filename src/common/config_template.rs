@@ -96,8 +96,8 @@ data_dir = {data_dir}
 
 # --- Access ---
 # These are secrets: keep them out of this file and set them as environment
-# variables (`ferroping init-config --env-file ferroping.env` writes them,
-# generated), so this file can be shared or kept in git.
+# variables (`ferroping init-config` writes them, generated, into an env
+# file), so this file can be shared or kept in git.
 
 # Dashboard password. Unset: nobody can log in to the dashboard.
 # admin_password = "change-me"
