@@ -6,8 +6,9 @@
 //! moves them (`db::pings::merge_staged`).
 //!
 //! A pass only visits checks with a new flip since the previous pass (their
-//! `flip_mark` moved), and trims each through its own index in short
-//! transactions, so the writer is never blocked behind a whole-table scan.
+//! `flip_mark` moved), and trims them through their index, 200 checks per
+//! statement with a pause between statements, so the writer is never blocked
+//! behind a whole-table scan or a long transaction.
 //! Pings alone open no transaction: on a busy server most checks only ping,
 //! and each extra write transaction competes with the writer for the lock.
 //! The first pass after a start visits every check once. The same task also
@@ -17,8 +18,11 @@
 //! Rust concepts shown here:
 //! - `tokio::time::interval` with `MissedTickBehavior::Delay`: a periodic loop
 //!   that does not "catch up" with a burst of passes after a slow one.
-//! - `chunks(n)`: processing a slice in fixed-size groups, one transaction
+//! - `chunks(n)`: processing a slice in fixed-size groups, one statement
 //!   each, to keep every write-lock hold short.
+//! - Running a statement on the pool instead of inside a transaction: each
+//!   `await` gives the runtime away, and a transaction would keep the lock
+//!   across it.
 //! - `HashMap` as "what I saw last time", compared with the current state to
 //!   find what changed (`changed_checks`).
 
@@ -48,15 +52,40 @@ pub struct RetentionStats {
 }
 
 const OUTBOX_KEEP_DAYS: i64 = 7;
-/// Checks trimmed per transaction: keeps every write-lock hold short.
-const CHECKS_PER_TX: usize = 200;
+/// Checks trimmed per statement. One statement over 200 checks is a few
+/// milliseconds of SQLite work.
+const CHECKS_PER_STATEMENT: usize = 200;
+/// Pause between two trim statements. A writer that finds the lock taken
+/// waits inside SQLite's busy handler, which sleeps and retries, at most
+/// 100 ms apart; it is not woken when the lock is freed. Write transactions
+/// sent back to back free the lock only for microseconds between them, and
+/// the writer sleeps through every such moment: before this pause, a first
+/// pass over 100 000 checks held the lock 99.6% of the time for 7.7 s on a
+/// loaded CPU, and the writer gave up after its 5 s `busy_timeout`
+/// (bench/RESULTS.md, 2026-12-05). A pause longer than the busy handler's
+/// longest sleep lets a waiting writer in after at most one statement.
+const STATEMENT_PAUSE: Duration = Duration::from_millis(150);
+// Checked when compiling: the pause must outlast the busy handler's 100 ms.
+const _: () = assert!(STATEMENT_PAUSE.as_millis() > 100);
 
-/// Delete one check's flips older than its Nth newest (?2 = N - 1), never
-/// removing one that still has a pending notification.
-/// `NOT EXISTS` looks each candidate up through the `outbox_flip` index;
-/// `NOT IN (SELECT ...)` would first collect every pending outbox row.
-const TRIM_FLIPS_SQL: &str = "DELETE FROM flips WHERE check_id = ?1 AND id < \
-     (SELECT id FROM flips WHERE check_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2) \
+/// Delete the flips of a group of checks (?1: a JSON array of check ids) that
+/// are older than each check's Nth newest (?2 = N - 1), never removing one
+/// that still has a pending notification.
+///
+/// One statement for the whole group, not a transaction of one statement per
+/// check: SQLite runs a statement start to finish on its worker thread, so
+/// the write lock is held only while SQLite works. A transaction would also
+/// hold it while this task waits to be polled between its statements, which
+/// grows with the runtime's load (in the bench, 200 checks held it 5 ms on an
+/// idle CPU and 17 to 46 ms on a loaded one).
+///
+/// `json_each` turns the array into rows; each check's cut-off and candidates
+/// come from the `flips_check_id` index. `NOT EXISTS` looks each candidate up
+/// through the `outbox_flip` index; `NOT IN (SELECT ...)` would first collect
+/// every pending outbox row.
+const TRIM_FLIPS_SQL: &str = "DELETE FROM flips WHERE id IN \
+     (SELECT f.id FROM json_each(?1) AS c JOIN flips AS f ON f.check_id = c.value \
+      WHERE f.id < (SELECT id FROM flips WHERE check_id = c.value ORDER BY id DESC LIMIT 1 OFFSET ?2)) \
      AND NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.flip_id = flips.id AND state = 'pending')";
 
 /// One retention pass over `changed` checks, plus old outbox rows.
@@ -86,20 +115,24 @@ async fn trim_flips(
 ) -> DbResult<u64> {
     let mut deleted = 0;
     let flip_offset = i64::from(cfg.flips_kept.max(1)) - 1;
-    for chunk in changed.chunks(CHECKS_PER_TX) {
-        let mut tx = pool.begin().await?;
-        for id in chunk {
-            let id = id.to_string();
-            deleted += sqlx::query(TRIM_FLIPS_SQL)
-                .bind(&id)
-                .bind(flip_offset)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+    for (i, chunk) in changed.chunks(CHECKS_PER_STATEMENT).enumerate() {
+        if i > 0 {
+            tokio::time::sleep(STATEMENT_PAUSE).await;
         }
-        tx.commit().await?;
+        deleted += sqlx::query(TRIM_FLIPS_SQL)
+            .bind(json_ids(chunk))
+            .bind(flip_offset)
+            // The pool, not a transaction: the statement commits on its own.
+            .execute(pool)
+            .await?
+            .rows_affected();
     }
     Ok(deleted)
+}
+
+/// Check ids as a JSON array of strings, the form `json_each` reads.
+fn json_ids(ids: &[CheckId]) -> String {
+    serde_json::Value::from(ids.iter().map(|id| id.to_string()).collect::<Vec<_>>()).to_string()
 }
 
 /// Drop delivered or permanently failed outbox rows older than 7 days.
@@ -160,8 +193,14 @@ pub fn spawn_retention(
             // Cheap; keeps the login/API-key failure map from growing forever.
             auth_failures.prune(std::time::Instant::now());
             let changed = changed_checks(flip_marks(&registry), &mut seen);
+            let started = std::time::Instant::now();
             match run_once(&pool, &cfg, clock.now(), &changed).await {
-                Ok(s) => tracing::debug!(?s, checks = changed.len(), "retention pass"),
+                Ok(s) => tracing::debug!(
+                    ?s,
+                    checks = changed.len(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "retention pass"
+                ),
                 Err(e) => {
                     // Retry only this pass's checks next time: forgetting
                     // them makes them "changed" again. Clearing all of `seen`
@@ -387,14 +426,15 @@ mod tests {
     }
 
     /// The pending-outbox guard on the flip trim is a lookup through
-    /// `outbox_flip` per candidate flip, not a list of every pending row.
+    /// `outbox_flip` per candidate flip, not a list of every pending row, and
+    /// each check's flips are found through `flips_check_id`.
     #[tokio::test]
     async fn flip_trim_uses_the_outbox_flip_index() {
         let (pool, _d) = db::tests::test_pool().await;
         let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {TRIM_FLIPS_SQL}"
         )))
-        .bind("x")
+        .bind("[]")
         .bind(99i64)
         .fetch_all(&pool)
         .await
@@ -404,6 +444,11 @@ mod tests {
         assert!(plan.contains("outbox_flip"), "{plan}");
         assert!(plan.contains("flips_check_id"), "{plan}");
         assert!(!plan.contains("SCAN outbox"), "{plan}");
+        // The id list is the only thing scanned; flips are reached through
+        // their index, never by reading the whole table.
+        assert!(plan.contains("SCAN c VIRTUAL TABLE"), "{plan}");
+        assert!(!plan.contains("SCAN flips"), "{plan}");
+        assert!(!plan.contains("SCAN f "), "{plan}");
     }
 
     fn success() -> crate::domain::state::PingRequest {
@@ -473,6 +518,208 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 2, "old sent and failed rows deleted anyway");
+    }
+
+    /// `n` checks, inserted in one transaction (fast), each with `flips` flips.
+    async fn many_checks_with_flips(pool: &SqlitePool, n: usize, flips: usize) -> Vec<Uuid> {
+        let mut tx = pool.begin().await.unwrap();
+        let mut ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO checks (id, ping_key, name, schedule_kind, period_secs, grace_secs, status, created_at, updated_at) VALUES (?, ?, ?, 'period', 60, 0, 'up', ?, ?)")
+                .bind(id.to_string())
+                .bind(Uuid::new_v4().to_string())
+                .bind(format!("c{i}"))
+                .bind(ts(t0()))
+                .bind(ts(t0()))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            for _ in 0..flips {
+                sqlx::query("INSERT INTO flips (check_id, from_status, to_status, at, reason) VALUES (?, 'up', 'down', ?, 'x')")
+                    .bind(id.to_string())
+                    .bind(ts(t0()))
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
+            ids.push(id);
+        }
+        tx.commit().await.unwrap();
+        ids
+    }
+
+    /// Another writer, on its own thread and connection, that takes the write
+    /// lock again and again (as the writer's first INSERT does) until `stop`,
+    /// giving up after `busy_timeout` like the real one. Returns how many
+    /// times it got the lock, or the first "database is locked".
+    fn lock_probe(
+        path: std::path::PathBuf,
+        busy_timeout: Duration,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<Result<u32, sqlx::Error>> {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                use sqlx::Connection;
+                let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(busy_timeout);
+                let mut conn = sqlx::SqliteConnection::connect_with(&opts).await?;
+                let mut got = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    sqlx::query("BEGIN IMMEDIATE").execute(&mut conn).await?;
+                    sqlx::query("ROLLBACK").execute(&mut conn).await?;
+                    got += 1;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(got)
+            })
+        })
+    }
+
+    /// The bug behind "database is locked" in the writer: a pass of many
+    /// back-to-back write transactions held the lock 99.6% of the time
+    /// (measured, bench/RESULTS.md). SQLite's busy handler is not woken when
+    /// the lock is freed; it sleeps and retries, so a waiting writer almost
+    /// never hit the microseconds between two transactions and timed out
+    /// when the pass lasted longer than its `busy_timeout`.
+    ///
+    /// Here the pass is a dozen statements long and the other writer gives
+    /// up after 100 ms (about eight busy-handler retries). It must get the
+    /// lock every time it asks.
+    #[tokio::test]
+    async fn a_long_pass_lets_a_waiting_writer_in() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (pool, dir) = db::tests::test_pool().await;
+        let flips = 3;
+        let ids = many_checks_with_flips(&pool, 12 * CHECKS_PER_STATEMENT, flips).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        let probe = lock_probe(
+            dir.path().join("t.db"),
+            Duration::from_millis(100),
+            stop.clone(),
+        );
+        let cfg = RetentionConfig {
+            flips_kept: 1,
+            interval: Duration::from_secs(300),
+        };
+        let stats = run_once(&pool, &cfg, t0(), &ids).await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let got = probe.join().unwrap().expect("the writer was locked out");
+        assert!(got > 0);
+        assert_eq!(stats.flips_deleted, ((flips - 1) * ids.len()) as u64);
+    }
+
+    /// The pass must also hold the lock only while SQLite works, not while
+    /// its task waits to be polled again: on a busy runtime every await can
+    /// take milliseconds, and a transaction of one statement per check held
+    /// the lock across hundreds of them.
+    ///
+    /// Here a "hog" task blocks the runtime's only thread for 10 ms each time
+    /// it runs, so each await of the pass costs at least that, and the other
+    /// writer gives up after 500 ms.
+    #[test]
+    fn a_starved_pass_never_blocks_another_writer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (pool, dir) = db::tests::test_pool().await;
+            let ids = many_checks_with_flips(&pool, 2 * CHECKS_PER_STATEMENT, 3).await;
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let hog_stop = stop.clone();
+            let hog = tokio::spawn(async move {
+                while !hog_stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                    tokio::task::yield_now().await;
+                }
+            });
+            let probe = lock_probe(
+                dir.path().join("t.db"),
+                Duration::from_millis(500),
+                stop.clone(),
+            );
+
+            let cfg = RetentionConfig {
+                flips_kept: 1,
+                interval: Duration::from_secs(300),
+            };
+            let stats = run_once(&pool, &cfg, t0(), &ids).await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            hog.await.unwrap();
+            let got = probe.join().unwrap().expect("the writer waited too long");
+            assert!(got > 0);
+            assert_eq!(stats.flips_deleted, 2 * ids.len() as u64);
+        });
+    }
+
+    /// Several chunks in one pass: each check keeps exactly its newest
+    /// `flips_kept`, flips with a pending alert survive, and checks not in
+    /// the pass are not touched.
+    #[tokio::test]
+    async fn a_pass_over_many_chunks_keeps_newest_and_pending() {
+        let (pool, _d) = db::tests::test_pool().await;
+        let n = 2 * CHECKS_PER_STATEMENT + 7;
+        let ids = many_checks_with_flips(&pool, n, 4).await;
+        let other = many_checks_with_flips(&pool, 1, 4).await[0];
+        // A pending alert on the oldest flip of every tenth check.
+        let ch = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO channels (id, name, kind, config, created_at) VALUES (?, 'h', 'webhook', '{}', ?)")
+            .bind(&ch).bind(ts(t0())).execute(&pool).await.unwrap();
+        let mut pending = std::collections::HashSet::new();
+        for id in ids.iter().step_by(10) {
+            let oldest: i64 = sqlx::query_scalar("SELECT MIN(id) FROM flips WHERE check_id = ?")
+                .bind(id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO outbox (flip_id, channel_id, state, next_attempt_at, updated_at) VALUES (?, ?, 'pending', ?, ?)")
+                .bind(oldest).bind(&ch).bind(ts(t0())).bind(ts(t0())).execute(&pool).await.unwrap();
+            pending.insert(oldest);
+        }
+        let newest: HashMap<Uuid, Vec<i64>> = {
+            let mut m = HashMap::new();
+            for id in &ids {
+                let v: Vec<i64> = sqlx::query_scalar(
+                    "SELECT id FROM flips WHERE check_id = ? ORDER BY id DESC LIMIT 2",
+                )
+                .bind(id.to_string())
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+                m.insert(*id, v);
+            }
+            m
+        };
+        let cfg = RetentionConfig {
+            flips_kept: 2,
+            interval: Duration::from_secs(300),
+        };
+        let stats = run_once(&pool, &cfg, t0(), &ids).await.unwrap();
+        assert_eq!(stats.flips_deleted, (2 * n - pending.len()) as u64);
+        for id in &ids {
+            let mut left: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM flips WHERE check_id = ? ORDER BY id DESC")
+                    .bind(id.to_string())
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            let mut want = newest[id].clone();
+            if let Some(p) = left.iter().find(|f| pending.contains(f)) {
+                want.push(*p);
+            }
+            left.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(left, want, "check {id}");
+        }
+        assert_eq!(flips_of(&pool, other).await, 4);
     }
 
     #[test]

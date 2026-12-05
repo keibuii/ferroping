@@ -50,6 +50,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The writer no longer fails with "database is locked" while a retention pass runs
+  (seen right after a restart with many checks on a loaded CPU, when the first pass
+  visits every check). The pass ran its transactions back to back and held the write
+  lock 99.6% of the time; SQLite's busy handler polls instead of waiting its turn, so
+  the writer was locked out until the pass ended, and gave up after 5 s. Retention now
+  trims 200 checks with one statement (no transaction held across awaits) and pauses
+  150 ms between statements, so a waiting writer gets in after at most one short
+  statement. A first pass over 100 000 checks now takes about 75 s instead of 3 to 8 s.
 - The release binaries start on a host without CA certificates. They used to
   exit with "No CA certificates were loaded from the system"; they now fall back
   to Mozilla's CA certificates compiled into the binary and log a warning. The
