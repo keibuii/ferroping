@@ -205,6 +205,34 @@ async fn ping_key_is_stored_and_unique() {
     assert!(err.is_unique_violation(), "{err}");
 }
 
+/// "database is locked" (another connection holds the write lock longer than
+/// `busy_timeout`) is told apart from other errors, so a background task can
+/// treat it as "try later" instead of a failure.
+#[tokio::test]
+async fn a_held_write_lock_is_a_busy_error() {
+    use sqlx::Connection;
+    let (pool, dir) = test_pool().await;
+    let mut holder = pool.acquire().await.unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.path().join("t.db"))
+        .busy_timeout(std::time::Duration::ZERO);
+    let mut other = sqlx::SqliteConnection::connect_with(&opts).await.unwrap();
+    let err = DbError::from(
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .unwrap_err(),
+    );
+    assert!(err.is_busy(), "{err}");
+    assert!(!err.is_unique_violation());
+    assert!(!DbError::Corrupt("x".into()).is_busy());
+    sqlx::query("ROLLBACK").execute(&mut *holder).await.unwrap();
+}
+
 #[tokio::test]
 async fn pings_and_flips_list_newest_first() {
     let (pool, _d) = test_pool().await;

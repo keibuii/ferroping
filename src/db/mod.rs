@@ -44,6 +44,15 @@ impl DbError {
     pub fn is_unique_violation(&self) -> bool {
         matches!(self, DbError::Sqlx(sqlx::Error::Database(e)) if e.is_unique_violation())
     }
+
+    /// True when SQLite gave up waiting for another connection's lock
+    /// (`SQLITE_BUSY`, "database is locked", after `busy_timeout`). The
+    /// code sqlx reports is the extended one (e.g. 517, BUSY_SNAPSHOT); its
+    /// low byte is the primary code, 5.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, DbError::Sqlx(sqlx::Error::Database(e))
+            if e.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|c| c & 0xff == 5))
+    }
 }
 
 pub type DbResult<T> = Result<T, DbError>;

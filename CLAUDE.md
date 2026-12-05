@@ -153,7 +153,12 @@ state.
   `notify/target.rs`.
 - **`tasks/retention.rs`**: every `retention_interval_secs`, trims flips only for checks
   with a new flip since the last pass (their in-memory `flip_mark`, stamped in
-  `transition()`, moved; pings alone do not count), 200 checks per transaction. It
+  `transition()`, moved; pings alone do not count). Each 200 checks are trimmed by ONE
+  autocommit statement (`json_each` over their ids), with a 150 ms pause between
+  statements. Never run its writes back to back or in a multi-statement transaction:
+  SQLite's busy handler polls (up to 100 ms apart) and is not woken when the lock is
+  freed, so a writer waiting behind back-to-back transactions sleeps through every
+  gap and times out ("database is locked"); the pause outlasts the longest poll. It
   also deletes `sent` and `failed` outbox rows older than 7 days, even when the flip
   trim failed, and old login-limiter rows. It does not trim pings (the merge does).
 
