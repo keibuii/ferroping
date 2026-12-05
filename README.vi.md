@@ -207,8 +207,8 @@ bằng dấu phẩy.
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Số ping được phép chờ ghi; vượt quá thì trả `503` |
 | `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Số byte body được phép chờ ghi (64 MiB); vượt quá thì trả `503`. Số byte được trả lại khi writer lấy ping ra khỏi hàng đợi, không phải khi đã lưu: trong lúc ghi cơ sở dữ liệu đang lỗi, lô đang được thử lại cũng giữ body của nó, nên bộ nhớ dành cho body có thể lên gần gấp đôi giá trị này |
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check, từ `1` đến `10000` (giá trị khác làm server không khởi động). Áp dụng ở mỗi lần gộp ping (mỗi 10 lô của writer): một check được cắt bớt khi nhận ping kế tiếp, nên giảm giá trị này không làm nhỏ lại check không còn nhận ping |
-| `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check |
-| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn một lần các lần đổi trạng thái cũ, alert đã gửi/thất bại và mục giới hạn đăng nhập (ping do writer cắt, không phải tác vụ này) |
+| `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check, từ `1` đến `10000` (giá trị khác làm server không khởi động) |
+| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn một lần các lần đổi trạng thái cũ, alert đã gửi/thất bại và mục giới hạn đăng nhập (ping do writer cắt, không phải tác vụ này), từ `1` đến `604800` (7 ngày) |
 | `FERROPING_SQLITE_CACHE_MB` | `16` | Bộ nhớ đệm trang SQLite của mỗi kết nối dùng chung (API, dashboard, cảnh báo, retention) |
 | `FERROPING_WRITER_CACHE_MB` | `64` | Bộ nhớ đệm trang SQLite của kết nối writer; quyết định tốc độ ghi khi database đầy và có nhiều check |
 | `FERROPING_TRUSTED_PROXIES` | trống | IP/CIDR được phép đặt IP client qua `X-Forwarded-For` / `Forwarded` |
@@ -521,7 +521,17 @@ bao giờ thu nhỏ file. Để có file gọn, `ferroping backup` ghi một b�
 server không trả lời `/livez`; log cho biết migration bắt đầu và kết thúc lúc nào. Health
 check của Docker image chờ 10 phút (`--start-period=10m`). Trên Kubernetes, hãy cho lần
 khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng probe cho lần nâng cấp này.
-`pings_kept_per_check` giờ phải nằm trong khoảng 1 đến 10000; mọi giá trị ngoài khoảng này làm server không khởi động.
+
+**Từ v0.1 lên v0.2**, ngoài migration ở trên:
+
+- **Cổng mặc định giờ là 7464**, không còn là 8000. Nếu bạn đang dựa vào mặc định
+  (map `-p 8000:8000`, proxy trỏ vào `:8000`, để `base_url` mặc định), hoặc đặt
+  `FERROPING_LISTEN` (`0.0.0.0:8000` trong Docker, `127.0.0.1:8000` với binary) và
+  `FERROPING_BASE_URL` để giữ cổng 8000, hoặc chuyển map cổng và proxy sang 7464
+  (`-p 8000:7464` giữ nguyên cổng bên ngoài).
+- `pings_kept_per_check` và `flips_kept_per_check` phải nằm trong khoảng 1 đến 10000,
+  `retention_interval_secs` trong khoảng 1 đến 604800; giá trị khác làm server không
+  khởi động. Kiểm tra cấu hình bằng `ferroping check-config` trước khi chuyển.
 
 ## Hiệu năng
 
@@ -563,7 +573,7 @@ trang đó, còn với 16 MiB thì chỉ lưu được khoảng 9.600/s.
 
 ## Lộ trình
 
-Những thứ sau chưa có trong v0.1 và là ứng viên cho các phiên bản sau:
+Những thứ sau chưa có trong ferroping và là ứng viên cho các phiên bản sau:
 
 - nhiều người dùng, nhóm và phân quyền;
 - kênh email, Zalo, PagerDuty và SMS;

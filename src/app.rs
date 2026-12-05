@@ -339,7 +339,7 @@ pub async fn build_with(
         state.pool.clone(),
         crate::tasks::retention::RetentionConfig {
             flips_kept: state.cfg.flips_kept_per_check,
-            interval: Duration::from_secs(state.cfg.retention_interval_secs.max(1)),
+            interval: Duration::from_secs(state.cfg.retention_interval_secs),
         },
         state.clock.clone(),
         state.registry.clone(),

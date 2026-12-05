@@ -129,10 +129,10 @@ ping_body_limit = {ping_body_limit}
 # Pings kept per check, 1 to 10000. The writer trims each check to it at every
 # merge of staged pings (every 10 batches).
 pings_kept_per_check = {pings_kept_per_check}
-# Status changes (up/down) kept per check; 0 counts as 1.
+# Status changes (up/down) kept per check, 1 to 10000.
 flips_kept_per_check = {flips_kept_per_check}
 # How often old status changes, sent/failed alerts older than 7 days and old
-# login-limiter rows are trimmed, in seconds; 0 counts as 1.
+# login-limiter rows are trimmed, in seconds (1 to 604800, 7 days).
 retention_interval_secs = {retention_interval_secs}
 
 # --- The writer (all above 0) ---
