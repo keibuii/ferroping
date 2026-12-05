@@ -558,6 +558,66 @@ Nên dùng `ferroping backup` thay vì sao chép thô. Có thể
 dùng Litestream để sao lưu liên tục. Chi tiết và sổ tay xử lý sự cố (tiếng Anh):
 [`docs/operations.md`](docs/operations.md).
 
+## Danh sách kiểm tra bảo mật
+
+Trước khi đưa ferroping ra ngoài, hãy đi qua danh sách này. Lý do của từng mục có
+trong [`SECURITY.md`](SECURITY.md) và các mục được dẫn link bên dưới.
+
+**Bí mật và quyền truy cập**
+
+- [ ] `FERROPING_ADMIN_PASSWORD` và `FERROPING_API_KEY` là chuỗi ngẫu nhiên dài
+      (`ferroping init-config` sinh sẵn), để trong file env hoặc kho bí mật với
+      quyền 0600, không để trong `ferroping.toml` hay trong git.
+- [ ] Đã đặt `FERROPING_METRICS_TOKEN` nếu người khác truy cập được `/metrics`.
+- [ ] `FERROPING_BASE_URL` đúng địa chỉ `https://` bạn mở dashboard: nó là lớp chặn
+      CSRF và làm cookie phiên được đánh dấu `Secure`.
+- [ ] URL ping được coi là bí mật: ai có URL là gửi được ping cho check đó.
+
+**Mạng**
+
+- [ ] Người dùng chỉ vào ferroping qua HTTPS: TLS tự động, TLS từ file, hoặc
+      reverse proxy ([Triển khai](#triển-khai)).
+- [ ] Khi không có proxy phía trước, `FERROPING_LISTEN` chỉ mở đúng chỗ cần mở
+      (mặc định là `127.0.0.1`).
+- [ ] Khi chạy sau proxy, `FERROPING_TRUSTED_PROXIES` liệt kê đúng địa chỉ của
+      proxy, để cơ chế khóa đăng nhập đếm theo IP thật của client
+      ([Chạy sau reverse proxy](#chạy-sau-reverse-proxy)).
+- [ ] Access log của proxy cho `/ping/` đã tắt hoặc được lọc (nếu không nó ghi lại
+      mọi ping key).
+- [ ] `FERROPING_ALLOW_PRIVATE_TARGETS` vẫn tắt, trừ khi một webhook nhận tin phải
+      nằm trong mạng nội bộ ([Đích gửi webhook](#đích-gửi-webhook)).
+
+**Dữ liệu lưu trên đĩa**
+
+Cơ sở dữ liệu chứa ping key cùng bot token và URL webhook của các channel dưới dạng
+văn bản thường. ferroping tạo thư mục dữ liệu với quyền 0700, file cơ sở dữ liệu và
+file backup với quyền 0600, nên chỉ user của nó (và root) đọc được.
+
+- [ ] Thư mục dữ liệu (volume Docker) chỉ user của ferroping đọc được. Với Docker,
+      ai trong group `docker` cũng đọc được mọi volume: hãy coi group đó như root.
+- [ ] Backup được mã hóa trước khi rời máy chủ (`age`, `gpg`, hoặc công cụ backup
+      tự mã hóa như restic, borg), và có kèm `<data_dir>/secret.key`:
+      ```sh
+      ferroping backup /tmp/fp.db && age -r <public-key> -o fp.db.age /tmp/fp.db && rm /tmp/fp.db
+      ```
+- [ ] Ổ đĩa (hoặc volume cloud và các snapshot của nó) được mã hóa.
+
+**Cập nhật**
+
+- [ ] Bạn chạy bản phát hành mới nhất (trước 1.0 chỉ bản mới nhất được vá bảo
+      mật), và theo dõi mục release của repo để biết các cảnh báo bảo mật.
+
+**Khi một bí mật bị lộ**
+
+- **Mật khẩu admin hoặc API key:** đổi giá trị mới rồi khởi động lại ferroping. Đổi
+  mật khẩu admin cũng đăng xuất mọi phiên dashboard.
+- **Bot token hoặc URL webhook:** thu hồi ở phía nhà cung cấp (Telegram: `/revoke`
+  với @BotFather; Slack và Discord: xóa webhook rồi tạo cái mới), rồi cập nhật
+  channel.
+- **Ping key:** tạo check mới với key mới và cập nhật tác vụ gửi ping.
+- **Cơ sở dữ liệu hoặc một bản backup:** làm tất cả các bước trên cho mọi channel
+  và check trong đó.
+
 ## Dung lượng
 
 - **RAM** ≈ 600 B mỗi check + `writer_cache_mb` + `sqlite_cache_mb` × 8 kết nối + `writer_queue_bytes`.
