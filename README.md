@@ -517,7 +517,9 @@ give the first start enough time (a startup probe) or relax the probes for that 
 ## Performance
 
 Measured on 2026-12-04 in a Docker container limited to **1 CPU** (a 2-CPU VM on a
-laptop). Method, raw numbers and every experiment: [`bench/RESULTS.md`](bench/RESULTS.md).
+laptop), with the default configuration (each check keeps 100 pings,
+`writer_cache_mb` = 64, `sqlite_cache_mb` = 16). Method, raw numbers and every
+experiment: [`bench/RESULTS.md`](bench/RESULTS.md).
 
 | Scenario | Saved pings/s | p99 latency |
 |---|---|---|
@@ -529,6 +531,7 @@ laptop). Method, raw numbers and every experiment: [`bench/RESULTS.md`](bench/RE
 | Behind Caddy on the same CPU, over a Unix socket, overload ¹ | **~9 400** | 17.7 ms |
 | Behind nginx on the same CPU (plain HTTP to nginx), overload ¹ | **~10 300** | 5.8 ms |
 | Behind nginx on the same CPU, over a Unix socket, overload ¹ | **~11 800** | 5.1 ms |
+| 100 000 checks, a full database (10.6 M pings, 583 MB), overload ² | **~12 250** | 4.0 ms |
 
 ¹ Measured on 2026-12-05, a slower day on the same host: plain HTTP saved about
 14 600/s in the same runs, so TLS costs little on top of it. Behind Caddy, Caddy uses
@@ -536,12 +539,17 @@ most of the shared CPU (ferroping about 42%); over a Unix socket instead of TCP 
 use about 14% less CPU per request. nginx needs far less CPU than Caddy (about 9 MiB of
 memory against 55), so behind it ferroping itself is the limit again.
 
+² Measured on 2026-12-05. A full database is slower because each merge touches pages
+all over the file; the writer's 64 MiB page cache (`writer_cache_mb`) keeps most of
+them, and with 16 MiB it saved about 9 600/s.
+
 - **Alerts:** a status change is readable through the API within 251 ms at p99 under
   10 000 pings/s. Under overload, the longest wait from a status change to its commit
   was 3.8 s.
 - **Reading history:** `GET /api/v1/checks/{id}/pings?limit=100` answers in 12.4 ms at
   p99 (5.9 ms when each check keeps 10 000 pings).
-- **Memory:** 96 MiB with 10 000 checks under load, about 130 MiB with 100 000.
+- **Memory:** 96 MiB with 10 000 checks under load, about 130 MiB with 100 000, and
+  about 195 MiB with 100 000 checks and a full database (the writer's cache full).
 - **Disk:** with 100 pings kept per check, 10 000 checks take about 65 MB.
 
 ## Roadmap
