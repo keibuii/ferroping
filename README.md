@@ -671,6 +671,17 @@ give the first start enough time (a startup probe) or relax the probes for that 
   `retention_interval_secs` between 1 and 604800; any other value stops the start.
   Check your config with `ferroping check-config` before switching.
 
+**From v0.2 to v0.3** (no migration):
+
+- **The API no longer returns channel secrets.** `GET /api/v1/channels` shows the
+  Telegram bot token as `123456:***`, the key of a Slack or Discord webhook URL as
+  `***`, and a webhook URL's query values and password as `***`. A script that read
+  these values back from the API must keep its own copy. Sending a channel's config
+  back unchanged (or without the secret field) keeps the stored secret.
+- **Telegram messages are HTML**, and recoveries (Up) arrive without a notification
+  sound. Nothing to configure; a bot that parses ferroping's messages should expect
+  the new text.
+
 ## Performance
 
 Measured on 2026-12-04 in a Docker container limited to **1 CPU** (a 2-CPU VM on a
