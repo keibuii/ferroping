@@ -93,7 +93,8 @@ pub struct Config {
     /// Let notifications go to private, loopback, link-local and CGNAT
     /// addresses. Off by default (SSRF guard); see `notify::target`.
     pub allow_private_targets: bool,
-    /// IANA time zone for the times in alert messages ("UTC", "Asia/Ho_Chi_Minh").
+    /// IANA time zone for the times in alert messages and on the dashboard
+    /// ("UTC", "Asia/Ho_Chi_Minh").
     /// Webhook JSON keeps its RFC 3339 UTC fields either way.
     pub notify_timezone: String,
 }

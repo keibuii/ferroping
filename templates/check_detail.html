@@ -36,7 +36,7 @@
   <h2>Recent pings</h2>
   {% if pings.is_empty() %}<p class="muted">No pings yet.</p>{% else %}
   <table>
-    <thead><tr><th>Kind</th><th>Time (UTC)</th><th>From</th><th>Duration</th><th>Body</th></tr></thead>
+    <thead><tr><th>Kind</th><th>Time ({{ tz }})</th><th>From</th><th>Duration</th><th>Body</th></tr></thead>
     <tbody>
     {% for p in pings %}
       <tr><td>{{ p.kind }}</td><td title="{{ p.ago }}">{{ p.at }}</td><td>{{ p.remote_addr }}</td><td>{{ p.duration }}</td><td><pre class="body">{{ p.body }}</pre></td></tr>
@@ -50,7 +50,7 @@
   <h2>Status changes</h2>
   {% if flips.is_empty() %}<p class="muted">None yet.</p>{% else %}
   <table>
-    <thead><tr><th>Time (UTC)</th><th>Change</th><th>Reason</th></tr></thead>
+    <thead><tr><th>Time ({{ tz }})</th><th>Change</th><th>Reason</th></tr></thead>
     <tbody>
     {% for f in flips %}
       <tr><td>{{ f.at }}</td><td><span class="badge {{ f.from }}">{{ f.from }}</span> → <span class="badge {{ f.to }}">{{ f.to }}</span></td><td>{{ f.reason }}</td></tr>

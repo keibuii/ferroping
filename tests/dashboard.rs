@@ -145,6 +145,43 @@ async fn logged_in_user_sees_check_list_and_detail() {
     assert!(!detail.contains(&format!("/ping/{id}")));
 }
 
+/// The detail page shows ping and flip times in `notify_timezone`, like the
+/// alerts do, and says which zone in the column headers.
+#[tokio::test]
+async fn detail_page_times_use_notify_timezone() {
+    let app = TestApp::spawn(|c| c.notify_timezone = "Asia/Ho_Chi_Minh".into()).await;
+    let id = api_create(&app, "tz-check").await;
+    let key = app.ping_key(id.parse().unwrap());
+    let res = app
+        .client
+        .get(app.url(&format!("/ping/{key}/fail")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    common::eventually(std::time::Duration::from_secs(2), || async {
+        app.count("SELECT COUNT(*) FROM flips").await == 1
+    })
+    .await;
+    let at: i64 = sqlx::query_scalar("SELECT received_at FROM pings")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    let local = chrono::DateTime::from_timestamp_millis(at)
+        .unwrap()
+        .with_timezone(&chrono_tz::Asia::Ho_Chi_Minh)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+
+    let cookie = login(&app).await;
+    let (s, detail) = get(&app, &format!("/checks/{id}"), &cookie).await;
+    assert_eq!(s, 200);
+    assert_eq!(detail.matches("Time (Asia/Ho_Chi_Minh)").count(), 2);
+    assert!(!detail.contains("Time (UTC)"));
+    // Once in the pings table, once in the status changes.
+    assert_eq!(detail.matches(&local).count(), 2, "{local} in {detail}");
+}
+
 #[tokio::test]
 async fn create_check_via_form() {
     let app = TestApp::spawn(|_| {}).await;
