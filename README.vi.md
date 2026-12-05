@@ -234,7 +234,21 @@ Thư mục [`examples/`](examples/) có:
 
 - `docker-compose.yml`: chạy độc lập với Let's Encrypt;
 - `docker-compose.caddy.yml` kèm `Caddyfile`, và `nginx.conf`: chạy sau proxy;
-- `ferroping.service`: unit systemd đã được siết bảo mật.
+- `docker-compose.caddy-unix.yml` kèm `Caddyfile.unix`: chạy sau Caddy qua unix
+  socket (không có cổng TCP giữa hai bên; lưu nhiều hơn khoảng 19% ping/s trên một CPU);
+- `ferroping.service`: unit systemd đã được siết bảo mật, sẵn sàng cho nginx qua unix
+  socket (`Group=www-data`, mọi thứ trừ socket đều riêng tư).
+
+**Danh sách kiểm tra cho unix socket.** Ai kết nối được vào socket thì được tin
+khi đặt `X-Forwarded-For`, nên chỉ proxy được phép chạm tới nó:
+
+- quyền `660` với một group chỉ gồm ferroping và proxy, hoặc quyền mặc định khi
+  proxy chạy bằng root; không bao giờ dùng `666` hay `777`;
+- socket nằm trong thư mục riêng (`/run/ferroping`, quyền `750`), không đặt trong `/tmp`;
+- umask chặt (`UMask=0077` trong systemd);
+- proxy ghi đè `X-Forwarded-For` bằng địa chỉ nó thấy (Caddy tự làm; nginx:
+  `proxy_set_header X-Forwarded-For $remote_addr`);
+- với Docker, volume chứa socket chỉ mount vào ferroping và proxy.
 
 Các file Compose đọc mật khẩu admin (và, với `docker-compose.yml`, cả API key) từ
 shell hoặc từ file `.env` nằm cạnh chúng, và không chịu khởi động nếu thiếu:

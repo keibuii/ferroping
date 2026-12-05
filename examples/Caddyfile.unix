@@ -1,0 +1,17 @@
+ping.example.com {
+	# Ping traffic is high volume and dull; keep it out of the access log.
+	@ping path /ping/*
+	log_skip @ping
+	log
+
+	# /metrics is not for the public internet. Prometheus should scrape ferroping
+	# directly (not through this proxy), or set `metrics_token` and send it as a
+	# bearer token.
+	@metrics path /metrics
+	respond @metrics 403
+
+	# ferroping listens on a unix socket in the shared `ferroping-sock` volume.
+	# Caddy replaces X-Forwarded-For with the address it saw, which is what
+	# ferroping trusts over a socket.
+	reverse_proxy unix//sock/ferroping.sock
+}

@@ -12,12 +12,21 @@ ExecStart=/usr/local/bin/ferroping --config /etc/ferroping/ferroping.toml
 # EnvironmentFile=/etc/ferroping/env
 DynamicUser=yes
 StateDirectory=ferroping
+StateDirectoryMode=0700
+# /run/ferroping holds the unix socket (listen = "unix:/run/ferroping/ferroping.sock").
+# systemd creates it owned by ferroping's user and Group= below, and removes it on stop.
 RuntimeDirectory=ferroping
+RuntimeDirectoryMode=0750
 # Group of the reverse proxy, so it can reach the unix socket in /run/ferroping.
 # The name differs by distro: www-data on Debian/Ubuntu, nginx on RHEL/Fedora.
+# Only the socket is opened to this group: everything else ferroping creates is
+# private (UMask, and ferroping itself keeps its data dir 0700 and database 0600).
 Group=www-data
-UMask=0007
-RuntimeDirectoryMode=0750
+UMask=0077
+# With a unix socket, also open the socket to the group (or set
+# unix_socket_mode = "660" in ferroping.toml). Without it, nginx cannot connect.
+# Environment=FERROPING_LISTEN=unix:/run/ferroping/ferroping.sock
+# Environment=FERROPING_UNIX_SOCKET_MODE=660
 # Lets it bind 80/443 for standalone HTTPS without running as root.
 # Remove these two lines when ferroping sits behind a proxy (it then listens on a high port).
 AmbientCapabilities=CAP_NET_BIND_SERVICE

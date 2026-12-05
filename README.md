@@ -245,7 +245,21 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
 - `docker-compose.yml`: standalone with Let's Encrypt;
 - `docker-compose.caddy.yml` with a `Caddyfile`, and `nginx.conf`: behind a proxy;
-- `ferroping.service`: a hardened systemd unit.
+- `docker-compose.caddy-unix.yml` with `Caddyfile.unix`: behind Caddy over a unix
+  socket (no TCP port between them; about 19% more pings/s on one CPU);
+- `ferroping.service`: a hardened systemd unit, ready for nginx over a unix socket
+  (`Group=www-data`, everything but the socket private).
+
+**Unix socket checklist.** Whoever can connect to the socket is trusted to set
+`X-Forwarded-For`, so only the proxy may reach it:
+
+- mode `660` with a group that holds only ferroping and the proxy, or the default
+  mode when the proxy runs as root; never `666` or `777`;
+- the socket in its own directory (`/run/ferroping`, mode `750`), not in `/tmp`;
+- a strict umask (`UMask=0077` in systemd);
+- the proxy replaces `X-Forwarded-For` with the address it saw (Caddy does;
+  nginx: `proxy_set_header X-Forwarded-For $remote_addr`);
+- in Docker, the socket's volume mounted only into ferroping and the proxy.
 
 The Compose files read the admin password (and, for `docker-compose.yml`, the API
 key) from your shell or an `.env` file next to them, and refuse to start without

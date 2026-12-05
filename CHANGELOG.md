@@ -31,6 +31,11 @@ All notable changes to this project are documented here. The format follows
   to its commit, and a 3.4× smaller file (65 MB against 224 MB). On an empty database
   the most pings/s it sustains under overload is about 1.2% lower (each ping is written
   twice: staged, then merged).
+- **Examples.** `ferroping.service` now uses `UMask=0077` and `StateDirectoryMode=0700`
+  (only the socket is opened to the proxy's group, through `unix_socket_mode`), and
+  shows how to listen on a unix socket. `nginx.conf` sends `X-Forwarded-For
+  $remote_addr`. New `docker-compose.caddy-unix.yml` with `Caddyfile.unix`: Caddy
+  over a unix socket. The README has a unix socket security checklist.
 - The Docker images' `HEALTHCHECK` has `--start-period=10m` so a long migration is not
   marked unhealthy.
 

@@ -1,0 +1,68 @@
+# Behind Caddy over a unix socket: no TCP port and no network between the two.
+# Measured on one CPU, this saves about 14% CPU per request and gives about 19%
+# more pings/s than docker-compose.caddy.yml (bench/RESULTS.md, "Caddy over a
+# Unix socket").
+#
+# The socket lives in the `ferroping-sock` volume, mounted ONLY into ferroping and
+# Caddy: anything that can connect to it is trusted to set X-Forwarded-For.
+services:
+  # A new volume belongs to root; ferroping runs as uid 65532 and must create the
+  # socket in it. This one-off step hands the volume over and exits.
+  sock-init:
+    image: busybox:1.37
+    command: ["sh", "-c", "chown 65532:65532 /sock && chmod 0750 /sock"]
+    volumes:
+      - ferroping-sock:/sock
+    network_mode: none
+
+  ferroping:
+    image: ghcr.io/keibuii/ferroping:0.1
+    restart: unless-stopped
+    depends_on:
+      sock-init:
+        condition: service_completed_successfully
+    # No network at all: the socket is the only way in. Notifications (Telegram,
+    # Slack, webhooks) need the internet, so keep the default network if you use them.
+    # network_mode: none
+    environment:
+      FERROPING_LISTEN: "unix:/sock/ferroping.sock"
+      FERROPING_BASE_URL: "https://ping.example.com"
+      # From your shell or a .env file next to this one; Compose refuses to start
+      # without it, so no placeholder password ever goes live.
+      FERROPING_ADMIN_PASSWORD: "${FERROPING_ADMIN_PASSWORD:?set FERROPING_ADMIN_PASSWORD}"
+      # Caddy runs as root in its image, so the default socket mode lets it in
+      # and keeps everyone else out. If your proxy runs as another user, give it
+      # gid 65532 and set FERROPING_UNIX_SOCKET_MODE: "660". Never 666 or 777.
+    volumes:
+      - ferroping-data:/data
+      - ferroping-sock:/sock
+    healthcheck:
+      # `ferroping healthcheck` asks /livez over the socket itself.
+      test: ["CMD", "/ferroping", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Sizing: see docker-compose.caddy.yml.
+    mem_limit: 512m
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      ferroping:
+        condition: service_healthy
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile.unix:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - ferroping-sock:/sock
+
+volumes:
+  caddy-data:
+  ferroping-data:
+  ferroping-sock:
