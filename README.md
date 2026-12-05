@@ -432,9 +432,24 @@ Messages use Telegram's HTML formatting (the check name in bold, a link to the
 dashboard). A recovery (Up) arrives silently, without a notification sound; a Down
 and a test message ring as usual.
 
-The API never shows the bot token back: it answers `"bot_token": "123456:***"`
-(the bot's id, then the secret part hidden). To change other fields, send the
-config back with that value, or without `bot_token`: the stored token is kept.
+### Secrets in channel configs
+
+The bot token and the webhook URLs grant the right to post, so the API and the
+dashboard never show them back:
+
+| kind | shown as |
+|---|---|
+| `telegram` | `"bot_token": "123456:***"` (the bot's id, the secret part hidden) |
+| `slack`, `discord` | the last part of the URL (the key) is `***`; a Discord `?thread_id=` is kept |
+| `webhook` | query values and a password are `***`; the host and path are shown, so put a webhook's secret in the query (`?token=…`) |
+
+To change other fields, send the config back as shown, or without the secret
+field (or with it empty): the stored value is kept. The dashboard's **Edit** page
+works the same way: leave the secret field empty to keep it. A config that still
+holds `***` is refused. The secrets are stored in plain text in the database file,
+so protect it and its backups like a password file.
+
+A Discord webhook can post into a thread: add `?thread_id=<id>` to its URL.
 
 ### Webhook targets
 

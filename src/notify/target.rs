@@ -281,7 +281,9 @@ fn check_hop(url: &Url, p: TargetPolicy) -> Result<(), HopError> {
 /// Check a configured URL: an http(s) URL, and not a blocked IP literal.
 /// Hostnames are checked later, by the resolver, when a send connects.
 pub fn check_url(u: &str, p: TargetPolicy) -> Result<(), NotifyError> {
-    let not_http = || NotifyError::InvalidConfig(format!("not an http(s) URL: {u}"));
+    // The URL is not repeated in the message: it may hold a secret (a webhook
+    // key), and the message can end up in a log or on a page.
+    let not_http = || NotifyError::InvalidConfig("not an http(s) URL".into());
     let url = Url::parse(u).map_err(|_| not_http())?;
     match check_hop(&url, p) {
         Ok(()) => Ok(()),

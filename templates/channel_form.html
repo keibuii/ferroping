@@ -1,11 +1,12 @@
 {% extends "base.html" %}
-{% block title %}New channel · ferroping{% endblock %}
+{% block title %}{{ mode.title() }} · ferroping{% endblock %}
 {% block content %}
 <section class="card narrow">
-  <h1>New channel</h1>
+  <h1>{{ mode.title() }}</h1>
   {% if let Some(e) = error %}<p class="error">{{ e }}</p>{% endif %}
-  <form method="post" action="/channels">
-    <label>Name <input name="name" value="{{ form.name }}" required></label>
+  <form method="post" action="{{ mode.action() }}"{% if mode.is_new() %} class="channel-form"{% endif %}>
+    <label>Name <input name="name" value="{{ form.name }}" required maxlength="100"></label>
+    {% if mode.is_new() %}
     <label>Kind
       <select name="kind">
         {% for k in ["webhook", "telegram", "slack", "discord"] %}
@@ -13,12 +14,22 @@
         {% endfor %}
       </select>
     </label>
-    <p class="muted">Fill in the fields for the selected kind.</p>
-    <label>Webhook URL (webhook) <input name="url" value="{{ form.url }}" placeholder="https://example.com/hook"></label>
-    <label>Bot token (telegram) <input name="bot_token" value="{{ form.bot_token }}"></label>
-    <label>Chat id (telegram) <input name="chat_id" value="{{ form.chat_id }}"></label>
-    <label>Topic id (telegram, optional: a topic of a forum group) <input name="message_thread_id" value="{{ form.message_thread_id }}" inputmode="numeric"></label>
-    <label>Incoming webhook URL (slack, discord) <input name="webhook_url" value="{{ form.webhook_url }}"></label>
+    <p class="muted kind-hint">Fill in the fields for the selected kind.</p>
+    {% else %}
+    <p>Kind: <strong>{{ form.kind }}</strong></p>
+    <p class="muted">Leave a secret field empty to keep the stored value.</p>
+    {% endif %}
+    {% if self.shows("webhook") %}
+    <label class="kind-field kind-webhook">Webhook URL (webhook) <input name="url" value="{{ form.url }}" placeholder="{% if mode.is_new() %}https://example.com/hook{% else %}{{ mode.secret_hint() }}{% endif %}" autocomplete="off"></label>
+    {% endif %}
+    {% if self.shows("telegram") %}
+    <label class="kind-field kind-telegram">Bot token (telegram) <input name="bot_token" value="{{ form.bot_token }}" placeholder="{{ mode.secret_hint() }}" autocomplete="off"></label>
+    <label class="kind-field kind-telegram">Chat id (telegram) <input name="chat_id" value="{{ form.chat_id }}"></label>
+    <label class="kind-field kind-telegram">Topic id (telegram, optional: a topic of a forum group) <input name="message_thread_id" value="{{ form.message_thread_id }}" inputmode="numeric"></label>
+    {% endif %}
+    {% if self.shows("slack") || self.shows("discord") %}
+    <label class="kind-field kind-slack kind-discord">Incoming webhook URL (slack, discord) <input name="webhook_url" value="{{ form.webhook_url }}" placeholder="{{ mode.secret_hint() }}" autocomplete="off"></label>
+    {% endif %}
     <button>Save</button>
   </form>
 </section>

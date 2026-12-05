@@ -419,9 +419,24 @@ dashboard. Cách gửi cảnh báo:
 Tin nhắn dùng định dạng HTML của Telegram (tên check in đậm, có link tới dashboard).
 Tin hồi phục (Up) đến không kèm âm báo; tin Down và tin test vẫn báo như thường.
 
-API không bao giờ trả lại bot token: nó trả `"bot_token": "123456:***"` (id của
-bot, phần bí mật bị ẩn). Để sửa các trường khác, gửi lại config với giá trị đó,
-hoặc bỏ hẳn `bot_token`: token đã lưu được giữ nguyên.
+### Bí mật trong config của channel
+
+Bot token và URL webhook cho phép gửi tin vào kênh, nên API và dashboard không bao
+giờ hiện lại chúng:
+
+| kind | hiển thị |
+|---|---|
+| `telegram` | `"bot_token": "123456:***"` (id của bot, phần bí mật bị ẩn) |
+| `slack`, `discord` | phần cuối URL (khóa) thành `***`; `?thread_id=` của Discord được giữ |
+| `webhook` | giá trị query và mật khẩu thành `***`; host và path vẫn hiện, nên hãy đặt bí mật của webhook trong query (`?token=…`) |
+
+Để sửa các trường khác, gửi lại config đúng như được hiển thị, hoặc bỏ trường bí
+mật (hay để trống): giá trị đã lưu được giữ nguyên. Trang **Edit** trên dashboard
+cũng vậy: để trống ô bí mật để giữ giá trị cũ. Config còn chứa `***` sẽ bị từ chối.
+Các bí mật được lưu dạng văn bản thường trong file cơ sở dữ liệu, nên hãy bảo vệ
+file đó và các bản sao lưu như một file mật khẩu.
+
+Webhook Discord có thể gửi vào một thread: thêm `?thread_id=<id>` vào cuối URL.
 
 ### Đích gửi webhook
 

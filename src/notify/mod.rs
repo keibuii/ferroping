@@ -9,6 +9,7 @@
 
 pub mod ca_roots;
 pub mod dispatcher;
+pub mod secrets;
 pub mod target;
 
 /// Version of the webhook JSON payload, sent as its `"version"` field.
@@ -26,6 +27,7 @@ use serde_json::json;
 use crate::common::clock::Clock;
 use crate::db::channels::ChannelKind;
 use crate::domain::model::{CheckId, Status};
+pub use secrets::{keep_secrets, redact_config};
 pub use target::{TargetPolicy, check_url};
 
 /// What happened, in a form every channel can render.
@@ -188,56 +190,6 @@ pub struct TelegramConfig {
     pub message_thread_id: Option<i64>,
     /// Override for tests or self-hosted Bot API servers.
     pub api_base: Option<String>,
-}
-
-/// What stands in for the secret part of a Telegram bot token in API answers.
-const REDACTED: &str = "***";
-
-/// A bot token with its secret part hidden: `123456:ABC-def` becomes
-/// `123456:***`. The part before the colon is the bot's public user id, kept so
-/// you can tell bots apart.
-fn redact_token(token: &str) -> String {
-    match token.split_once(':') {
-        Some((bot_id, _)) => format!("{bot_id}:{REDACTED}"),
-        None => REDACTED.to_string(),
-    }
-}
-
-/// A channel config as the API shows it: secrets the API never needs to give
-/// back are hidden. Today that is the Telegram bot token.
-pub fn redact_config(kind: ChannelKind, config: &serde_json::Value) -> serde_json::Value {
-    let mut out = config.clone();
-    if kind == ChannelKind::Telegram
-        && let Some(t) = out.get("bot_token").and_then(|t| t.as_str())
-    {
-        out["bot_token"] = json!(redact_token(t));
-    }
-    out
-}
-
-/// A config sent to update a channel, with the stored secret put back where
-/// the new one is left out or is the redacted form `redact_config` showed. So
-/// a client can read a channel, change one field and send it back.
-pub fn keep_secrets(
-    kind: ChannelKind,
-    old: &serde_json::Value,
-    new: serde_json::Value,
-) -> serde_json::Value {
-    let mut new = new;
-    if kind != ChannelKind::Telegram {
-        return new;
-    }
-    let Some(old_token) = old.get("bot_token").and_then(|t| t.as_str()) else {
-        return new;
-    };
-    let keep = match new.get("bot_token") {
-        None | Some(serde_json::Value::Null) => true,
-        Some(t) => t.as_str() == Some(redact_token(old_token).as_str()),
-    };
-    if keep && let Some(obj) = new.as_object_mut() {
-        obj.insert("bot_token".into(), json!(old_token));
-    }
-    new
 }
 
 #[derive(Debug, Deserialize)]
@@ -404,6 +356,7 @@ pub fn build_notifier(
     config: &serde_json::Value,
     policy: TargetPolicy,
 ) -> Result<Box<dyn Notifier>, NotifyError> {
+    secrets::refuse_redacted(kind, config)?;
     Ok(match kind {
         ChannelKind::Webhook => {
             let c: WebhookConfig = parse(config)?;
@@ -415,11 +368,6 @@ pub fn build_notifier(
             if c.bot_token.is_empty() || c.chat_id.is_empty() {
                 return Err(NotifyError::InvalidConfig(
                     "bot_token and chat_id are required".into(),
-                ));
-            }
-            if c.bot_token.contains(REDACTED) {
-                return Err(NotifyError::InvalidConfig(
-                    "bot_token is the hidden form shown by the API; send the real token".into(),
                 ));
             }
             if c.message_thread_id.is_some_and(|t| t <= 0) {

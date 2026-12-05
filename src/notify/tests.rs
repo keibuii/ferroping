@@ -185,9 +185,6 @@ fn redaction_hides_the_token_and_updates_keep_it() {
     // A new token replaces it.
     let new = json!({"bot_token": "999:NEW", "chat_id": "42"});
     assert_eq!(keep_secrets(tg, &stored, new)["bot_token"], "999:NEW");
-    // Other kinds are shown as stored.
-    let slack = json!({"webhook_url": "https://hooks.example.com/x"});
-    assert_eq!(redact_config(ChannelKind::Slack, &slack), slack);
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@
     <tr>
       <td>{{ c.name }}</td><td>{{ c.kind }}</td><td>{{ c.target }}</td>
       <td class="actions">
+        <a class="button" href="/channels/{{ c.id }}/edit">Edit</a>
         <form method="post" action="/channels/{{ c.id }}/test" class="inline"><button>Test</button></form>
         <form method="post" action="/channels/{{ c.id }}/delete" class="inline" data-confirm="Delete this channel?"><button class="danger">Delete</button></form>
       </td>
