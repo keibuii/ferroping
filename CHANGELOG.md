@@ -46,8 +46,8 @@ All notable changes to this project are documented here. The format follows
   shared connection). The writer's merge touches pages all over a full database, so
   this cache sets the write throughput with many checks: with 100 000 checks and a
   full 583 MB database (1 CPU, overload), 64 MiB saved about 30% more pings/s than
-  16 MiB and 256 MiB about 50% more. The default costs about 50 MiB more RSS under
-  load; set it to 16 for the old behaviour.
+  16 MiB and 256 MiB about 50% more. The default uses about 50 MiB more memory (RSS)
+  at full load, once the writer's cache has filled; set it to 16 for the old behaviour.
 - `unix_socket_mode` (`FERROPING_UNIX_SOCKET_MODE`): permission bits, in octal, set
   on the unix socket right after it is created, so a proxy running as another user
   (in a shared group) can connect. Unset keeps the old behaviour (the umask decides).
