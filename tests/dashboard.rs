@@ -1087,3 +1087,53 @@ async fn channel_edit_keeps_the_secret_and_never_shows_it() {
     assert!(page.contains("topic id must be a number"));
     assert!(!page.contains("TYPED"));
 }
+
+/// Config keys the edit form does not show (here a Telegram `api_base`, set
+/// through the API) survive an edit; an emptied topic id is removed.
+#[tokio::test]
+async fn channel_edit_keeps_fields_the_form_does_not_show() {
+    let app = TestApp::spawn(|c| c.allow_private_targets = true).await;
+    let cookie = login(&app).await;
+    let res = app
+        .client
+        .post(app.url("/api/v1/channels"))
+        .bearer_auth("test-key")
+        .json(&json!({"name": "tg", "kind": "telegram", "config": {
+            "bot_token": "1:T", "chat_id": "-1", "message_thread_id": 5,
+            "api_base": "http://127.0.0.1:9"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let id = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap()[0]
+        .id;
+    let res = app
+        .client
+        .post(app.url(&format!("/channels/{id}")))
+        .header(COOKIE, &cookie)
+        .header("Origin", &app.base)
+        .form(&[
+            ("name", "tg"),
+            ("bot_token", ""),
+            ("chat_id", "-2"),
+            ("message_thread_id", ""),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let row = ferroping::db::channels::get(&app.state.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.config["api_base"], "http://127.0.0.1:9");
+    assert_eq!(row.config["bot_token"], "1:T");
+    assert_eq!(row.config["chat_id"], "-2");
+    assert!(
+        row.config.get("message_thread_id").is_none(),
+        "{}",
+        row.config
+    );
+}

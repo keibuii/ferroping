@@ -12,7 +12,8 @@ All notable changes to this project are documented here. The format follows
   post in one topic of a forum group (dashboard: "Topic id"). Without it, messages go
   to the chat (in a forum, its General topic) as before.
 - **Edit a channel in the dashboard** (Channels → Edit): name and settings; the kind
-  cannot change, and an empty secret field keeps the stored one. The New channel
+  cannot change, an empty secret field keeps the stored one, and settings the form
+  does not show (a Telegram `api_base` set through the API) are kept. The New channel
   form now shows only the fields of the selected kind.
 
 ### Changed
