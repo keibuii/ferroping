@@ -47,6 +47,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `ferroping init-config` writes `ferroping.toml` (every key set to its default and
+  explained, no secrets) and `ferroping.env` (a generated dashboard password and API
+  key, for `docker --env-file`, Compose `env_file` or systemd `EnvironmentFile`), both
+  mode 0600 and never over an existing file. `[PATH]` and `--env-file PATH` choose
+  other names; `--stdout` prints the config file and writes nothing. The values come
+  from the binary's own defaults.
+- `examples/ferroping.env.example`: the secrets as an env file to fill in by hand.
 - `writer_cache_mb` (`FERROPING_WRITER_CACHE_MB`, default 64): the SQLite page cache of
   the writer's own connection, apart from `sqlite_cache_mb` (still 16 MiB for each
   shared connection). The writer's merge touches pages all over a full database, so

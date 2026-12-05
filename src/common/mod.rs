@@ -2,6 +2,7 @@
 //!
 //! - `config`: the runtime configuration (defaults, TOML file, `FERROPING_*`
 //!   environment variables).
+//! - `config_template`: the commented default config file `init-config` writes.
 //! - `clock`: the time source, real in production and fake in tests.
 //! - `metrics`: the process counters, exported at `/metrics`.
 //!
@@ -14,4 +15,5 @@
 
 pub mod clock;
 pub mod config;
+pub mod config_template;
 pub mod metrics;

@@ -80,6 +80,25 @@ File chạy gửi thông báo qua HTTPS bằng chứng chỉ CA của hệ đi�
 
 `ferroping check-config` in ra cấu hình đang dùng (đã che các giá trị bí mật) rồi in mỗi cảnh báo trên một dòng `warning:` cho các thiết lập hợp lệ nhưng có thể sai (ví dụ chưa đặt `admin_password` hay `api_key`, hoặc `base_url` là loopback trong khi `listen` mở ra ngoài). Lệnh thoát với mã 1 nếu cấu hình không hợp lệ.
 
+`ferroping init-config` ghi hai file vào thư mục hiện tại, cả hai có quyền 0600 và
+không bao giờ ghi đè file có sẵn:
+
+- `ferroping.toml`: đủ mọi key, mỗi key đặt giá trị mặc định và có chú thích. Không
+  chứa giá trị bí mật, nên có thể chia sẻ hoặc đưa vào git.
+- `ferroping.env`: các giá trị bí mật, gồm mật khẩu dashboard và API key được sinh
+  ngẫu nhiên, để dùng với `docker --env-file`, `env_file` của Compose hoặc
+  `EnvironmentFile` của systemd. ferroping không tự đọc file này. Đừng đưa nó vào git.
+  [`examples/ferroping.env.example`](examples/ferroping.env.example) là file mẫu
+  tương tự để tự điền tay.
+
+Sửa hai file đó, rồi chạy `ferroping --config ferroping.toml` sau khi đã nạp file env.
+Đặt tên khác: `ferroping init-config /etc/ferroping/ferroping.toml --env-file
+/etc/ferroping/env`. `--stdout` in file cấu hình ra màn hình và không ghi file nào,
+dùng cho image Docker vốn không có thư mục ghi được:
+`docker run --rm ghcr.io/keibuii/ferroping:latest init-config --stdout > ferroping.toml`.
+Image Docker đặt sẵn `FERROPING_LISTEN` và `FERROPING_DATA_DIR`, nên hai biến này ghi
+đè `listen` và `data_dir` trong file.
+
 ### Gửi ping
 
 ```sh
@@ -164,7 +183,8 @@ Chỉ URL ping là tương thích; REST API là thiết kế riêng của ferrop
 Cấu hình được đọc theo thứ tự sau, cái sau ghi đè cái trước:
 
 1. giá trị mặc định;
-2. file TOML (`--config đường-dẫn` hoặc `FERROPING_CONFIG`; xem
+2. file TOML (`--config đường-dẫn` hoặc `FERROPING_CONFIG`; `ferroping init-config`
+   ghi một file có đủ giá trị mặc định, hoặc xem
    [`examples/ferroping.toml`](examples/ferroping.toml));
 3. biến môi trường.
 
@@ -238,7 +258,9 @@ Thư mục [`examples/`](examples/) có:
 - `docker-compose.caddy-unix.yml` kèm `Caddyfile.unix`: chạy sau Caddy qua unix
   socket (không có cổng TCP giữa hai bên; lưu nhiều hơn khoảng 19% ping/s trên một CPU);
 - `ferroping.service`: unit systemd đã được siết bảo mật, sẵn sàng cho nginx qua unix
-  socket (`Group=www-data`, mọi thứ trừ socket đều riêng tư).
+  socket (`Group=www-data`, mọi thứ trừ socket đều riêng tư);
+- `ferroping.toml`: đủ mọi key kèm giải thích, cấu hình cho server chạy sau proxy;
+- `ferroping.env.example`: các giá trị bí mật dưới dạng file env để điền vào.
 
 **Danh sách kiểm tra cho unix socket.** Ai kết nối được vào socket thì được tin
 khi đặt `X-Forwarded-For`, nên chỉ proxy được phép chạm tới nó:
@@ -253,7 +275,8 @@ khi đặt `X-Forwarded-For`, nên chỉ proxy được phép chạm tới nó:
 
 Các file Compose đọc mật khẩu admin (và, với `docker-compose.yml`, cả API key) từ
 shell hoặc từ file `.env` nằm cạnh chúng, và không chịu khởi động nếu thiếu:
-`FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`.
+`FERROPING_ADMIN_PASSWORD=... FERROPING_API_KEY=... docker compose up -d`, hoặc
+`cp ferroping.env.example .env`, điền giá trị rồi `docker compose up -d`.
 
 ### Endpoint sức khỏe
 
