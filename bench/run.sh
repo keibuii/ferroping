@@ -2,7 +2,8 @@
 # Benchmark ferroping in Docker with CPU and memory limits.
 #
 #   bench/run.sh            # all scenarios
-#   bench/run.sh plain      # one of: plain tls caddy caddy-unix
+#   bench/run.sh plain      # one of: plain tls caddy caddy-unix caddy-http
+#                           # caddy-http-unix nginx nginx-unix
 #
 # caddy-unix (not in the default list) is caddy with ferroping on a Unix socket:
 # ferroping listens on unix:/sock/ferroping.sock in the volume SOCK_VOLUME (default
@@ -13,6 +14,19 @@
 # stored client IP. ferroping has no TCP port there, so the health wait and every
 # /metrics read go through Caddy (MURL=https://fpb-caddy); the numbers are still
 # ferroping's own counters.
+#
+# caddy-http and caddy-http-unix (not in the default list) are caddy and caddy-unix
+# with a plain-HTTP site (`http://fpb-caddy`): no TLS between the load generator and
+# Caddy, to compare Caddy with nginx on equal terms.
+#
+# nginx and nginx-unix (not in the default list) put nginx (NGINX_IMAGE, default
+# nginx:stable-alpine) in front instead, with plain HTTP from the load generator,
+# worker_processes 1 and the upstream settings of examples/nginx.conf (keepalive 64,
+# HTTP/1.1, X-Forwarded-For $remote_addr). nginx's workers run as the image's
+# non-root user `nginx`. In nginx-unix that user joins a group with gid 65532
+# (ferroping's), and ferroping sets FERROPING_UNIX_SOCKET_MODE=660: the documented
+# setup for a proxy that is not root (systemd: Group=www-data). /metrics then goes
+# through nginx, whose bench config has no /metrics restriction.
 #
 # Every invocation starts from a fresh, empty data volume and creates CHECKS
 # checks (an old volume or ids.txt could come from an older schema or ping URL).
@@ -75,6 +89,7 @@ mkdir -p "$OUT"
 SCENARIOS=${*:-plain tls caddy}
 MURL=http://fpb-ferroping:8000  # where ferroping's own /metrics is, per scenario
 CADDY_IMAGE=${CADDY_IMAGE:-caddy:2}
+NGINX_IMAGE=${NGINX_IMAGE:-nginx:stable-alpine}
 RETENTION_INTERVAL=${RETENTION_INTERVAL:-}
 PREFILL=${PREFILL:-0}
 PREFILL_PINGS=${PREFILL_PINGS:-120}
@@ -98,8 +113,8 @@ log() { printf '\n== %s\n' "$*" >&2; }
 # Graceful stop: ferroping drains its write queue and checkpoints the WAL.
 cleanup() {
   docker rm -f fpb-sampler >/dev/null 2>&1 || true
-  docker stop -t 30 fpb-ferroping fpb-caddy >/dev/null 2>&1 || true
-  docker rm -f fpb-ferroping fpb-caddy >/dev/null 2>&1 || true
+  docker stop -t 30 fpb-ferroping fpb-caddy fpb-nginx >/dev/null 2>&1 || true
+  docker rm -f fpb-ferroping fpb-caddy fpb-nginx >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -145,6 +160,43 @@ CADDY
 }
 caddyfile fpb-ferroping:8000 > "$OUT/Caddyfile"
 caddyfile unix//sock/ferroping.sock > "$OUT/Caddyfile.unix"
+caddyfile_http() { # upstream
+  cat <<CADDY
+http://fpb-caddy {
+	reverse_proxy $1
+}
+CADDY
+}
+caddyfile_http fpb-ferroping:8000 > "$OUT/Caddyfile.http"
+caddyfile_http unix//sock/ferroping.sock > "$OUT/Caddyfile.http-unix"
+# The whole nginx.conf, so worker_processes is 1 whatever the image's default.
+nginxconf() { # upstream
+  cat <<NGINX
+user nginx;
+worker_processes 1;
+error_log /var/log/nginx/error.log warn;
+events { worker_connections 1024; }
+http {
+    access_log off;
+    upstream ferroping {
+        server $1;
+        keepalive 64;
+    }
+    server {
+        listen 80;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 1m;
+        location / { proxy_pass http://ferroping; }
+    }
+}
+NGINX
+}
+nginxconf fpb-ferroping:8000 > "$OUT/nginx.conf"
+nginxconf unix:/sock/ferroping.sock > "$OUT/nginx-unix.conf"
 
 loadgen() {
   docker run --rm --network "$NET" --cpuset-cpus="$LOADGEN_CPU" \
@@ -392,6 +444,45 @@ for s in $SCENARIOS; do
         "$CADDY_IMAGE" >/dev/null
       wait_healthy https://fpb-caddy/healthz
       run_scenario caddy-unix https://fpb-caddy fpb-caddy ;;
+    caddy-http)
+      MURL=http://fpb-ferroping:8000
+      start_ferroping http://fpb-ferroping:8000/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
+      docker run -d --name fpb-caddy --network "$NET" --cpuset-cpus="$SERVER_CPU" \
+        -v "$PWD/$OUT/Caddyfile.http:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" >/dev/null
+      wait_healthy http://fpb-caddy/healthz
+      run_scenario caddy-http http://fpb-caddy fpb-caddy ;;
+    caddy-http-unix)
+      MURL=http://fpb-caddy
+      docker volume create "$SOCK_VOLUME" >/dev/null
+      docker run --rm -v "$SOCK_VOLUME":/sock --entrypoint chown "$LOADGEN_IMAGE" 65532:65532 /sock
+      start_ferroping - -v "$SOCK_VOLUME":/sock -e FERROPING_LISTEN=unix:/sock/ferroping.sock
+      docker run -d --name fpb-caddy --network "$NET" --cpuset-cpus="$SERVER_CPU" \
+        -v "$SOCK_VOLUME":/sock -v "$PWD/$OUT/Caddyfile.http-unix:/etc/caddy/Caddyfile:ro" \
+        "$CADDY_IMAGE" >/dev/null
+      wait_healthy http://fpb-caddy/healthz
+      run_scenario caddy-http-unix http://fpb-caddy fpb-caddy ;;
+    nginx)
+      MURL=http://fpb-ferroping:8000
+      start_ferroping http://fpb-ferroping:8000/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
+      docker run -d --name fpb-nginx --network "$NET" --cpuset-cpus="$SERVER_CPU" \
+        -v "$PWD/$OUT/nginx.conf:/etc/nginx/nginx.conf:ro" "$NGINX_IMAGE" >/dev/null
+      wait_healthy http://fpb-nginx/healthz
+      run_scenario nginx http://fpb-nginx fpb-nginx ;;
+    nginx-unix)
+      MURL=http://fpb-nginx
+      docker volume create "$SOCK_VOLUME" >/dev/null
+      docker run --rm -v "$SOCK_VOLUME":/sock --entrypoint sh "$LOADGEN_IMAGE" \
+        -c 'chown 65532:65532 /sock && chmod 0750 /sock'
+      start_ferroping - -v "$SOCK_VOLUME":/sock -e FERROPING_LISTEN=unix:/sock/ferroping.sock \
+        -e FERROPING_UNIX_SOCKET_MODE=660
+      # The worker user `nginx` joins gid 65532; `user nginx;` applies it (initgroups).
+      docker run -d --name fpb-nginx --network "$NET" --cpuset-cpus="$SERVER_CPU" \
+        -v "$SOCK_VOLUME":/sock -v "$PWD/$OUT/nginx-unix.conf:/etc/nginx/nginx.conf:ro" \
+        --entrypoint sh "$NGINX_IMAGE" \
+        -c "addgroup -S -g 65532 ferroping && addgroup nginx ferroping && exec nginx -g 'daemon off;'" \
+        >/dev/null
+      wait_healthy http://fpb-nginx/healthz
+      run_scenario nginx-unix http://fpb-nginx fpb-nginx ;;
     *) echo "unknown scenario $s" >&2; exit 64 ;;
   esac
 done

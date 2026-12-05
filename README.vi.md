@@ -512,11 +512,14 @@ laptop). Cách đo, số liệu thô và mọi thử nghiệm: [`bench/RESULTS.m
 | TLS (file chứng chỉ), 100.000 check, quá tải ¹ | **~14.600** | 4,4 ms |
 | Sau Caddy chạy trên cùng CPU, 100.000 check, quá tải ¹ | **~7.800** | 21,6 ms |
 | Sau Caddy chạy trên cùng CPU, qua Unix socket, quá tải ¹ | **~9.400** | 17,7 ms |
+| Sau nginx chạy trên cùng CPU (HTTP thường tới nginx), quá tải ¹ | **~10.300** | 5,8 ms |
+| Sau nginx chạy trên cùng CPU, qua Unix socket, quá tải ¹ | **~11.800** | 5,1 ms |
 
 ¹ Đo ngày 2026-12-05, một ngày máy chậm hơn trên cùng máy: trong cùng các lần chạy đó
 HTTP thường lưu được khoảng 14.600/s, nên TLS gần như không tốn thêm. Khi chạy sau
 Caddy, Caddy dùng phần lớn CPU chung (ferroping khoảng 42%); qua Unix socket thay vì
-TCP thì cả hai tốn ít hơn khoảng 14% CPU cho mỗi request.
+TCP thì cả hai tốn ít hơn khoảng 14% CPU cho mỗi request. nginx tốn ít CPU hơn Caddy
+nhiều (khoảng 9 MiB bộ nhớ so với 55), nên khi chạy sau nginx, ferroping lại là nút thắt.
 
 - **Cảnh báo:** thay đổi trạng thái đọc được qua API trong vòng 251 ms (p99) khi
   nhận 10.000 ping/s. Khi quá tải, thời gian chờ lâu nhất từ lúc đổi trạng thái đến
