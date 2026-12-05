@@ -690,6 +690,11 @@ give the first start enough time (a startup probe) or relax the probes for that 
   sound. Nothing to configure; a bot that parses ferroping's messages should expect
   the new text.
 
+**From v0.3 to v0.4:** migration `0003` adds one column (`flips.detail`); it runs
+instantly and rewrites nothing. As with any migration, v0.3 will not start on the
+database afterwards, so take a backup first if you may want to go back. Alert texts
+show times in UTC as before unless you set `notify_timezone`.
+
 ## Performance
 
 Measured on 2026-12-04 in a Docker container limited to **1 CPU** (a 2-CPU VM on a

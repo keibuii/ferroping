@@ -670,6 +670,11 @@ khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng prob
 - **Tin Telegram dùng định dạng HTML**, và tin hồi phục (Up) đến không kèm âm báo.
   Không cần cấu hình gì; bot nào đọc tin của ferroping cần chờ nội dung mới.
 
+**Từ v0.3 lên v0.4:** migration `0003` thêm một cột (`flips.detail`); nó chạy tức
+thì và không ghi lại dữ liệu nào. Như mọi migration, sau đó bản v0.3 sẽ không khởi
+động được trên cơ sở dữ liệu này, nên hãy sao lưu trước nếu có thể muốn quay lại.
+Thời gian trong tin cảnh báo vẫn theo UTC như trước, trừ khi bạn đặt `notify_timezone`.
+
 ## Hiệu năng
 
 Đo ngày 2026-12-04 trong container Docker giới hạn **1 CPU** (máy ảo 2 CPU trên một
