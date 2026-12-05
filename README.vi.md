@@ -652,6 +652,16 @@ khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng prob
   `retention_interval_secs` trong khoảng 1 đến 604800; giá trị khác làm server không
   khởi động. Kiểm tra cấu hình bằng `ferroping check-config` trước khi chuyển.
 
+**Từ v0.2 lên v0.3** (không có migration):
+
+- **API không còn trả về bí mật của channel.** `GET /api/v1/channels` hiện bot token
+  Telegram dạng `123456:***`, khóa trong URL webhook Slack hay Discord dạng `***`, và
+  giá trị query cùng mật khẩu trong URL webhook dạng `***`. Script nào đọc các giá trị
+  này từ API phải tự giữ bản sao của mình. Gửi lại config của channel nguyên trạng
+  (hoặc không có trường bí mật) thì bí mật đã lưu được giữ nguyên.
+- **Tin Telegram dùng định dạng HTML**, và tin hồi phục (Up) đến không kèm âm báo.
+  Không cần cấu hình gì; bot nào đọc tin của ferroping cần chờ nội dung mới.
+
 ## Hiệu năng
 
 Đo ngày 2026-12-04 trong container Docker giới hạn **1 CPU** (máy ảo 2 CPU trên một

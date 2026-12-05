@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-06
+
 ### Added
 
 - **Telegram topics.** A Telegram channel takes an optional `message_thread_id` to
