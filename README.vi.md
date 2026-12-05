@@ -2,7 +2,7 @@
 
 # ferroping
 
-**Công cụ giám sát heartbeat nhẹ, chịu tải cao, viết bằng Rust 🦀**
+**Công cụ giám sát heartbeat nhẹ, chịu tải cao, viết bằng Rust**
 
 [English](README.md)
 

@@ -2,7 +2,7 @@
 
 # ferroping
 
-**Lightweight, high-throughput heartbeat monitor written in Rust 🦀**
+**Lightweight, high-throughput heartbeat monitor written in Rust**
 
 [Tiếng Việt](README.vi.md)
 
