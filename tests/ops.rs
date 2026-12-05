@@ -212,7 +212,7 @@ async fn probe_fails_on_connection_refused() {
 
 #[tokio::test]
 async fn probe_rejects_https_urls() {
-    let err = ferroping::http::ops_client::probe("https://127.0.0.1:8000/livez")
+    let err = ferroping::http::ops_client::probe("https://127.0.0.1:7464/livez")
         .await
         .unwrap_err();
     assert!(err.contains("https"), "{err}");
@@ -263,7 +263,7 @@ async fn probe_times_out_on_silent_server() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
-/// IPv6 literals (`listen = "[::]:8000"` probes `http://[::1]:8000`) must connect.
+/// IPv6 literals (`listen = "[::]:7464"` probes `http://[::1]:7464`) must connect.
 #[tokio::test]
 async fn probe_works_over_ipv6_loopback() {
     let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {

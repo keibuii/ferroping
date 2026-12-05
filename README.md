@@ -45,14 +45,14 @@ on one CPU.
 
 ```sh
 docker run -d --name ferroping --restart unless-stopped --stop-timeout 30 \
-  -p 8000:8000 -v ferroping-data:/data \
-  -e FERROPING_BASE_URL=http://localhost:8000 \
+  -p 7464:7464 -v ferroping-data:/data \
+  -e FERROPING_BASE_URL=http://localhost:7464 \
   -e FERROPING_ADMIN_PASSWORD=change-me \
   -e FERROPING_API_KEY=change-me-too \
   ghcr.io/keibuii/ferroping:latest
 ```
 
-Open <http://localhost:8000>, log in, create a check, and copy its ping URL.
+Open <http://localhost:7464>, log in, create a check, and copy its ping URL.
 
 `--stop-timeout 30` gives ferroping time to write the pings still queued when it
 stops (Docker's default is 10 s). The image runs as user `65532`, not root. A named
@@ -95,11 +95,11 @@ public `listen`). It exits 1 if the configuration is invalid.
 
 ```sh
 # at the end of a cron job
-curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<ping-key>
+curl -fsS -m 10 --retry 3 http://localhost:7464/ping/<ping-key>
 
 # or wrap the job: start, then the exit code
-curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/start
-./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/$?
+curl -fsS -m 10 http://localhost:7464/ping/<ping-key>/start
+./backup.sh; curl -fsS -m 10 http://localhost:7464/ping/<ping-key>/$?
 ```
 
 [`examples/cron-wrapper.sh`](examples/cron-wrapper.sh) does this for you and also
@@ -185,10 +185,10 @@ variables.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, or `unix:/path/to.sock` |
+| `FERROPING_LISTEN` | `127.0.0.1:7464` | `host:port`, or `unix:/path/to.sock` |
 | `FERROPING_UNIX_SOCKET_MODE` | unset | Permission bits of the unix socket file, in octal (`660`); unset leaves what the umask gives. Only with a `unix:` listen address |
 | `FERROPING_DATA_DIR` | `./data` (`/data` in Docker) | Database, secret key and ACME certificates. Set to mode 0700 at startup, so use a dedicated directory |
-| `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | Public URL, used in ping URLs and alert links. Must match the address you open in the browser: dashboard forms (login included) are refused with `403` when their origin differs |
+| `FERROPING_BASE_URL` | `http://127.0.0.1:7464` | Public URL, used in ping URLs and alert links. Must match the address you open in the browser: dashboard forms (login included) are refused with `403` when their origin differs |
 | `FERROPING_ADMIN_PASSWORD` | unset | Dashboard password. Unset means the dashboard login is disabled |
 | `FERROPING_API_KEY` | unset | REST API key. Unset means the API is disabled. An empty value is refused at startup (as for the password and secret key) |
 | `FERROPING_SECRET_KEY` | generated | Base64, at least 64 bytes; encrypts session cookies. If unset, it is generated into `<data_dir>/secret.key` |
@@ -220,7 +220,7 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
 | Mode | When | Settings |
 |---|---|---|
-| Plain HTTP | Behind a proxy that handles TLS, or local use | `FERROPING_LISTEN=127.0.0.1:8000` |
+| Plain HTTP | Behind a proxy that handles TLS, or local use | `FERROPING_LISTEN=127.0.0.1:7464` |
 | Unix socket | Behind a proxy on the same host | `FERROPING_LISTEN=unix:/run/ferroping/ferroping.sock` |
 | TLS from files | Standalone, with your own certificate | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` |
 | Automatic TLS | Standalone, public domain | `FERROPING_ACME_DOMAINS`, `FERROPING_ACME_EMAIL` |
@@ -336,7 +336,7 @@ following page, until `next` is `null`. The cursor is opaque. Other parameters:
 `tag` (an exact tag). A malformed `after` or `status` is a `400 invalid_input`.
 
 ```sh
-curl -X POST http://localhost:8000/api/v1/checks \
+curl -X POST http://localhost:7464/api/v1/checks \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"name": "nightly-backup", "schedule": {"kind": "cron", "cron": "0 3 * * *", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 1800}'
 ```

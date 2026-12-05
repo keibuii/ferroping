@@ -68,7 +68,8 @@ rm -f "$OUT/old.db"
 # 3. Start ferroping on it and sample until it is healthy (or 12 minutes).
 docker run -d --name "$C" --network "$NET" --cpus=1 --memory=1g \
   -v "$VOLUME":/data -e FERROPING_API_KEY=bench -e RUST_LOG=info \
-  -e FERROPING_BASE_URL="http://$C:8000" "$FP_IMAGE" >/dev/null
+  -e FERROPING_LISTEN=0.0.0.0:7464 -e FERROPING_BASE_URL="http://$C:7464" \
+  "$FP_IMAGE" >/dev/null
 t0=$(date +%s)
 id=$(docker inspect -f '{{.Id}}' "$C")
 cg=$(colima ssh -- sh -c "ls -d /sys/fs/cgroup/docker/$id /sys/fs/cgroup/system.slice/docker-$id.scope 2>/dev/null | head -1")
@@ -99,9 +100,9 @@ pid=$(docker inspect -f '{{.State.Pid}}' "$C")
   echo "volume peak    ${peak_disk} kB (2 s samples)"
   w() { docker run --rm --network "$NET" --entrypoint wget "$LOADGEN_IMAGE" -qO- \
           --header 'Authorization: Bearer bench' "$@"; }
-  echo "ping           $(w -S "http://$C:8000/ping/00000001-1111-4000-9000-000000000001" 2>&1 | grep -m1 HTTP)"
-  echo "history        $(w "http://$C:8000/api/v1/checks/00000001-0000-4000-8000-000000000001/pings?limit=100" | grep -o '"kind"' | wc -l) pings read back (limit 100)"
-  w "http://$C:8000/metrics" | grep -E '^ferroping_(checks_unreadable|writer_errors_total|merge_errors_total) '
+  echo "ping           $(w -S "http://$C:7464/ping/00000001-1111-4000-9000-000000000001" 2>&1 | grep -m1 HTTP)"
+  echo "history        $(w "http://$C:7464/api/v1/checks/00000001-0000-4000-8000-000000000001/pings?limit=100" | grep -o '"kind"' | wc -l) pings read back (limit 100)"
+  w "http://$C:7464/metrics" | grep -E '^ferroping_(checks_unreadable|writer_errors_total|merge_errors_total) '
 } | tee "$OUT/result.txt"
 docker logs "$C" > "$OUT/server.log" 2>&1
 docker stop -t 30 "$C" >/dev/null

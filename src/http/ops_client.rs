@@ -181,8 +181,8 @@ mod tests {
     #[test]
     fn unspecified_bind_probes_loopback() {
         assert_eq!(
-            tcp("0.0.0.0:8000"),
-            Target::Http("http://127.0.0.1:8000/livez".into())
+            tcp("0.0.0.0:7464"),
+            Target::Http("http://127.0.0.1:7464/livez".into())
         );
         assert_eq!(
             tcp("[::]:9000"),
@@ -193,12 +193,12 @@ mod tests {
     #[test]
     fn specific_bind_is_probed_as_is() {
         assert_eq!(
-            tcp("10.1.2.3:8000"),
-            Target::Http("http://10.1.2.3:8000/livez".into())
+            tcp("10.1.2.3:7464"),
+            Target::Http("http://10.1.2.3:7464/livez".into())
         );
         assert_eq!(
-            tcp("[fd00::5]:8000"),
-            Target::Http("http://[fd00::5]:8000/livez".into())
+            tcp("[fd00::5]:7464"),
+            Target::Http("http://[fd00::5]:7464/livez".into())
         );
     }
 

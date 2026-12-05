@@ -244,6 +244,6 @@ files, never edits to it.
 ferroping cannot tell you when ferroping itself is down. Have its host ping an
 external monitor on a schedule: a cron job or timer that calls a check on a second
 ferroping, or a Healthchecks account, and succeeds only while
-`curl -f http://127.0.0.1:8000/readyz` does. If the pings stop, the external monitor
+`curl -f http://127.0.0.1:7464/readyz` does. If the pings stop, the external monitor
 alerts you. Also scrape `/metrics` and load the rules from
 [`examples/prometheus-alerts.yml`](../examples/prometheus-alerts.yml).

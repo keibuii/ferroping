@@ -10,5 +10,5 @@ ping.example.com {
 	@metrics path /metrics
 	respond @metrics 403
 
-	reverse_proxy ferroping:8000
+	reverse_proxy ferroping:7464
 }

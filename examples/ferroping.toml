@@ -3,7 +3,7 @@
 # Pass this file with `ferroping --config ferroping.toml`.
 
 # Where to accept connections: "host:port" or "unix:/path/to.sock".
-listen = "127.0.0.1:8000"
+listen = "127.0.0.1:7464"
 # A unix socket instead, for a proxy on this host (faster than TCP, no open port):
 # listen = "unix:/run/ferroping/ferroping.sock"
 # Permission bits of the socket, in octal. Needed when the proxy runs as another

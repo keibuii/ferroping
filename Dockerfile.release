@@ -9,12 +9,12 @@ COPY --from=certs /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 COPY dist/${TARGETARCH}/ferroping /ferroping
 COPY --from=certs --chown=65532:65532 /out/data /data
 USER 65532:65532
-ENV FERROPING_LISTEN=0.0.0.0:8000 \
+ENV FERROPING_LISTEN=0.0.0.0:7464 \
     FERROPING_DATA_DIR=/data \
     FERROPING_LOG_FORMAT=json \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 VOLUME /data
-EXPOSE 8000
+EXPOSE 7464
 # The image has no shell or curl, so the binary probes itself (see `ferroping healthcheck`).
 # The start period covers a long migration (0002 rewrites every ping row): failures
 # during it do not count, so Docker does not mark the container unhealthy.

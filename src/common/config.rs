@@ -98,10 +98,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            listen: "127.0.0.1:8000".into(),
+            listen: "127.0.0.1:7464".into(),
             unix_socket_mode: None,
             data_dir: PathBuf::from("./data"),
-            base_url: "http://127.0.0.1:8000".into(),
+            base_url: "http://127.0.0.1:7464".into(),
             admin_password: None,
             api_key: None,
             metrics_token: None,
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn defaults_apply_without_file_or_env() {
         let c = Config::from_figment(Config::figment_defaults()).unwrap();
-        assert_eq!(c.listen, "127.0.0.1:8000");
+        assert_eq!(c.listen, "127.0.0.1:7464");
         assert_eq!(c.ping_body_limit, 10_240);
         assert_eq!(c.writer_flush_ms, 150);
         assert_eq!(c.writer_batch_max, 5_000);
@@ -661,14 +661,14 @@ mod tests {
 
     #[test]
     fn warns_when_base_url_is_loopback_but_listen_is_public() {
-        let c = cfg(|c| c.listen = "0.0.0.0:8000".into());
+        let c = cfg(|c| c.listen = "0.0.0.0:7464".into());
         assert!(has(&c, "points at this machine"));
         // Loopback listener, unix socket, and a real hostname are all fine.
         assert!(!has(&cfg(|_| {}), "points at this machine"));
         let c = cfg(|c| c.listen = "unix:/run/f.sock".into());
         assert!(!has(&c, "points at this machine"));
         let c = cfg(|c| {
-            c.listen = "0.0.0.0:8000".into();
+            c.listen = "0.0.0.0:7464".into();
             c.base_url = "https://ping.example.com".into();
         });
         assert!(!has(&c, "points at this machine"));
@@ -677,19 +677,19 @@ mod tests {
     #[test]
     fn loopback_detection_covers_localhost_127_and_ipv6() {
         for base in [
-            "http://localhost:8000",
+            "http://localhost:7464",
             "http://LOCALHOST",
             "http://127.0.0.1",
             "http://127.1.2.3:80/x",
-            "http://[::1]:8000",
+            "http://[::1]:7464",
         ] {
             let c = cfg(|c| {
                 c.base_url = base.into();
-                c.listen = "0.0.0.0:8000".into();
+                c.listen = "0.0.0.0:7464".into();
             });
             assert!(has(&c, "points at this machine"), "{base}");
         }
-        for listen in ["localhost:8000", "127.9.9.9:1", "[::1]:8000"] {
+        for listen in ["localhost:7464", "127.9.9.9:1", "[::1]:7464"] {
             let c = cfg(|c| c.listen = listen.into());
             assert!(c.warnings().is_empty(), "{listen}: {:?}", c.warnings());
         }
@@ -729,9 +729,9 @@ mod tests {
                 "not be marked Secure",
             )
         };
-        assert!(w("http://example.com", "0.0.0.0:8000"));
-        assert!(!w("https://example.com", "0.0.0.0:8000"));
-        assert!(!w("http://127.0.0.1:8000", "127.0.0.1:8000"));
+        assert!(w("http://example.com", "0.0.0.0:7464"));
+        assert!(!w("https://example.com", "0.0.0.0:7464"));
+        assert!(!w("http://127.0.0.1:7464", "127.0.0.1:7464"));
         assert!(!w("http://example.com", "unix:/run/ferroping.sock"));
     }
 

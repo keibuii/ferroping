@@ -1,6 +1,6 @@
 # Build ferroping from source into a tiny static image.
 #   docker build -t ferroping .
-#   docker run -p 8000:8000 -v ferroping-data:/data -e FERROPING_ADMIN_PASSWORD=change-me ferroping
+#   docker run -p 7464:7464 -v ferroping-data:/data -e FERROPING_ADMIN_PASSWORD=change-me ferroping
 
 # Base images are pinned by digest (the multi-arch index, so amd64 and arm64 both work).
 # Dependabot's docker ecosystem proposes bumps. The Rust version is pinned: the release
@@ -27,12 +27,12 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 COPY --from=build /out/ferroping /ferroping
 COPY --from=build --chown=65532:65532 /out/data /data
 USER 65532:65532
-ENV FERROPING_LISTEN=0.0.0.0:8000 \
+ENV FERROPING_LISTEN=0.0.0.0:7464 \
     FERROPING_DATA_DIR=/data \
     FERROPING_LOG_FORMAT=json \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 VOLUME /data
-EXPOSE 8000
+EXPOSE 7464
 # The image has no shell or curl, so the binary probes itself (see `ferroping healthcheck`).
 # The start period covers a long migration (0002 rewrites every ping row): failures
 # during it do not count, so Docker does not mark the container unhealthy.
