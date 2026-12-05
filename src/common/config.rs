@@ -93,6 +93,9 @@ pub struct Config {
     /// Let notifications go to private, loopback, link-local and CGNAT
     /// addresses. Off by default (SSRF guard); see `notify::target`.
     pub allow_private_targets: bool,
+    /// IANA time zone for the times in alert messages ("UTC", "Asia/Ho_Chi_Minh").
+    /// Webhook JSON keeps its RFC 3339 UTC fields either way.
+    pub notify_timezone: String,
 }
 
 impl Default for Config {
@@ -127,6 +130,7 @@ impl Default for Config {
             metrics_enabled: true,
             log_format: LogFormat::Pretty,
             allow_private_targets: false,
+            notify_timezone: "UTC".into(),
         }
     }
 }
@@ -166,6 +170,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.notify_timezone.parse::<chrono_tz::Tz>().is_err() {
+            return Err(ConfigError::Invalid(format!(
+                "notify_timezone must be an IANA time zone such as \"UTC\" or \"Asia/Ho_Chi_Minh\", got {:?}",
+                self.notify_timezone
+            )));
+        }
         if let Some(mode) = &self.unix_socket_mode {
             if parse_octal_mode(mode).is_none() {
                 return Err(ConfigError::Invalid(format!(
@@ -307,6 +317,11 @@ impl Config {
     }
 
     /// Which notification targets are allowed (see `notify::target`).
+    /// The time zone for alert messages. `validate` has checked it parses.
+    pub fn notify_tz(&self) -> chrono_tz::Tz {
+        self.notify_timezone.parse().unwrap_or(chrono_tz::UTC)
+    }
+
     pub fn target_policy(&self) -> crate::notify::TargetPolicy {
         crate::notify::TargetPolicy {
             allow_private: self.allow_private_targets,
@@ -402,6 +417,7 @@ impl fmt::Debug for Config {
             metrics_enabled,
             log_format,
             allow_private_targets,
+            notify_timezone,
         } = self;
         f.debug_struct("Config")
             .field("listen", listen)
@@ -433,6 +449,7 @@ impl fmt::Debug for Config {
             .field("metrics_enabled", metrics_enabled)
             .field("log_format", log_format)
             .field("allow_private_targets", allow_private_targets)
+            .field("notify_timezone", notify_timezone)
             .finish()
     }
 }
@@ -520,6 +537,21 @@ mod tests {
         let err = with("http://ping.example.com").unwrap_err().to_string();
         assert!(err.contains("http_redirect_listen"), "{err}");
         assert!(with("https://ping.example.com").is_ok());
+    }
+
+    #[test]
+    fn notify_timezone_is_checked() {
+        figment::Jail::expect_with(|jail| {
+            assert_eq!(Config::load(None).unwrap().notify_tz(), chrono_tz::UTC);
+            jail.set_env("FERROPING_NOTIFY_TIMEZONE", "Asia/Ho_Chi_Minh");
+            assert_eq!(
+                Config::load(None).unwrap().notify_tz(),
+                chrono_tz::Asia::Ho_Chi_Minh
+            );
+            jail.set_env("FERROPING_NOTIFY_TIMEZONE", "Mars/Olympus");
+            assert!(Config::load(None).is_err());
+            Ok(())
+        });
     }
 
     #[test]

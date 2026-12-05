@@ -114,6 +114,7 @@ pub async fn test_channel(state: &AppState, id: ChannelId) -> Result<(), Service
         &row.name,
         state.cfg.target_policy(),
         state.clock.now(),
+        state.cfg.notify_tz(),
     )
     .await?;
     Ok(())

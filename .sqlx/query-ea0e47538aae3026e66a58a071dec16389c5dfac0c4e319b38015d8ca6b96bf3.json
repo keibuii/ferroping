@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO flips (check_id, from_status, to_status, at, reason, detail)\n           SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM checks WHERE id = ?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "ea0e47538aae3026e66a58a071dec16389c5dfac0c4e319b38015d8ca6b96bf3"
+}

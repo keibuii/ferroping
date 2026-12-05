@@ -53,6 +53,73 @@ async fn end_to_end_fail_ping_triggers_webhook() {
     assert_eq!(body["url"], format!("{}/checks/{id}", app.base));
 }
 
+/// A failing ping's body reaches the alert (its end, at most 500 characters),
+/// and the message text uses `notify_timezone`; the JSON times stay UTC.
+#[tokio::test]
+async fn fail_ping_body_and_time_zone_reach_the_alert() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let app = TestApp::spawn(|c| {
+        c.allow_private_targets = true;
+        c.notify_timezone = "Asia/Ho_Chi_Minh".into();
+    })
+    .await;
+    let ch = ChannelRow {
+        id: Uuid::new_v4(),
+        name: "hook".into(),
+        kind: ChannelKind::Webhook,
+        config: json!({ "url": format!("{}/hook", server.uri()) }),
+        created_at: Utc::now(),
+    };
+    channels::insert(&app.state.pool, &ch).await.unwrap();
+    let id = app.create_check(60, 60).await;
+    let mut check = app.state.registry.get(&id).unwrap();
+    check.channel_ids = vec![ch.id];
+    ferroping::db::checks::update_config(&app.state.pool, &check)
+        .await
+        .unwrap();
+
+    let body = format!("{}\nERROR: disk full\n", "x".repeat(2000));
+    let res = app
+        .client
+        .post(app.url(&format!("/ping/{}/fail", app.ping_key(id))))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    eventually(Duration::from_secs(2), || async {
+        !server.received_requests().await.unwrap().is_empty()
+    })
+    .await;
+    let alert: serde_json::Value =
+        serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+    let detail = alert["detail"].as_str().unwrap();
+    assert!(detail.starts_with('…'), "{detail}");
+    assert!(detail.ends_with("ERROR: disk full"), "{detail}");
+    assert_eq!(
+        detail.chars().count(),
+        501,
+        "500 characters and the ellipsis"
+    );
+    let text = alert["text"].as_str().unwrap();
+    assert!(text.contains("ERROR: disk full"), "{text}");
+    assert!(text.contains(" +07."), "local time in the text: {text}");
+    assert!(
+        alert["at"].as_str().unwrap().ends_with('Z'),
+        "JSON stays UTC"
+    );
+
+    let stored: Option<String> = sqlx::query_scalar("SELECT detail FROM flips")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(detail));
+}
+
 /// The ping key is the only secret: alerts go to third parties, so they carry
 /// the public id and the dashboard link, never the ping URL.
 #[tokio::test]

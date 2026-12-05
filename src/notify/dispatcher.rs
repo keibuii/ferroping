@@ -157,6 +157,8 @@ pub struct Dispatcher {
     pub pauses: Pauses,
     /// Which targets may be sent to; checked again before every send.
     pub target_policy: TargetPolicy,
+    /// Time zone for the times in message texts (`notify_timezone`).
+    pub tz: chrono_tz::Tz,
 }
 
 impl Dispatcher {
@@ -284,6 +286,8 @@ impl Dispatcher {
                 item.flip.check_id
             )),
             is_test: false,
+            detail: item.detail.clone(),
+            tz: self.tz,
         };
         let result =
             match build_notifier(item.channel.kind, &item.channel.config, self.target_policy) {

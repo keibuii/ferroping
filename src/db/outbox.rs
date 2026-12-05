@@ -31,6 +31,8 @@ pub struct OutboxItem {
     pub flip: Flip,
     pub check_name: String,
     pub last_ping_at: Option<DateTime<Utc>>,
+    /// The end of the failing ping's body (`flips.detail`), if any.
+    pub detail: Option<String>,
     pub channel: ChannelRow,
 }
 
@@ -116,7 +118,7 @@ pub async fn due_in_channel(
     let now = ts(now);
     let limit = i64::from(limit);
     Ok(sqlx::query!(
-        r#"SELECT o.id AS "id!", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,
+        r#"SELECT o.id AS "id!", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason, f.detail,
                   c.name AS check_name, c.last_ping_at,
                   ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at
            FROM outbox o INDEXED BY outbox_channel_due
@@ -154,6 +156,7 @@ pub async fn due_in_channel(
                 },
                 check_name: r.check_name,
                 last_ping_at: opt_ts(r.last_ping_at)?,
+                detail: r.detail,
                 channel: row_to_channel(
                     &r.channel_id,
                     r.channel_name,

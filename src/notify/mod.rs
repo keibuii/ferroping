@@ -44,6 +44,30 @@ pub struct Notification {
     pub url: Option<String>,
     /// A test message sent from the dashboard/API, not a real status change.
     pub is_test: bool,
+    /// The end of the failing ping's body, for a Down caused by a `fail` or
+    /// exit-code ping (see `excerpt`).
+    pub detail: Option<String>,
+    /// Time zone for the times in the message text (`notify_timezone`).
+    pub tz: chrono_tz::Tz,
+}
+
+/// The most of a failing ping's body kept for its alert, in characters.
+pub const DETAIL_CHARS: usize = 500;
+
+/// The end of a ping body, as kept for an alert: trimmed, at most
+/// `DETAIL_CHARS` characters, with `…` in front when cut. The end, because a
+/// job's last lines usually say why it failed. `None` for an empty body.
+pub fn excerpt(body: &str) -> Option<String> {
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    let count = body.chars().count();
+    if count <= DETAIL_CHARS {
+        return Some(body.to_string());
+    }
+    let tail: String = body.chars().skip(count - DETAIL_CHARS).collect();
+    Some(format!("…{}", tail.trim_start()))
 }
 
 impl Notification {
@@ -60,7 +84,17 @@ impl Notification {
             reason: "test notification from ferroping".into(),
             url: None,
             is_test: true,
+            detail: None,
+            tz: chrono_tz::UTC,
         }
+    }
+
+    /// A time as shown in the message: in `tz`, with its abbreviation
+    /// ("UTC", "+07", "CET").
+    fn show(&self, t: DateTime<Utc>) -> String {
+        t.with_timezone(&self.tz)
+            .format("%Y-%m-%d %H:%M:%S %Z")
+            .to_string()
     }
 
     /// Human-readable one-message summary.
@@ -73,7 +107,7 @@ impl Notification {
         }
         let last = self
             .last_ping_at
-            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .map(|t| self.show(t))
             .unwrap_or_else(|| "never".into());
         let mut s = match self.status {
             Status::Down => format!(
@@ -82,6 +116,10 @@ impl Notification {
             ),
             _ => format!("🟢 {} is UP again. Last ping: {last}.", self.check_name),
         };
+        if let Some(d) = &self.detail {
+            s.push_str("\nOutput:\n");
+            s.push_str(d);
+        }
         if let Some(url) = &self.url {
             s.push('\n');
             s.push_str(url);
@@ -101,7 +139,7 @@ impl Notification {
         }
         let last = self
             .last_ping_at
-            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .map(|t| self.show(t))
             .unwrap_or_else(|| "never".into());
         let name = html_escape(&self.check_name);
         let mut s = match self.status {
@@ -111,6 +149,9 @@ impl Notification {
             ),
             _ => format!("🟢 <b>{name}</b> is UP again\nLast ping: {last}"),
         };
+        if let Some(d) = &self.detail {
+            s.push_str(&format!("\n<pre>{}</pre>", html_escape(d)));
+        }
         if let Some(url) = &self.url {
             s.push_str(&format!(
                 "\n<a href=\"{}\">Open in ferroping</a>",
@@ -131,6 +172,7 @@ impl Notification {
             "at": self.at,
             "last_ping_at": self.last_ping_at,
             "reason": self.reason,
+            "detail": self.detail,
             "url": self.url,
             "text": self.text(),
         })
@@ -401,14 +443,14 @@ pub async fn send_test(
     name: &str,
     policy: TargetPolicy,
     now: DateTime<Utc>,
+    tz: chrono_tz::Tz,
 ) -> Result<(), NotifyError> {
     let notifier = build_notifier(kind, config, policy)?;
-    tokio::time::timeout(
-        dispatcher::SEND_TIMEOUT,
-        notifier.send(http, &Notification::test(name, now)),
-    )
-    .await
-    .map_err(|_| NotifyError::Timeout)?
+    let mut n = Notification::test(name, now);
+    n.tz = tz;
+    tokio::time::timeout(dispatcher::SEND_TIMEOUT, notifier.send(http, &n))
+        .await
+        .map_err(|_| NotifyError::Timeout)?
 }
 
 #[cfg(test)]
