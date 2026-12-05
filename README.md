@@ -513,6 +513,69 @@ snapshot), then start. Prefer `ferroping backup` over raw copies. Litestream
 works for continuous backups. Details and a runbook for failures:
 [`docs/operations.md`](docs/operations.md).
 
+## Security checklist
+
+Before exposing ferroping, go through this list. The reasons behind each item are in
+[`SECURITY.md`](SECURITY.md) and the sections linked below.
+
+**Secrets and access**
+
+- [ ] `FERROPING_ADMIN_PASSWORD` and `FERROPING_API_KEY` are long random values
+      (`ferroping init-config` generates them), kept in an env file or a secret
+      store with mode 0600, not in `ferroping.toml` or in git.
+- [ ] `FERROPING_METRICS_TOKEN` is set if `/metrics` can be reached by others.
+- [ ] `FERROPING_BASE_URL` is the exact `https://` address you open the dashboard
+      at: it is the CSRF guard, and it marks session cookies `Secure`.
+- [ ] Ping URLs are treated as secrets: anyone who has one can send pings for that
+      check.
+
+**Network**
+
+- [ ] Users reach ferroping over HTTPS only: automatic TLS, TLS from files, or a
+      reverse proxy ([Deployment](#deployment)).
+- [ ] Without a proxy in front, `FERROPING_LISTEN` binds where it must and no wider
+      (the default is `127.0.0.1`).
+- [ ] Behind a proxy, `FERROPING_TRUSTED_PROXIES` lists exactly the proxy's address,
+      so the login lockout counts real client IPs
+      ([Behind a reverse proxy](#behind-a-reverse-proxy)).
+- [ ] The proxy's access log for `/ping/` is off or filtered (it would record every
+      ping key).
+- [ ] `FERROPING_ALLOW_PRIVATE_TARGETS` stays off unless a webhook receiver must be
+      on your private network ([Webhook targets](#webhook-targets)).
+
+**Data at rest**
+
+The database holds the ping keys and the channels' bot tokens and webhook URLs in
+plain text. ferroping creates the data directory with mode 0700 and the database
+files and backups with mode 0600, so only its own user (and root) can read them.
+
+- [ ] The data directory (the Docker volume) is readable only by ferroping's user.
+      In Docker, anyone in the `docker` group can read every volume: treat that
+      group as root.
+- [ ] Backups are encrypted before they leave the host (`age`, `gpg`, or a backup
+      tool that encrypts, such as restic or borg), and include
+      `<data_dir>/secret.key`:
+      ```sh
+      ferroping backup /tmp/fp.db && age -r <public-key> -o fp.db.age /tmp/fp.db && rm /tmp/fp.db
+      ```
+- [ ] The disk (or cloud volume and its snapshots) is encrypted.
+
+**Keeping it up to date**
+
+- [ ] You run the latest release (until 1.0 only the latest gets security fixes),
+      and watch the repository's releases for security advisories.
+
+**If a secret leaks**
+
+- **Admin password or API key:** change it and restart ferroping. A new admin
+  password also ends every dashboard session.
+- **A bot token or webhook URL:** revoke it at the provider (Telegram: `/revoke`
+  with @BotFather; Slack and Discord: delete the webhook and create a new one), then
+  update the channel.
+- **A ping key:** create a new check with a new key and update the job that pings
+  it.
+- **The database or a backup:** all of the above for every channel and check in it.
+
 ## Capacity
 
 - **RAM** ≈ 600 B per check + `writer_cache_mb` + `sqlite_cache_mb` × 8 connections + `writer_queue_bytes`.

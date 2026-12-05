@@ -15,6 +15,9 @@ advisory is published, with credit to you if you want it.
 
 ## Things worth knowing when you deploy
 
+For a step-by-step list, see the README's
+[Security checklist](README.md#security-checklist).
+
 - **A check has a public `id` and a secret ping key.** The `id` appears in the
   API, dashboard URLs and alerts, and is safe to share or log. The ping key is
   only in `/ping/<ping-key>` URLs: anyone who has it can send pings for that
