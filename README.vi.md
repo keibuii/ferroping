@@ -2,18 +2,41 @@
 
 # ferroping
 
-**Công cụ giám sát heartbeat nhẹ, chịu tải cao, viết bằng Rust**
+**Giám sát cron job tự host: lựa chọn thay thế Healthchecks.io nhẹ và nhanh, viết bằng Rust**
 
 [English](README.md)
 
-Cron job, tác vụ backup hay worker của bạn gửi ping tới ferroping mỗi khi chạy.
-Nếu ping không đến đúng hạn, hoặc tác vụ báo lỗi, ferroping cảnh báo cho bạn qua
-Telegram, Slack, Discord hoặc webhook.
+ferroping là công cụ **giám sát heartbeat** (còn gọi là *dead man's switch*) cho
+mọi thứ chạy theo lịch: cron job, backup, dump cơ sở dữ liệu, pipeline ETL và xử
+lý dữ liệu, worker hàng đợi, CI chạy định kỳ, Kubernetes CronJob, systemd timer.
 
-URL ping tương thích với [Healthchecks.io](https://healthchecks.io), nên các
-script hiện có vẫn chạy được. ferroping chỉ là một file chạy duy nhất, kèm sẵn
-cơ sở dữ liệu SQLite, và được thiết kế để xử lý hàng chục nghìn ping mỗi giây
-trên một CPU.
+Mỗi tác vụ gửi một request HTTP ("ping") tới ferroping khi chạy. Nếu ping không
+đến đúng hạn, hoặc tác vụ báo lỗi, ferroping cảnh báo cho bạn qua Telegram,
+Slack, Discord hoặc webhook. Công cụ giám sát uptime chỉ phát hiện dịch vụ bị
+sập; ferroping phát hiện tác vụ **âm thầm ngừng chạy**.
+
+```sh
+# cuối một cron job: ping khi thành công, báo lỗi nếu thất bại
+0 3 * * * backup.sh && curl -fsS -m 10 https://ferroping.example.com/ping/<key> \
+                    || curl -fsS -m 10 https://ferroping.example.com/ping/<key>/fail
+```
+
+### Vì sao chọn ferroping
+
+- **Dùng thay ngay cho URL ping của Healthchecks.io.** `/ping/<uuid>`, `/start`,
+  `/fail`, `/<exit-code>` và `/log` hoạt động như Healthchecks: chuyển check sang
+  với UUID cũ và chỉ cần đổi host trong script
+  ([cách làm](#chuyển-từ-healthchecks-sang)).
+- **Một file chạy nhỏ, không cần dựng thêm gì.** Một binary tĩnh (hoặc image
+  container 18,6 MB) kèm sẵn SQLite: không Postgres, không Redis, không runtime
+  Python. Khoảng 15 MB RAM với 10 000 check.
+- **Nhanh trên máy chủ nhỏ.** 20 000 đến 31 000 ping được lưu mỗi giây trên một
+  CPU qua HTTP thường, khoảng 14 600 với TLS ([số đo](#hiệu-năng)).
+- **Không báo động nhầm sau khi chính nó gián đoạn.** Sau khi khởi động lại hoặc
+  quá tải, ferroping chờ thêm một khoảng grace rồi mới báo check down, nên bạn
+  không bị dội cảnh báo vì những ping nó lỡ mất.
+- **Không mất cảnh báo.** Cảnh báo đi qua một outbox bền vững và được gửi lại
+  với backoff qua các lần khởi động lại và khi API chat chập chờn.
 
 ## Tính năng
 
@@ -372,7 +395,7 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 
 | `kind` | `config` |
 |---|---|
-| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Tạo bot bằng @BotFather và thêm bot vào nhóm chat |
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`, có thể thêm `"message_thread_id": 42`. Xem [Telegram](#telegram) |
 | `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
 | `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
 | `webhook` | `{"url": "https://example.com/hook"}`: nhận một POST JSON |
@@ -401,6 +424,42 @@ dashboard. Cách gửi cảnh báo:
   để một loạt cảnh báo dồn dập không chạm giới hạn tốc độ của kênh. Các kênh
   khác nhau được gửi song song, và một kênh hỏng hay chậm không làm chậm các
   kênh còn lại.
+
+### Telegram
+
+1. Tạo bot bằng @BotFather (`/newbot`); bạn nhận được **bot token**.
+2. Thêm bot vào nhóm, hoặc đặt bot làm admin của kênh. Với chat riêng, hãy nhắn
+   cho bot một tin trước.
+3. Tìm **chat id**: sau khi có một tin trong chat đó, mở
+   `https://api.telegram.org/bot<token>/getUpdates` và đọc `chat.id` (nhóm và kênh
+   bắt đầu bằng `-100`). Kênh công khai cũng có thể ghi là `"@ten_kenh"`.
+4. **Để gửi vào một topic của nhóm có Topics**, thêm `"message_thread_id"`. Đó là
+   số đứng trước số thứ tự tin nhắn trong link tin nhắn: với
+   `https://t.me/c/1234567890/42/100` thì topic là `42`. Tạo mỗi topic một channel
+   và gắn từng check vào channel của topic tương ứng. Không có trường này, tin sẽ
+   vào topic General.
+
+Tin nhắn dùng định dạng HTML của Telegram (tên check in đậm, có link tới dashboard).
+Tin hồi phục (Up) đến không kèm âm báo; tin Down và tin test vẫn báo như thường.
+
+### Bí mật trong config của channel
+
+Bot token và URL webhook cho phép gửi tin vào kênh, nên API và dashboard không bao
+giờ hiện lại chúng:
+
+| kind | hiển thị |
+|---|---|
+| `telegram` | `"bot_token": "123456:***"` (id của bot, phần bí mật bị ẩn) |
+| `slack`, `discord` | phần cuối URL (khóa) thành `***`; `?thread_id=` của Discord được giữ |
+| `webhook` | giá trị query và mật khẩu thành `***`; host và path vẫn hiện, nên hãy đặt bí mật của webhook trong query (`?token=…`) |
+
+Để sửa các trường khác, gửi lại config đúng như được hiển thị, hoặc bỏ trường bí
+mật (hay để trống): giá trị đã lưu được giữ nguyên. Trang **Edit** trên dashboard
+cũng vậy: để trống ô bí mật để giữ giá trị cũ. Config còn chứa `***` sẽ bị từ chối.
+Các bí mật được lưu dạng văn bản thường trong file cơ sở dữ liệu, nên hãy bảo vệ
+file đó và các bản sao lưu như một file mật khẩu.
+
+Webhook Discord có thể gửi vào một thread: thêm `?thread_id=<id>` vào cuối URL.
 
 ### Đích gửi webhook
 

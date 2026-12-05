@@ -287,6 +287,7 @@ async fn channel_form_creates_channel() {
             ("kind", "telegram"),
             ("bot_token", "123:abc"),
             ("chat_id", "42"),
+            ("message_thread_id", "7"),
             ("url", ""),
             ("webhook_url", ""),
         ])
@@ -297,6 +298,8 @@ async fn channel_form_creates_channel() {
     let (_, body) = get(&app, "/channels", &cookie).await;
     assert!(body.contains("tg"));
     assert!(body.contains("telegram"));
+    assert!(body.contains("chat 42, topic 7"));
+    assert!(!body.contains("123:abc"), "the token is never shown");
 }
 
 /// The check form repeats `channels=` once per ticked box. Both links must be
@@ -1000,4 +1003,87 @@ async fn channel_test_failure_shows_error_after_redirect() {
     let (_, body) = get(&app, &loc, &cookie).await;
     assert!(body.contains("Test failed"), "{body}");
     assert!(!body.contains("Test notification sent."), "{body}");
+}
+
+/// The edit page never shows a channel's secret, shows only the fields of the
+/// channel's kind, and an empty secret field keeps the stored one.
+#[tokio::test]
+async fn channel_edit_keeps_the_secret_and_never_shows_it() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let res = app
+        .client
+        .post(app.url("/channels"))
+        .header(COOKIE, &cookie)
+        .header("Origin", &app.base)
+        .form(&[
+            ("name", "tg"),
+            ("kind", "telegram"),
+            ("bot_token", "123456:SECRET"),
+            ("chat_id", "-1001"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let id = ferroping::db::channels::list(&app.state.pool)
+        .await
+        .unwrap()[0]
+        .id;
+
+    let (status, page) = get(&app, &format!("/channels/{id}/edit"), &cookie).await;
+    assert_eq!(status, 200);
+    assert!(!page.contains("SECRET"), "the token is never shown");
+    assert!(page.contains("123456:***"), "its hidden form is the hint");
+    assert!(page.contains("-1001"));
+    assert!(
+        !page.contains("name=\"webhook_url\""),
+        "only telegram fields"
+    );
+
+    let res = app
+        .client
+        .post(app.url(&format!("/channels/{id}")))
+        .header(COOKIE, &cookie)
+        .header("Origin", &app.base)
+        .form(&[
+            ("name", "tg2"),
+            ("kind", "slack"), // ignored: the kind cannot change
+            ("bot_token", ""),
+            ("chat_id", "-1002"),
+            ("message_thread_id", "42"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 303);
+    let row = ferroping::db::channels::get(&app.state.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.name, "tg2");
+    assert_eq!(row.kind.as_str(), "telegram");
+    assert_eq!(row.config["bot_token"], "123456:SECRET");
+    assert_eq!(row.config["chat_id"], "-1002");
+    assert_eq!(row.config["message_thread_id"], 42);
+
+    // A bad value re-renders the form without the typed secret.
+    let res = app
+        .client
+        .post(app.url(&format!("/channels/{id}")))
+        .header(COOKIE, &cookie)
+        .header("Origin", &app.base)
+        .form(&[
+            ("name", "tg2"),
+            ("bot_token", "999:TYPED"),
+            ("chat_id", "-1002"),
+            ("message_thread_id", "abc"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+    let page = res.text().await.unwrap();
+    assert!(page.contains("topic id must be a number"));
+    assert!(!page.contains("TYPED"));
 }

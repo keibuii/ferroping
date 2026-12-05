@@ -104,7 +104,11 @@ impl From<&ChannelRow> for ChannelItem {
         // Show where it goes without revealing secrets (tokens, webhook keys).
         let target = match c.kind {
             ChannelKind::Telegram => {
-                format!("chat {}", c.config["chat_id"].as_str().unwrap_or("?"))
+                let chat = c.config["chat_id"].as_str().unwrap_or("?");
+                match c.config["message_thread_id"].as_i64() {
+                    Some(topic) => format!("chat {chat}, topic {topic}"),
+                    None => format!("chat {chat}"),
+                }
             }
             _ => {
                 let url = c.config["url"]

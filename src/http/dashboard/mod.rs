@@ -43,6 +43,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/checks/{id}/pause", post(checks::pause_form))
         .route("/checks/{id}/delete", post(checks::delete_form))
         .route("/channels", post(channels::create_channel_form))
+        .route("/channels/{id}", post(channels::update_channel_form))
         .route("/channels/{id}/delete", post(channels::delete_channel_form))
         .route("/channels/{id}/test", post(channels::test_channel_form))
         .layer(axum::middleware::from_fn_with_state(
@@ -59,6 +60,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/checks/{id}/edit", get(check_form::edit_check_page))
         .route("/channels", get(channels::channels_page))
         .route("/channels/new", get(channels::new_channel_page))
+        .route("/channels/{id}/edit", get(channels::edit_channel_page))
         .route("/static/{file}", get(assets::static_file))
         .route("/favicon.ico", get(assets::favicon_ico))
         .route("/apple-touch-icon.png", get(assets::apple_touch_icon))

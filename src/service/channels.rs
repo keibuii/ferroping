@@ -18,7 +18,7 @@ use crate::app::AppState;
 use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::domain::model::ChannelId;
-use crate::notify::{build_notifier, send_test};
+use crate::notify::{build_notifier, keep_secrets, send_test};
 
 /// Input for [`create_channel`].
 #[derive(Debug)]
@@ -76,6 +76,7 @@ pub async fn update_channel(
         row.name = validate_name(&n)?;
     }
     if let Some(c) = input.config {
+        let c = keep_secrets(row.kind, &row.config, c);
         build_notifier(row.kind, &c, state.cfg.target_policy())?;
         row.config = c;
     }

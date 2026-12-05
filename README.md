@@ -2,18 +2,42 @@
 
 # ferroping
 
-**Lightweight, high-throughput heartbeat monitor written in Rust**
+**Self-hosted cron job monitoring: a fast, lightweight Healthchecks.io alternative written in Rust**
 
 [Tiếng Việt](README.vi.md)
 
-Your cron jobs, backups and workers ping ferroping when they run. If a ping
-doesn't arrive on time, or a job reports a failure, ferroping alerts you on
-Telegram, Slack, Discord or a webhook.
+ferroping is a **heartbeat monitor** (also called a *dead man's switch*) for
+everything that runs on a schedule: cron jobs, backups, database dumps, ETL and
+data pipelines, queue workers, scheduled CI jobs, Kubernetes CronJobs, systemd
+timers.
 
-The ping URLs are compatible with [Healthchecks.io](https://healthchecks.io), so
-existing scripts keep working. ferroping is a single static binary with an
-embedded SQLite database, built to handle tens of thousands of pings per second
-on one CPU.
+Each job sends an HTTP request ("ping") to ferroping when it runs. When a ping
+doesn't arrive on time, or a job reports a failure, ferroping alerts you on
+Telegram, Slack, Discord or a webhook. Uptime monitors only notice a service that
+is down; ferroping notices the job that **silently stopped running**.
+
+```sh
+# at the end of a cron job: ping on success, report the failure otherwise
+0 3 * * * backup.sh && curl -fsS -m 10 https://ferroping.example.com/ping/<key> \
+                    || curl -fsS -m 10 https://ferroping.example.com/ping/<key>/fail
+```
+
+### Why ferroping
+
+- **Drop-in for Healthchecks.io ping URLs.** `/ping/<uuid>`, `/start`, `/fail`,
+  `/<exit-code>` and `/log` work as in Healthchecks: move a check over with its old
+  UUID and change only the host in your scripts
+  ([how](#migrating-from-healthchecks)).
+- **One small binary, nothing else to run.** A single static binary (or an 18.6 MB
+  container image) with an embedded SQLite database: no Postgres, no Redis, no
+  Python runtime. About 15 MB of RAM with 10 000 checks.
+- **Fast on a small server.** 20 000 to 31 000 saved pings per second on one CPU
+  over plain HTTP, about 14 600 with TLS ([measurements](#performance)).
+- **No false alarms after its own downtime.** After a restart or an overload,
+  ferroping waits one grace period before declaring checks down, so you don't get
+  an alert storm for pings it simply missed.
+- **Alerts are not lost.** They go through a durable outbox and are retried with
+  backoff across restarts and flaky chat APIs.
 
 ## Features
 
@@ -384,7 +408,7 @@ Then link it to checks and press **Test**.
 
 | `kind` | `config` |
 |---|---|
-| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Create the bot with @BotFather and add it to the chat |
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`, optionally `"message_thread_id": 42`. See [Telegram](#telegram) |
 | `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
 | `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
 | `webhook` | `{"url": "https://example.com/hook"}`: receives a JSON POST |
@@ -413,6 +437,43 @@ link to the dashboard. Delivery works like this:
   another, so a burst does not trip its rate limit. Different channels are
   sent in parallel, and a channel that is down or slow does not hold up the
   others.
+
+### Telegram
+
+1. Create a bot with @BotFather (`/newbot`); it gives you the **bot token**.
+2. Add the bot to the group, or make it an admin of the channel. For a private
+   chat, send the bot a message first.
+3. Find the **chat id**: open `https://api.telegram.org/bot<token>/getUpdates`
+   after a message in that chat and read `chat.id` (groups and channels start with
+   `-100`). A public channel can also be given as `"@channel_name"`.
+4. **To post in one topic of a forum group**, add `"message_thread_id"`. It is
+   the number before the message number in a message link: in
+   `https://t.me/c/1234567890/42/100` the topic is `42`. Make one channel per topic
+   and link each check to the channel of its topic. Without it, messages go to the
+   General topic.
+
+Messages use Telegram's HTML formatting (the check name in bold, a link to the
+dashboard). A recovery (Up) arrives silently, without a notification sound; a Down
+and a test message ring as usual.
+
+### Secrets in channel configs
+
+The bot token and the webhook URLs grant the right to post, so the API and the
+dashboard never show them back:
+
+| kind | shown as |
+|---|---|
+| `telegram` | `"bot_token": "123456:***"` (the bot's id, the secret part hidden) |
+| `slack`, `discord` | the last part of the URL (the key) is `***`; a Discord `?thread_id=` is kept |
+| `webhook` | query values and a password are `***`; the host and path are shown, so put a webhook's secret in the query (`?token=…`) |
+
+To change other fields, send the config back as shown, or without the secret
+field (or with it empty): the stored value is kept. The dashboard's **Edit** page
+works the same way: leave the secret field empty to keep it. A config that still
+holds `***` is refused. The secrets are stored in plain text in the database file,
+so protect it and its backups like a password file.
+
+A Discord webhook can post into a thread: add `?thread_id=<id>` to its URL.
 
 ### Webhook targets
 
