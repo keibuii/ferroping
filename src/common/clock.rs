@@ -4,10 +4,19 @@
 //! `SystemClock`; tests use `TokioClock`, which follows tokio's (pausable) time so
 //! a test can jump forward an hour instantly with `tokio::time::advance`.
 //!
+//! Every clock returns whole milliseconds: the database stores times in
+//! milliseconds, so a finer in-memory time would show one value while the
+//! process runs and another after a restart reloads it.
+//!
 //! Rust concepts shown here: traits, trait objects (`Arc<dyn Clock>`), and the
 //! `Send + Sync + 'static` bounds needed to share a value across async tasks.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
+
+/// `t` cut down to whole milliseconds (rounded down, so time never runs ahead).
+pub fn to_millis(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.trunc_subsecs(3)
+}
 
 /// Something that can tell the current time.
 pub trait Clock: Send + Sync + 'static {
@@ -20,7 +29,7 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+        to_millis(Utc::now())
     }
 }
 
@@ -43,7 +52,7 @@ impl TokioClock {
 impl Clock for TokioClock {
     fn now(&self) -> DateTime<Utc> {
         let elapsed = tokio::time::Instant::now() - self.base_instant;
-        self.base_utc + chrono::Duration::from_std(elapsed).unwrap_or_default()
+        to_millis(self.base_utc + chrono::Duration::from_std(elapsed).unwrap_or_default())
     }
 }
 
@@ -83,7 +92,25 @@ impl Clock for JumpClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{TimeZone, Timelike};
+
+    #[test]
+    fn clocks_return_whole_milliseconds() {
+        assert_eq!(SystemClock.now().nanosecond() % 1_000_000, 0);
+        let t = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
+            .unwrap()
+            .with_nanosecond(123_456_789)
+            .unwrap();
+        assert_eq!(to_millis(t).nanosecond(), 123_000_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tokio_clock_rounds_to_milliseconds() {
+        let clock = TokioClock::new(chrono::Utc::now());
+        tokio::time::advance(std::time::Duration::from_micros(1_500)).await;
+        assert_eq!(clock.now().nanosecond() % 1_000_000, 0);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn tokio_clock_follows_paused_time() {

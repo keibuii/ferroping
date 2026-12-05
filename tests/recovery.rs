@@ -213,3 +213,59 @@ async fn healthz_fails_while_writer_is_failing() {
     assert_eq!(res.status(), 503);
     assert!(res.text().await.unwrap().contains("writer"));
 }
+
+/// Times are stored with millisecond precision. The API must show the same
+/// value before and after a restart, so the running process may not keep
+/// finer precision in memory than the database can hold.
+#[tokio::test]
+async fn timestamps_are_the_same_after_a_restart() {
+    let a = TestApp::spawn(|_| {}).await;
+    let id = a.create_check(60, 60).await;
+    let key = a.ping_key(id);
+    a.client
+        .post(a.url(&format!("/ping/{key}/start")))
+        .send()
+        .await
+        .unwrap();
+    a.client
+        .post(a.url(&format!("/ping/{key}")))
+        .send()
+        .await
+        .unwrap();
+    eventually(Duration::from_secs(3), || async {
+        a.count("SELECT COUNT(*) FROM pings").await == 2
+    })
+    .await;
+
+    let read = |app: &TestApp| {
+        let (client, check, pings, flips) = (
+            app.client.clone(),
+            app.url(&format!("/api/v1/checks/{id}")),
+            app.url(&format!("/api/v1/checks/{id}/pings")),
+            app.url(&format!("/api/v1/checks/{id}/flips")),
+        );
+        async move {
+            let mut out = Vec::new();
+            for url in [check, pings, flips] {
+                let v: serde_json::Value = client
+                    .get(url)
+                    .bearer_auth("test-key")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                out.push(v);
+            }
+            out
+        }
+    };
+    let before = read(&a).await;
+    let dir = a.shutdown().await;
+    let b = TestApp::spawn_in(dir, WriterMode::Normal, |_| {}).await;
+    let mut after = read(&b).await;
+    // The ping URL holds the listener's port, which is new after the restart.
+    after[0]["ping_url"] = before[0]["ping_url"].clone();
+    assert_eq!(before, after);
+}
