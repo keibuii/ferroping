@@ -1,6 +1,10 @@
 # ferroping configuration. Every key can also be set as an environment variable:
 # FERROPING_<KEY IN CAPITALS>, e.g. FERROPING_ADMIN_PASSWORD.
-# Pass this file with `ferroping --config ferroping.toml`.
+# Pass this file with `ferroping --config ferroping.toml` (or FERROPING_CONFIG).
+# Environment variables override this file, so secrets can stay out of it.
+# Lines left commented out show the default. `ferroping check-config` validates
+# the result and prints it, secrets masked. Log detail is set with RUST_LOG
+# (for example RUST_LOG=ferroping=debug), not here.
 
 # Where to accept connections: "host:port" or "unix:/path/to.sock".
 listen = "127.0.0.1:8000"
@@ -13,6 +17,8 @@ listen = "127.0.0.1:8000"
 # Public URL people and cron jobs use; ping URLs are built from it. It must also
 # match the address you open the dashboard at: forms from another origin get a 403.
 base_url = "https://ping.example.com"
+# The database, the secret key and ACME certificates. Default "./data" ("/data" in
+# the Docker images). Set to mode 0700 at startup, so give ferroping its own folder.
 data_dir = "/var/lib/ferroping"
 
 # Dashboard login. Leave unset to disable the dashboard.
@@ -38,36 +44,47 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # Redirect plain HTTP to HTTPS:
 # http_redirect_listen = "0.0.0.0:80"
 
-# Bytes of a ping body that are stored.
+# Bytes of a ping body that are stored (more is cut off; at most 1 MiB is kept).
 # ping_body_limit = 10240
 
 # The writer: events per transaction, longest wait before a write, and how many
-# pings and body bytes may wait in its queue (beyond either: 503).
+# pings and body bytes may wait in its queue (beyond either: 503). All must be
+# above 0, and writer_queue_bytes at least ping_body_limit. Queued bodies take up
+# to writer_queue_bytes of memory (about twice that while the database is failing).
 # writer_batch_max = 5000
 # writer_flush_ms = 150
 # writer_queue_capacity = 100000
-writer_queue_bytes = 67108864
+# writer_queue_bytes = 67108864
 
-# History kept per check. pings_kept_per_check must be 1 to 10000; the writer trims
-# each check to it at every merge of staged pings.
+# Pings kept per check, 1 to 10000. The writer trims each check to it at every
+# merge of staged pings (every 10 batches). Disk: about 6.5 KB per check at 100.
 pings_kept_per_check = 100
+# Status changes (up/down flips) kept per check; 0 counts as 1.
 flips_kept_per_check = 100
-# How often old status changes and sent/failed alerts are trimmed, in seconds.
+# How often old status changes, sent/failed alerts older than 7 days and old
+# login-limiter rows are trimmed, in seconds; 0 counts as 1.
 # retention_interval_secs = 300
 
-# SQLite page cache in MiB of each shared connection (API, dashboard, alerts).
+# SQLite page cache in MiB (at most 4096 each). A cache fills only as pages are
+# read, so these are ceilings on memory, not memory taken at startup.
+# Each of the 8 shared connections (API, dashboard, alerts, retention):
 sqlite_cache_mb = 16
-# SQLite page cache in MiB of the writer's connection. It sets the write
-# throughput once the database is full: with 100 000 checks, 64 MiB saved 30%
-# more pings/s than 16 MiB, and 256 MiB 50% more. Raise it if you run many checks.
+# The writer's own connection. The writer reads a page before it changes it, so
+# this cache sets the write throughput once the database is full: with 100 000
+# checks, 64 MiB saved 30% more pings/s than 16 MiB, and 256 MiB 50% more. Raise
+# it if you run many checks; lower it first to save memory.
 writer_cache_mb = 64
+# Memory, worst case: about 600 B per check + writer_cache_mb
+# + 8 x sqlite_cache_mb + writer_queue_bytes.
 
 # Most client connections open at once (keep below the fd limit).
 max_connections = 10000
+# Serve Prometheus metrics at /metrics.
 metrics_enabled = true
 # Require "Authorization: Bearer <token>" on /metrics (must not be empty).
 # metrics_token = "change-me"
-log_format = "pretty"   # or "json"
+# "pretty" for people reading a terminal, "json" for a log collector.
+log_format = "pretty"
 
 # Let notifications go to private addresses (loopback, 10/8, 172.16/12,
 # 192.168/16, 100.64/10, fc00::/7, fe80::/10). Cloud metadata, 0.0.0.0,
