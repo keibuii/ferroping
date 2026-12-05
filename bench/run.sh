@@ -91,7 +91,7 @@ NET=fpbench
 OUT=bench/out
 mkdir -p "$OUT"
 SCENARIOS=${*:-plain tls caddy}
-MURL=http://fpb-ferroping:8000  # where ferroping's own /metrics is, per scenario
+MURL=http://fpb-ferroping:7464  # where ferroping's own /metrics is, per scenario
 CADDY_IMAGE=${CADDY_IMAGE:-caddy:2}
 NGINX_IMAGE=${NGINX_IMAGE:-nginx:stable-alpine}
 RETENTION_INTERVAL=${RETENTION_INTERVAL:-}
@@ -165,7 +165,7 @@ https://fpb-caddy {
 }
 CADDY
 }
-caddyfile fpb-ferroping:8000 > "$OUT/Caddyfile"
+caddyfile fpb-ferroping:7464 > "$OUT/Caddyfile"
 caddyfile unix//sock/ferroping.sock > "$OUT/Caddyfile.unix"
 caddyfile_http() { # upstream
   cat <<CADDY
@@ -174,7 +174,7 @@ http://fpb-caddy {
 }
 CADDY
 }
-caddyfile_http fpb-ferroping:8000 > "$OUT/Caddyfile.http"
+caddyfile_http fpb-ferroping:7464 > "$OUT/Caddyfile.http"
 caddyfile_http unix//sock/ferroping.sock > "$OUT/Caddyfile.http-unix"
 # The whole nginx.conf, so worker_processes is 1 whatever the image's default.
 nginxconf() { # upstream
@@ -202,7 +202,7 @@ http {
 }
 NGINX
 }
-nginxconf fpb-ferroping:8000 > "$OUT/nginx.conf"
+nginxconf fpb-ferroping:7464 > "$OUT/nginx.conf"
 nginxconf unix:/sock/ferroping.sock > "$OUT/nginx-unix.conf"
 
 loadgen() {
@@ -216,7 +216,8 @@ start_ferroping() { # healthz-url|- extra-docker-args...   (- = do not wait)
   docker run -d --name fpb-ferroping --network "$NET" \
     --cpuset-cpus="$SERVER_CPU" --cpus=1 --memory="$MEMORY" \
     -v "$VOLUME":/data -v "$PWD/$OUT:/certs:ro" \
-    -e FERROPING_API_KEY=bench -e FERROPING_BASE_URL=http://fpb-ferroping:8000 \
+    -e FERROPING_API_KEY=bench -e FERROPING_BASE_URL=http://fpb-ferroping:7464 \
+    -e FERROPING_LISTEN=0.0.0.0:7464 \
     "${FP_ENV[@]}" "$@" "$FP_IMAGE" >/dev/null
   [ "$health" = "-" ] || wait_healthy "$health"
 }
@@ -288,9 +289,9 @@ cpu() { docker stats --no-stream --format '{{.CPUPerc}}' "$1"; }
 cleanup
 docker volume rm -f "$VOLUME" >/dev/null
 rm -f "$OUT/ids.txt"
-start_ferroping http://fpb-ferroping:8000/healthz
+start_ferroping http://fpb-ferroping:7464/healthz
 log "creating $CHECKS checks"
-loadgen setup --base http://fpb-ferroping:8000 --api-key bench --count "$CHECKS" --out /out/ids.txt
+loadgen setup --base http://fpb-ferroping:7464 --api-key bench --count "$CHECKS" --out /out/ids.txt
 if [ "$SHUFFLE" = "1" ]; then
   docker run --rm -v "$PWD/$OUT:/out" --entrypoint sh "$LOADGEN_IMAGE" \
     -c 'shuf /out/ids.txt > /out/ids.shuf && mv /out/ids.shuf /out/ids.txt'
@@ -302,7 +303,7 @@ if [ "$PREFILL" = "1" ]; then
   want=$((CHECKS * PREFILL_PINGS))
   FP_SAVE=("${FP_ENV[@]}"); FP_ENV=(-e RUST_LOG=warn -e FERROPING_RETENTION_INTERVAL_SECS=86400
           ${KEPT_ENV[@]+"${KEPT_ENV[@]}"})
-  start_ferroping http://fpb-ferroping:8000/healthz
+  start_ferroping http://fpb-ferroping:7464/healthz
   FP_ENV=("${FP_SAVE[@]}")
   log "prefill: $want pings"
   # Bounded: PREFILL_ROUNDS rounds of 30 s (default 20, enough for 10 000 checks;
@@ -313,7 +314,7 @@ if [ "$PREFILL" = "1" ]; then
     if [ "$try" = $((PREFILL_ROUNDS + 1)) ]; then
       echo "!! prefill: only ${have:-0} of $want events saved after $PREFILL_ROUNDS rounds" >&2; exit 1
     fi
-    loadgen run --base http://fpb-ferroping:8000 --ids /out/ids.txt --concurrency "$CONCURRENCY" \
+    loadgen run --base http://fpb-ferroping:7464 --ids /out/ids.txt --concurrency "$CONCURRENCY" \
       --duration 30 --rate 0 --body-bytes "$BODY_BYTES" > /dev/null
   done
   [ "$(metric ferroping_writer_errors_total)" = "0" ] || { echo "!! prefill: write errors" >&2; exit 1; }
@@ -430,16 +431,16 @@ run_scenario() { # name base container-to-measure...
 for s in $SCENARIOS; do
   case $s in
     plain)
-      start_ferroping http://fpb-ferroping:8000/healthz
-      run_scenario plain http://fpb-ferroping:8000 ;;
+      start_ferroping http://fpb-ferroping:7464/healthz
+      run_scenario plain http://fpb-ferroping:7464 ;;
     tls)
       MURL=https://fpb-ferroping:8443
       start_ferroping https://fpb-ferroping:8443/healthz -e FERROPING_LISTEN=0.0.0.0:8443 \
         -e FERROPING_TLS_CERT=/certs/cert.pem -e FERROPING_TLS_KEY=/certs/key.pem
       run_scenario tls https://fpb-ferroping:8443 ;;
     caddy)
-      MURL=http://fpb-ferroping:8000
-      start_ferroping http://fpb-ferroping:8000/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
+      MURL=http://fpb-ferroping:7464
+      start_ferroping http://fpb-ferroping:7464/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
       docker run -d --name fpb-caddy --network "$NET" --cpuset-cpus="$SERVER_CPU" \
         -v "$PWD/$OUT/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" >/dev/null
       sleep 2
@@ -455,8 +456,8 @@ for s in $SCENARIOS; do
       wait_healthy https://fpb-caddy/healthz
       run_scenario caddy-unix https://fpb-caddy fpb-caddy ;;
     caddy-http)
-      MURL=http://fpb-ferroping:8000
-      start_ferroping http://fpb-ferroping:8000/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
+      MURL=http://fpb-ferroping:7464
+      start_ferroping http://fpb-ferroping:7464/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
       docker run -d --name fpb-caddy --network "$NET" --cpuset-cpus="$SERVER_CPU" \
         -v "$PWD/$OUT/Caddyfile.http:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" >/dev/null
       wait_healthy http://fpb-caddy/healthz
@@ -472,8 +473,8 @@ for s in $SCENARIOS; do
       wait_healthy http://fpb-caddy/healthz
       run_scenario caddy-http-unix http://fpb-caddy fpb-caddy ;;
     nginx)
-      MURL=http://fpb-ferroping:8000
-      start_ferroping http://fpb-ferroping:8000/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
+      MURL=http://fpb-ferroping:7464
+      start_ferroping http://fpb-ferroping:7464/healthz -e FERROPING_TRUSTED_PROXIES=172.16.0.0/12
       docker run -d --name fpb-nginx --network "$NET" --cpuset-cpus="$SERVER_CPU" \
         -v "$PWD/$OUT/nginx.conf:/etc/nginx/nginx.conf:ro" "$NGINX_IMAGE" >/dev/null
       wait_healthy http://fpb-nginx/healthz

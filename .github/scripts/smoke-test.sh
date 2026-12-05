@@ -39,7 +39,7 @@ until /ferroping healthcheck >/dev/null 2>&1; do
 done
 echo "ok: healthcheck"
 
-ready=$(wget -qO- http://127.0.0.1:8000/readyz) || fail "/readyz did not answer 200"
+ready=$(wget -qO- http://127.0.0.1:7464/readyz) || fail "/readyz did not answer 200"
 [ "$ready" = "ok" ] || fail "/readyz answered '$ready'"
 echo "ok: /readyz"
 
@@ -58,7 +58,7 @@ EOF
 # directories, and a mount of any other one shows up empty in the container.
 c=$(docker create --platform "$platform" \
     -e VERSION="$version" \
-    -e FERROPING_LISTEN=127.0.0.1:8000 \
+    -e FERROPING_LISTEN=127.0.0.1:7464 \
     -e FERROPING_DATA_DIR=/tmp/data \
     -e FERROPING_ADMIN_PASSWORD=smoke-test-only \
     "$image" sh /inside.sh)

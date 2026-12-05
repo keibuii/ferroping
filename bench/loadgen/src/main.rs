@@ -1,8 +1,8 @@
 //! ferroping-loadgen: create many checks, then hammer their ping URLs.
 //!
 //! ```text
-//! ferroping-loadgen setup --base http://host:8000 --api-key KEY --count 100000 --out ids.txt
-//! ferroping-loadgen run   --base http://host:8000 --ids ids.txt --concurrency 64 --duration 30
+//! ferroping-loadgen setup --base http://host:7464 --api-key KEY --count 100000 --out ids.txt
+//! ferroping-loadgen run   --base http://host:7464 --ids ids.txt --concurrency 64 --duration 30
 //! ferroping-loadgen run   ... --flip-checks 100   # the first 100 checks flip up/down
 //! ferroping-loadgen run   ... --body-bytes 200    # POST pings with a 200-byte body
 //! ferroping-loadgen warmup --base ... --ids ids.txt   # one accepted ping per check

@@ -45,14 +45,14 @@ trên một CPU.
 
 ```sh
 docker run -d --name ferroping --restart unless-stopped --stop-timeout 30 \
-  -p 8000:8000 -v ferroping-data:/data \
-  -e FERROPING_BASE_URL=http://localhost:8000 \
+  -p 7464:7464 -v ferroping-data:/data \
+  -e FERROPING_BASE_URL=http://localhost:7464 \
   -e FERROPING_ADMIN_PASSWORD=change-me \
   -e FERROPING_API_KEY=change-me-too \
   ghcr.io/keibuii/ferroping:latest
 ```
 
-Mở <http://localhost:8000>, đăng nhập, tạo một check và sao chép URL ping của nó.
+Mở <http://localhost:7464>, đăng nhập, tạo một check và sao chép URL ping của nó.
 
 `--stop-timeout 30` cho ferroping đủ thời gian ghi nốt các ping còn trong hàng đợi khi
 dừng (mặc định của Docker là 10 s). Image chạy dưới user `65532`, không phải root. Volume
@@ -84,11 +84,11 @@ File chạy gửi thông báo qua HTTPS bằng chứng chỉ CA của hệ đi�
 
 ```sh
 # ở cuối một cron job
-curl -fsS -m 10 --retry 3 http://localhost:8000/ping/<ping-key>
+curl -fsS -m 10 --retry 3 http://localhost:7464/ping/<ping-key>
 
 # hoặc bọc tác vụ: báo bắt đầu, rồi báo mã thoát
-curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/start
-./backup.sh; curl -fsS -m 10 http://localhost:8000/ping/<ping-key>/$?
+curl -fsS -m 10 http://localhost:7464/ping/<ping-key>/start
+./backup.sh; curl -fsS -m 10 http://localhost:7464/ping/<ping-key>/$?
 ```
 
 [`examples/cron-wrapper.sh`](examples/cron-wrapper.sh) làm sẵn việc này, và gửi
@@ -174,10 +174,10 @@ bằng dấu phẩy.
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
-| `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, hoặc `unix:/đường/dẫn.sock` |
+| `FERROPING_LISTEN` | `127.0.0.1:7464` | `host:port`, hoặc `unix:/đường/dẫn.sock` |
 | `FERROPING_UNIX_SOCKET_MODE` | không đặt | Quyền của file unix socket, viết hệ bát phân (`660`); không đặt thì theo umask. Chỉ dùng với địa chỉ `unix:` |
 | `FERROPING_DATA_DIR` | `./data` (`/data` trong Docker) | Cơ sở dữ liệu, khóa bí mật và chứng chỉ ACME. Được đặt về chế độ 0700 khi khởi động, nên hãy dùng một thư mục riêng |
-| `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | URL công khai, dùng trong URL ping và link cảnh báo. Phải khớp địa chỉ bạn mở trên trình duyệt: form của dashboard (kể cả đăng nhập) bị từ chối `403` nếu origin khác |
+| `FERROPING_BASE_URL` | `http://127.0.0.1:7464` | URL công khai, dùng trong URL ping và link cảnh báo. Phải khớp địa chỉ bạn mở trên trình duyệt: form của dashboard (kể cả đăng nhập) bị từ chối `403` nếu origin khác |
 | `FERROPING_ADMIN_PASSWORD` | chưa đặt | Mật khẩu dashboard. Không đặt thì không đăng nhập dashboard được |
 | `FERROPING_API_KEY` | chưa đặt | Khóa REST API. Không đặt thì API bị tắt. Giá trị rỗng bị từ chối khi khởi động (mật khẩu và secret key cũng vậy) |
 | `FERROPING_SECRET_KEY` | tự sinh | Base64, ít nhất 64 byte; dùng để mã hóa cookie phiên. Không đặt thì tự sinh vào `<data_dir>/secret.key` |
@@ -209,7 +209,7 @@ Mức chi tiết của log đặt bằng `RUST_LOG` (ví dụ `RUST_LOG=ferropin
 
 | Chế độ | Khi nào dùng | Cấu hình |
 |---|---|---|
-| HTTP thường | Sau proxy lo phần TLS, hoặc chạy ở máy | `FERROPING_LISTEN=127.0.0.1:8000` |
+| HTTP thường | Sau proxy lo phần TLS, hoặc chạy ở máy | `FERROPING_LISTEN=127.0.0.1:7464` |
 | Unix socket | Sau proxy trên cùng máy | `FERROPING_LISTEN=unix:/run/ferroping/ferroping.sock` |
 | TLS từ file | Chạy độc lập, có chứng chỉ riêng | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` |
 | TLS tự động | Chạy độc lập, có domain công khai | `FERROPING_ACME_DOMAINS`, `FERROPING_ACME_EMAIL` |
@@ -326,7 +326,7 @@ và `tag` (khớp đúng một tag). `after` hoặc `status` sai định dạng 
 `400 invalid_input`.
 
 ```sh
-curl -X POST http://localhost:8000/api/v1/checks \
+curl -X POST http://localhost:7464/api/v1/checks \
   -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -d '{"name": "nightly-backup", "schedule": {"kind": "cron", "cron": "0 3 * * *", "tz": "Asia/Ho_Chi_Minh"}, "grace_secs": 1800}'
 ```

@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- **Breaking: the default port is now 7464** ("PING" on a phone keypad) instead of
+  8000, which many development servers also use. The defaults are `listen =
+  "127.0.0.1:7464"` and `base_url = "http://127.0.0.1:7464"`; the Docker images listen
+  on `0.0.0.0:7464` and `EXPOSE 7464`. To keep 8000, set `FERROPING_LISTEN` (and
+  `FERROPING_BASE_URL` if it was left at its default), or map the port
+  (`-p 8000:7464`) and point the proxy at 7464.
 - **Ping storage (migration `0002`).** Every ping now has a per-check number, and the
   staged merge (every 10 writer batches and at shutdown) trims each check to its newest
   `pings_kept_per_check` pings. Retention no longer touches pings, and a pass visits

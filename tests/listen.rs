@@ -129,7 +129,7 @@ async fn unix_socket_refuses_to_delete_regular_file() {
 fn listen_mode_from_config() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = common::test_config(&dir);
-    cfg.listen = "0.0.0.0:8000".into();
+    cfg.listen = "0.0.0.0:7464".into();
     assert!(matches!(
         ListenMode::from_config(&cfg).unwrap(),
         ListenMode::Tcp(_)

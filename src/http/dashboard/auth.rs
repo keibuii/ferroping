@@ -252,7 +252,7 @@ mod tests {
         assert_eq!(n("https://A.example"), n("https://a.example:443/"));
         assert_eq!(n("http://a.example"), n("http://a.example:80"));
         assert_ne!(n("http://a.example"), n("https://a.example"));
-        assert_ne!(n("http://a.example:8000"), n("http://a.example"));
+        assert_ne!(n("http://a.example:7464"), n("http://a.example"));
         assert_eq!(n("null"), None);
     }
 }
