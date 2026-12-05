@@ -1733,3 +1733,117 @@ latency and CPU is below every TCP value (p 0.10, the smallest possible for 3 ag
   socket is created `0755`, so the proxy must run as root or as ferroping's user
   (nothing in ferroping sets a socket mode or group today); `trusted_proxies` is not needed for a socket peer, but
   the proxy must set `X-Forwarded-For` itself (Caddy does by default).
+
+## 2026-12-05: nginx over TCP and a Unix socket
+
+**Question.** Does the Unix socket help behind nginx as it does behind Caddy, and does
+the documented setup for a proxy that is not root (shared group, socket mode `660`)
+work and stay safe?
+
+### Method
+
+- New scenarios in `bench/run.sh` (none in the default list):
+  - `nginx` and `nginx-unix`: nginx 1.30.8 (`nginx:stable-alpine`), plain HTTP from the
+    load generator, `worker_processes 1`, and the upstream settings of
+    `examples/nginx.conf` (`keepalive 64`, HTTP/1.1, `X-Forwarded-For $remote_addr`).
+    nginx's workers run as the image's user `nginx` (uid 101). In `nginx-unix` that user
+    joins a group with gid 65532 (ferroping's), the socket directory is `0750`, and
+    ferroping sets `FERROPING_UNIX_SOCKET_MODE=660`: the documented setup for a proxy
+    that is not root.
+  - `caddy-http` and `caddy-http-unix`: `caddy` and `caddy-unix` with a plain-HTTP site
+    (`http://fpb-caddy`), so Caddy and nginx are compared without TLS. Caddy 2.11.9
+    runs as root (default socket mode).
+- Same layout as the Caddy runs: ferroping and the proxy pinned to CPU 0 (ferroping
+  `--cpus=1`), the load generator on CPU 1. Colima VM, 2 CPUs, 2 GB. Image from
+  `0371f11`, 100 000 checks, `WARMUP=1`, concurrency 64, 30 s.
+- nginx vs nginx-unix: 5 invocations under overload (`RATE=0`) and 3 paced
+  (`RATE=6000`), order ABBA (TCP first in invocations 1, 4, 5). caddy-http pair: 3
+  invocations under overload. Each invocation creates fresh checks.
+- CPU is the mean of streamed `docker stats` readings from 3 to 28 s of each run. p is
+  an exact two-sided Mann-Whitney test (smallest possible: 0.008 for 5 against 5, 0.10
+  for 3 against 3).
+- Under overload the writer commits full batches of 5 000 events, so saved/s moves in
+  steps of ~167/s.
+
+### Overload (`RATE=0`)
+
+| | req/s | 2xx/s | **saved/s** mean / median | p50 | p99 | ferroping CPU | proxy CPU | proxy RSS |
+|---|---|---|---|---|---|---|---|---|
+| nginx, TCP | 25 250 | 13 500 | **10 266 / 10 333** | 2.34 ms | 5.84 ms | 57.3% | 41.8% | 9.4 MiB |
+| nginx, Unix socket | 29 440 | 15 070 | **11 766 / 11 666** | 1.96 ms | 5.11 ms | 59.2% | 44.2% | 9.3 MiB |
+| socket / TCP | 1.17 | 1.12 | **1.15** (p 0.008) | 0.84 | 0.88 | | | |
+| Caddy HTTP, TCP | 8 276 | 8 276 | **8 230 / 8 225** | 6.85 ms | 20.2 ms | 43.3% | 56.1% | 55 MiB |
+| Caddy HTTP, Unix socket | 9 906 | 9 906 | **9 765 / 9 808** | 5.63 ms | 16.7 ms | 44.5% | 55.1% | 55 MiB |
+| socket / TCP | 1.20 | 1.20 | **1.19** (p 0.10) | 0.82 | 0.83 | | | |
+
+Ranges of saved/s: nginx TCP 10 000–10 500, socket 11 666–12 000; Caddy HTTP TCP
+8 194–8 270, socket 9 660–9 827. Every socket run beat every TCP run. No write errors,
+merge errors or ping-number conflicts in any counted run. ferroping's RSS under load:
+130–141 MiB behind nginx (either way), 98–114 MiB behind Caddy.
+
+- **Behind nginx, ferroping is the limit, not the proxy.** About half the requests get
+  a 503 (writer queue full: 2xx/s is above saved/s by the 100 000-event queue filled
+  during the run), and ferroping takes ~58% of the core against nginx's ~42%. Behind
+  Caddy nothing is rejected (2xx/s = req/s) and Caddy takes ~56%.
+- nginx closes a client connection after 1 000 requests (its default
+  `keepalive_requests`): the load generator counts one connection error each time
+  (704–832 per run under overload, 128 paced, on 180 000 to 880 000 requests).
+- The CPU columns of the nginx-unix rows add to ~103%: `docker stats` sampling noise on
+  a shared core, not real.
+
+### Paced (`RATE=6000`), nginx
+
+| | saved/s | p50 | p99 | p99.9 | ferroping CPU | nginx CPU | both | CPU per request |
+|---|---|---|---|---|---|---|---|---|
+| TCP | 5 993 | 2.01 ms | 6.85 ms | 8.86 ms | 28.5% | 16.0% | 44.4% | 74 µs |
+| Unix socket | 5 998 | 1.71 ms | 5.72 ms | 7.19 ms | 27.2% | 14.6% | 41.8% | 70 µs |
+| socket / TCP | 1.00 | 0.85 | 0.84 | 0.81 | 0.96 | 0.91 | 0.94 | 0.94 |
+
+All runs kept up (5 984–5 998 saved/s), no 5xx. Every socket value of CPU and p50 is
+below every TCP value (p 0.10, the smallest possible for 3 against 3).
+
+### What this shows
+
+- **nginx costs far less CPU than Caddy.** At 6 000 req/s nginx uses 16% of the core
+  (27 µs per request) where Caddy with TLS used 49% (2026-12-05, "Caddy over a Unix
+  socket"). Without TLS Caddy is still the limit at ~8 200 req/s, so most of Caddy's
+  cost is not TLS here. Behind nginx, ferroping itself becomes the limit and saves
+  ~10 300 pings/s over TCP, ~70% of direct plain HTTP (14 600/s).
+- **The socket gains less behind nginx: +15% saved/s and −6% CPU per request**, against
+  +19% and −14% behind Caddy. nginx's own TCP path is already cheap, so the socket saves
+  ~2 µs per request on each side (ferroping −4%, nginx −9%). Latency drops ~15%.
+- **Memory:** nginx ~9 MiB, Caddy ~55 MiB; the socket changes neither.
+
+### Unix socket with a proxy that is not root (functional check)
+
+Compose project with ferroping (`unix:/sock/ferroping.sock`, socket volume `0750`,
+owned by 65532), nginx 1.30.8 with the workers' user in a group with gid 65532, and two
+client containers. All passed:
+
+| Step | Expected | Result |
+|---|---|---|
+| socket mode unset | nginx gets no access | socket `srwxr-xr-x`; nginx 502, error log `connect() to unix:/sock/ferroping.sock failed (13: Permission denied)` |
+| `FERROPING_UNIX_SOCKET_MODE=660` | everything works through nginx | socket `srw-rw----`; `/livez` 200, `POST /api/v1/checks` 201, `/ping/{key}` 200 |
+| other container, uid and gid 4242, same volume | cannot connect | `curl --unix-socket`: exit 7, `Permission denied` already on `/sock` |
+| same, gid 65532 (primary, or supplementary via `--group-add`) | can connect | `/livez` → `ok` |
+| ping with `X-Forwarded-For: 6.6.6.6` (also with `Forwarded: for=6.6.6.6`) | stored address is the real client | `remote_addr` = the client container's address |
+| 10 wrong passwords from client A | A locked out | ten 401s, then 429 (`Retry-After: 899`) even with the right password, and for the right API key |
+| A again, right password, `X-Forwarded-For: 9.9.9.9` | still locked | 429 |
+| client B, right password | logged in | 303 to `/`, session cookie |
+
+One trap found: in nginx's image, Docker's `group_add` reaches only the master process.
+The workers switch to the user `nginx` and take its groups from `/etc/group`
+(initgroups), so they still got 502. The user must be added to the group in
+`/etc/group` (as `nginx-unix` does); `examples/docker-compose.caddy-unix.yml` now says so.
+
+### Runs that did not count
+
+Three caddy-http invocations stopped with a failed write batch
+(`database is locked`, after the 5 s `busy_timeout`) and were repeated. Each failure
+came about 6 s after a ferroping start, during the warm-up's flood of `new → up` flips
+(each committed with `synchronous = FULL`), with slow `DELETE FROM flips` statements
+from retention's first pass in the same seconds. That pass visits every check after a
+start (100 000 checks, 500 back-to-back transactions), so it likely held the write
+lock often enough for the writer to wait out its `busy_timeout`. The batch is retried
+and nothing is lost, but `writer_errors_total` counts it and `/readyz` is 503 for a
+moment. 0 of 8 nginx invocations hit it. Not fixed here.
