@@ -2,6 +2,9 @@
 //! the service inputs, and the handlers. The operations themselves live in
 //! `service::channels`, shared with the dashboard.
 //!
+//! A Telegram bot token is shown redacted (`123456:***`). Sending that form
+//! back in an update (or leaving `bot_token` out) keeps the stored token.
+//!
 //! Rust concepts shown here: `From` impls between a serde request shape and a
 //! plain service input, so the service never depends on JSON details.
 
@@ -20,6 +23,7 @@ use crate::db;
 use crate::db::channels::{ChannelKind, ChannelRow};
 use crate::domain::model::ChannelId;
 use crate::http::error::ApiError;
+use crate::notify::redact_config;
 use crate::service::channels::{
     ChannelChanges, NewChannel, create_channel, delete_channel, test_channel, update_channel,
 };
@@ -38,7 +42,7 @@ impl From<&ChannelRow> for ChannelView {
             id: c.id,
             name: c.name.clone(),
             kind: c.kind,
-            config: c.config.clone(),
+            config: redact_config(c.kind, &c.config),
         }
     }
 }

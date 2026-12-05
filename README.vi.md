@@ -372,7 +372,7 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 
 | `kind` | `config` |
 |---|---|
-| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Tạo bot bằng @BotFather và thêm bot vào nhóm chat |
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`, có thể thêm `"message_thread_id": 42`. Xem [Telegram](#telegram) |
 | `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
 | `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
 | `webhook` | `{"url": "https://example.com/hook"}`: nhận một POST JSON |
@@ -401,6 +401,27 @@ dashboard. Cách gửi cảnh báo:
   để một loạt cảnh báo dồn dập không chạm giới hạn tốc độ của kênh. Các kênh
   khác nhau được gửi song song, và một kênh hỏng hay chậm không làm chậm các
   kênh còn lại.
+
+### Telegram
+
+1. Tạo bot bằng @BotFather (`/newbot`); bạn nhận được **bot token**.
+2. Thêm bot vào nhóm, hoặc đặt bot làm admin của kênh. Với chat riêng, hãy nhắn
+   cho bot một tin trước.
+3. Tìm **chat id**: sau khi có một tin trong chat đó, mở
+   `https://api.telegram.org/bot<token>/getUpdates` và đọc `chat.id` (nhóm và kênh
+   bắt đầu bằng `-100`). Kênh công khai cũng có thể ghi là `"@ten_kenh"`.
+4. **Để gửi vào một topic của nhóm có Topics**, thêm `"message_thread_id"`. Đó là
+   số đứng trước số thứ tự tin nhắn trong link tin nhắn: với
+   `https://t.me/c/1234567890/42/100` thì topic là `42`. Tạo mỗi topic một channel
+   và gắn từng check vào channel của topic tương ứng. Không có trường này, tin sẽ
+   vào topic General.
+
+Tin nhắn dùng định dạng HTML của Telegram (tên check in đậm, có link tới dashboard).
+Tin hồi phục (Up) đến không kèm âm báo; tin Down và tin test vẫn báo như thường.
+
+API không bao giờ trả lại bot token: nó trả `"bot_token": "123456:***"` (id của
+bot, phần bí mật bị ẩn). Để sửa các trường khác, gửi lại config với giá trị đó,
+hoặc bỏ hẳn `bot_token`: token đã lưu được giữ nguyên.
 
 ### Đích gửi webhook
 

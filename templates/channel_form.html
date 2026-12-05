@@ -17,6 +17,7 @@
     <label>Webhook URL (webhook) <input name="url" value="{{ form.url }}" placeholder="https://example.com/hook"></label>
     <label>Bot token (telegram) <input name="bot_token" value="{{ form.bot_token }}"></label>
     <label>Chat id (telegram) <input name="chat_id" value="{{ form.chat_id }}"></label>
+    <label>Topic id (telegram, optional: a topic of a forum group) <input name="message_thread_id" value="{{ form.message_thread_id }}" inputmode="numeric"></label>
     <label>Incoming webhook URL (slack, discord) <input name="webhook_url" value="{{ form.webhook_url }}"></label>
     <button>Save</button>
   </form>

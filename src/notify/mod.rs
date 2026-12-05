@@ -87,6 +87,37 @@ impl Notification {
         s
     }
 
+    /// The same message for Telegram, as HTML (`parse_mode: "HTML"`): the
+    /// check name in bold and the dashboard link as a link. Every value from
+    /// outside is escaped, so a check named `<b>` shows as typed.
+    pub fn telegram_html(&self) -> String {
+        if self.is_test {
+            return format!(
+                "✅ ferroping test notification for channel <b>{}</b>",
+                html_escape(&self.check_name)
+            );
+        }
+        let last = self
+            .last_ping_at
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .unwrap_or_else(|| "never".into());
+        let name = html_escape(&self.check_name);
+        let mut s = match self.status {
+            Status::Down => format!(
+                "🔴 <b>{name}</b> is DOWN\nReason: {}\nLast ping: {last}",
+                html_escape(&self.reason)
+            ),
+            _ => format!("🟢 <b>{name}</b> is UP again\nLast ping: {last}"),
+        };
+        if let Some(url) = &self.url {
+            s.push_str(&format!(
+                "\n<a href=\"{}\">Open in ferroping</a>",
+                html_escape(url)
+            ));
+        }
+        s
+    }
+
     fn webhook_json(&self) -> serde_json::Value {
         json!({
             "version": WEBHOOK_VERSION,
@@ -139,13 +170,74 @@ pub struct WebhookConfig {
     pub url: String,
 }
 
+/// Escape text for Telegram's HTML mode, which knows only these four entities.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TelegramConfig {
     pub bot_token: String,
     pub chat_id: String,
+    /// The topic of a forum supergroup to post in. Without it, messages go to
+    /// the chat itself (in a forum, its General topic).
+    pub message_thread_id: Option<i64>,
     /// Override for tests or self-hosted Bot API servers.
     pub api_base: Option<String>,
+}
+
+/// What stands in for the secret part of a Telegram bot token in API answers.
+const REDACTED: &str = "***";
+
+/// A bot token with its secret part hidden: `123456:ABC-def` becomes
+/// `123456:***`. The part before the colon is the bot's public user id, kept so
+/// you can tell bots apart.
+fn redact_token(token: &str) -> String {
+    match token.split_once(':') {
+        Some((bot_id, _)) => format!("{bot_id}:{REDACTED}"),
+        None => REDACTED.to_string(),
+    }
+}
+
+/// A channel config as the API shows it: secrets the API never needs to give
+/// back are hidden. Today that is the Telegram bot token.
+pub fn redact_config(kind: ChannelKind, config: &serde_json::Value) -> serde_json::Value {
+    let mut out = config.clone();
+    if kind == ChannelKind::Telegram
+        && let Some(t) = out.get("bot_token").and_then(|t| t.as_str())
+    {
+        out["bot_token"] = json!(redact_token(t));
+    }
+    out
+}
+
+/// A config sent to update a channel, with the stored secret put back where
+/// the new one is left out or is the redacted form `redact_config` showed. So
+/// a client can read a channel, change one field and send it back.
+pub fn keep_secrets(
+    kind: ChannelKind,
+    old: &serde_json::Value,
+    new: serde_json::Value,
+) -> serde_json::Value {
+    let mut new = new;
+    if kind != ChannelKind::Telegram {
+        return new;
+    }
+    let Some(old_token) = old.get("bot_token").and_then(|t| t.as_str()) else {
+        return new;
+    };
+    let keep = match new.get("bot_token") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(t) => t.as_str() == Some(redact_token(old_token).as_str()),
+    };
+    if keep && let Some(obj) = new.as_object_mut() {
+        obj.insert("bot_token".into(), json!(old_token));
+    }
+    new
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,12 +360,19 @@ impl Notifier for TelegramConfig {
             base.trim_end_matches('/'),
             self.bot_token
         );
-        post_json(
-            http,
-            &url,
-            &json!({ "chat_id": self.chat_id, "text": n.text() }),
-        )
-        .await
+        let mut body = json!({
+            "chat_id": self.chat_id,
+            "text": n.telegram_html(),
+            "parse_mode": "HTML",
+            // The link is to our own dashboard; a preview card adds nothing.
+            "link_preview_options": { "is_disabled": true },
+            // Recoveries arrive without a sound; a Down (and a test) rings.
+            "disable_notification": n.status == Status::Up && !n.is_test,
+        });
+        if let Some(thread) = self.message_thread_id {
+            body["message_thread_id"] = json!(thread);
+        }
+        post_json(http, &url, &body).await
     }
 }
 
@@ -316,6 +415,16 @@ pub fn build_notifier(
             if c.bot_token.is_empty() || c.chat_id.is_empty() {
                 return Err(NotifyError::InvalidConfig(
                     "bot_token and chat_id are required".into(),
+                ));
+            }
+            if c.bot_token.contains(REDACTED) {
+                return Err(NotifyError::InvalidConfig(
+                    "bot_token is the hidden form shown by the API; send the real token".into(),
+                ));
+            }
+            if c.message_thread_id.is_some_and(|t| t <= 0) {
+                return Err(NotifyError::InvalidConfig(
+                    "message_thread_id must be a positive number".into(),
                 ));
             }
             if let Some(b) = &c.api_base {

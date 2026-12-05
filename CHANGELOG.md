@@ -6,6 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Telegram topics.** A Telegram channel takes an optional `message_thread_id` to
+  post in one topic of a forum group (dashboard: "Topic id"). Without it, messages go
+  to the chat (in a forum, its General topic) as before.
+
+### Changed
+
+- **Telegram messages use HTML formatting**: the check name in bold, the reason
+  and last ping on their own lines, and a link to the dashboard (no link preview).
+  Recoveries (Up) are sent with `disable_notification`, so they arrive without a
+  sound; Down and test messages ring as before. Slack, Discord and webhooks are
+  unchanged.
+- **The API no longer shows Telegram bot tokens.** `GET /api/v1/channels` (and the
+  other channel answers) show `"bot_token": "123456:***"`. An update that sends that
+  value back, or leaves `bot_token` out, keeps the stored token; the hidden form is
+  refused when creating a channel.
+
 ## [0.2.0] - 2026-12-05
 
 ### Changed

@@ -287,6 +287,7 @@ async fn channel_form_creates_channel() {
             ("kind", "telegram"),
             ("bot_token", "123:abc"),
             ("chat_id", "42"),
+            ("message_thread_id", "7"),
             ("url", ""),
             ("webhook_url", ""),
         ])
@@ -297,6 +298,8 @@ async fn channel_form_creates_channel() {
     let (_, body) = get(&app, "/channels", &cookie).await;
     assert!(body.contains("tg"));
     assert!(body.contains("telegram"));
+    assert!(body.contains("chat 42, topic 7"));
+    assert!(!body.contains("123:abc"), "the token is never shown");
 }
 
 /// The check form repeats `channels=` once per ticked box. Both links must be

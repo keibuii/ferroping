@@ -70,6 +70,8 @@ pub struct ChannelForm {
     pub bot_token: String,
     #[serde(default)]
     pub chat_id: String,
+    #[serde(default)]
+    pub message_thread_id: String,
 }
 
 /// One form for every kind; only the fields of the chosen kind are used.
@@ -83,10 +85,20 @@ impl TryFrom<&ChannelForm> for NewChannel {
             .map_err(|_| ServiceError::Invalid("unknown channel kind".into()))?;
         let config = match kind {
             ChannelKind::Webhook => serde_json::json!({ "url": f.url.trim() }),
-            ChannelKind::Telegram => serde_json::json!({
-                "bot_token": f.bot_token.trim(),
-                "chat_id": f.chat_id.trim(),
-            }),
+            ChannelKind::Telegram => {
+                let mut c = serde_json::json!({
+                    "bot_token": f.bot_token.trim(),
+                    "chat_id": f.chat_id.trim(),
+                });
+                let topic = f.message_thread_id.trim();
+                if !topic.is_empty() {
+                    let id: i64 = topic
+                        .parse()
+                        .map_err(|_| ServiceError::Invalid("topic id must be a number".into()))?;
+                    c["message_thread_id"] = serde_json::json!(id);
+                }
+                c
+            }
             ChannelKind::Slack | ChannelKind::Discord => {
                 serde_json::json!({ "webhook_url": f.webhook_url.trim() })
             }

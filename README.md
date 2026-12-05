@@ -384,7 +384,7 @@ Then link it to checks and press **Test**.
 
 | `kind` | `config` |
 |---|---|
-| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`. Create the bot with @BotFather and add it to the chat |
+| `telegram` | `{"bot_token": "123:ABC…", "chat_id": "-100123…"}`, optionally `"message_thread_id": 42`. See [Telegram](#telegram) |
 | `slack` | `{"webhook_url": "https://hooks.slack.com/services/…"}` (incoming webhook) |
 | `discord` | `{"webhook_url": "https://discord.com/api/webhooks/…"}` |
 | `webhook` | `{"url": "https://example.com/hook"}`: receives a JSON POST |
@@ -413,6 +413,28 @@ link to the dashboard. Delivery works like this:
   another, so a burst does not trip its rate limit. Different channels are
   sent in parallel, and a channel that is down or slow does not hold up the
   others.
+
+### Telegram
+
+1. Create a bot with @BotFather (`/newbot`); it gives you the **bot token**.
+2. Add the bot to the group, or make it an admin of the channel. For a private
+   chat, send the bot a message first.
+3. Find the **chat id**: open `https://api.telegram.org/bot<token>/getUpdates`
+   after a message in that chat and read `chat.id` (groups and channels start with
+   `-100`). A public channel can also be given as `"@channel_name"`.
+4. **To post in one topic of a forum group**, add `"message_thread_id"`. It is
+   the number before the message number in a message link: in
+   `https://t.me/c/1234567890/42/100` the topic is `42`. Make one channel per topic
+   and link each check to the channel of its topic. Without it, messages go to the
+   General topic.
+
+Messages use Telegram's HTML formatting (the check name in bold, a link to the
+dashboard). A recovery (Up) arrives silently, without a notification sound; a Down
+and a test message ring as usual.
+
+The API never shows the bot token back: it answers `"bot_token": "123456:***"`
+(the bot's id, then the secret part hidden). To change other fields, send the
+config back with that value, or without `bot_token`: the stored token is kept.
 
 ### Webhook targets
 
