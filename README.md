@@ -6,6 +6,8 @@
 
 [Tiếng Việt](README.vi.md)
 
+<p align="center"><img src="docs/assets/dashboard.gif" width="800" alt="The ferroping dashboard: the check list, a failed check with its job output, the tag filter, and a Telegram channel"></p>
+
 ferroping is a **heartbeat monitor** (also called a *dead man's switch*) for
 everything that runs on a schedule: cron jobs, backups, database dumps, ETL and
 data pipelines, queue workers, scheduled CI jobs, Kubernetes CronJobs, systemd
