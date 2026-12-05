@@ -4,6 +4,12 @@
 
 # Where to accept connections: "host:port" or "unix:/path/to.sock".
 listen = "127.0.0.1:8000"
+# A unix socket instead, for a proxy on this host (faster than TCP, no open port):
+# listen = "unix:/run/ferroping/ferroping.sock"
+# Permission bits of the socket, in octal. Needed when the proxy runs as another
+# user in ferroping's group (nginx with the systemd unit in this folder). Anyone
+# who can connect is trusted to set X-Forwarded-For, so never use 666 or 777.
+# unix_socket_mode = "660"
 # Public URL people and cron jobs use; ping URLs are built from it. It must also
 # match the address you open the dashboard at: forms from another origin get a 403.
 base_url = "https://ping.example.com"
@@ -16,7 +22,8 @@ data_dir = "/var/lib/ferroping"
 # Base64, at least 64 bytes. If unset, a key is created in data_dir/secret.key.
 # secret_key = ""
 
-# Behind a reverse proxy: which proxies may set X-Forwarded-For.
+# Behind a reverse proxy: which proxies may set X-Forwarded-For. Over a unix
+# socket the proxy is trusted as is; list only proxies in front of it (a CDN).
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
 
 # --- Standalone HTTPS (pick one, or neither when behind a proxy) ---
