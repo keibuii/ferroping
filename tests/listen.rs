@@ -65,7 +65,11 @@ async fn unix_socket_serves_ping() {
     // A socket file left behind by a previous run must be replaced.
     drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
     assert!(path.exists());
-    let (_d, _stop, key) = start(ListenMode::Unix(path.clone()), None).await;
+    let mode = ListenMode::Unix {
+        path: path.clone(),
+        mode: None,
+    };
+    let (_d, _stop, key) = start(mode, None).await;
     let mut s = tokio::net::UnixStream::connect(&path).await.unwrap();
     s.write_all(
         format!("GET /ping/{key} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
@@ -80,6 +84,25 @@ async fn unix_socket_serves_ping() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn unix_socket_gets_the_configured_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    for want in [0o660, 0o600, 0o666] {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let path = sock_dir.path().join("f.sock");
+        let mode = ListenMode::Unix {
+            path: path.clone(),
+            mode: Some(want),
+        };
+        let (_d, _stop, _key) = start(mode, None).await;
+        let got = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(got, want, "mode {got:o}, want {want:o}");
+        // Still serves: the mode change did not break the listener.
+        tokio::net::UnixStream::connect(&path).await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn unix_socket_refuses_to_delete_regular_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("important.txt");
@@ -87,7 +110,10 @@ async fn unix_socket_refuses_to_delete_regular_file() {
     let router = axum::Router::new();
     let err = serve(
         router,
-        ListenMode::Unix(path.clone()),
+        ListenMode::Unix {
+            path: path.clone(),
+            mode: Some(0o660),
+        },
         None,
         100,
         async {},
@@ -110,8 +136,17 @@ fn listen_mode_from_config() {
     ));
     cfg.listen = "unix:/run/f.sock".into();
     assert!(
-        matches!(ListenMode::from_config(&cfg).unwrap(), ListenMode::Unix(p) if p == std::path::Path::new("/run/f.sock"))
+        matches!(ListenMode::from_config(&cfg).unwrap(), ListenMode::Unix { path, mode: None } if path == std::path::Path::new("/run/f.sock"))
     );
+    cfg.unix_socket_mode = Some("660".into());
+    assert!(matches!(
+        ListenMode::from_config(&cfg).unwrap(),
+        ListenMode::Unix {
+            mode: Some(0o660),
+            ..
+        }
+    ));
+    cfg.unix_socket_mode = None;
     cfg.listen = "nonsense".into();
     assert!(ListenMode::from_config(&cfg).is_err());
     cfg.listen = "0.0.0.0:443".into();

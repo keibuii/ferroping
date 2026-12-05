@@ -186,6 +186,7 @@ variables.
 | Variable | Default | Meaning |
 |---|---|---|
 | `FERROPING_LISTEN` | `127.0.0.1:8000` | `host:port`, or `unix:/path/to.sock` |
+| `FERROPING_UNIX_SOCKET_MODE` | unset | Permission bits of the unix socket file, in octal (`660`); unset leaves what the umask gives. Only with a `unix:` listen address |
 | `FERROPING_DATA_DIR` | `./data` (`/data` in Docker) | Database, secret key and ACME certificates. Set to mode 0700 at startup, so use a dedicated directory |
 | `FERROPING_BASE_URL` | `http://127.0.0.1:8000` | Public URL, used in ping URLs and alert links. Must match the address you open in the browser: dashboard forms (login included) are refused with `403` when their origin differs |
 | `FERROPING_ADMIN_PASSWORD` | unset | Dashboard password. Unset means the dashboard login is disabled |
@@ -225,6 +226,13 @@ Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
 - **Automatic TLS** uses the TLS-ALPN-01 challenge, so Let's Encrypt must reach
   ferroping on port 443. Certificates are cached in `<data_dir>/acme`.
+- **A Unix socket** is created by ferroping's user, and a proxy needs write
+  permission on it to connect. A proxy running as root (Caddy in its official
+  image) connects with the default mode. A proxy running as another user (nginx as
+  `www-data`) needs a shared group and `FERROPING_UNIX_SOCKET_MODE=660`, with the
+  socket's directory owned by that group (e.g. systemd `RuntimeDirectory=` with
+  `Group=`). Over a socket the proxy is always trusted for `X-Forwarded-For`, so
+  it must set that header itself (Caddy and nginx's `proxy_set_header` do).
 - **Ports below 1024** need the `CAP_NET_BIND_SERVICE` capability when not
   running as root. The systemd unit in `examples/` sets it. In Docker, map
   `443:8443` as `examples/docker-compose.yml` does.

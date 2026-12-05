@@ -45,6 +45,11 @@ impl From<figment::Error> for ConfigError {
 pub struct Config {
     /// `host:port` or `unix:/path/to.sock`.
     pub listen: String,
+    /// Permission bits for the unix socket file, in octal (`"660"`), set right
+    /// after it is created. Unset: whatever the process umask gives. Only valid
+    /// with a `unix:` listener. Read it through [`Config::socket_mode`].
+    #[serde(default, deserialize_with = "octal_text")]
+    pub unix_socket_mode: Option<String>,
     pub data_dir: PathBuf,
     /// Public URL used to build ping URLs and links (never derived from `listen`).
     pub base_url: String,
@@ -89,6 +94,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             listen: "127.0.0.1:8000".into(),
+            unix_socket_mode: None,
             data_dir: PathBuf::from("./data"),
             base_url: "http://127.0.0.1:8000".into(),
             admin_password: None,
@@ -147,7 +153,25 @@ impl Config {
         Ok(c)
     }
 
+    /// The unix socket's permission bits, if `unix_socket_mode` is set.
+    /// `validate` has already checked that it parses.
+    pub fn socket_mode(&self) -> Option<u32> {
+        self.unix_socket_mode.as_deref().and_then(parse_octal_mode)
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(mode) = &self.unix_socket_mode {
+            if parse_octal_mode(mode).is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "unix_socket_mode must be octal permission bits such as 660, got {mode:?}"
+                )));
+            }
+            if !self.listen.starts_with("unix:") {
+                return Err(ConfigError::Invalid(
+                    "unix_socket_mode needs a unix: listen address".into(),
+                ));
+            }
+        }
         if self.writer_queue_capacity == 0 || self.writer_batch_max == 0 {
             return Err(ConfigError::Invalid(
                 "writer_queue_capacity and writer_batch_max must be > 0".into(),
@@ -323,6 +347,7 @@ impl fmt::Debug for Config {
         // someone decides whether it is a secret (redact) or safe to print.
         let Config {
             listen,
+            unix_socket_mode,
             data_dir,
             base_url,
             admin_password,
@@ -352,6 +377,7 @@ impl fmt::Debug for Config {
         } = self;
         f.debug_struct("Config")
             .field("listen", listen)
+            .field("unix_socket_mode", unix_socket_mode)
             .field("data_dir", data_dir)
             .field("base_url", base_url)
             .field("admin_password", &redact(admin_password))
@@ -380,6 +406,35 @@ impl fmt::Debug for Config {
             .field("allow_private_targets", allow_private_targets)
             .finish()
     }
+}
+
+/// Parse permission bits written in octal: `660`, `0660` or `0o660`, at most `777`.
+fn parse_octal_mode(s: &str) -> Option<u32> {
+    let digits = s.strip_prefix("0o").unwrap_or(s);
+    if digits.is_empty() || digits.len() > 4 {
+        return None;
+    }
+    u32::from_str_radix(digits, 8).ok().filter(|m| *m <= 0o777)
+}
+
+/// Keep an octal mode as text. An env var such as `FERROPING_UNIX_SOCKET_MODE=0660`
+/// reaches serde as the integer 660 (figment parses numbers), and TOML may hold
+/// `unix_socket_mode = 660`; both mean the digits `660`, so an integer is turned
+/// back into its decimal digits and then read as octal by `parse_octal_mode`.
+fn octal_text<'de, D>(d: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Text(String),
+        Number(u64),
+    }
+    Ok(Option::<Raw>::deserialize(d)?.map(|r| match r {
+        Raw::Text(s) => s,
+        Raw::Number(n) => n.to_string(),
+    }))
 }
 
 /// Accept either a real list (TOML array) or a comma-separated string (env var).
@@ -447,6 +502,52 @@ mod tests {
             assert!(c.target_policy().allow_private);
             Ok(())
         });
+    }
+
+    #[test]
+    fn unix_socket_mode_from_env_and_toml() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("FERROPING_LISTEN", "unix:/run/f.sock");
+            // A leading zero still reads as octal, though figment hands it over as 660.
+            jail.set_env("FERROPING_UNIX_SOCKET_MODE", "0660");
+            assert_eq!(Config::load(None).unwrap().socket_mode(), Some(0o660));
+            jail.set_env("FERROPING_UNIX_SOCKET_MODE", "0o600");
+            assert_eq!(Config::load(None).unwrap().socket_mode(), Some(0o600));
+            Ok(())
+        });
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "f.toml",
+                "listen = \"unix:/run/f.sock\"\nunix_socket_mode = 666\n",
+            )?;
+            let c = Config::load(Some(Path::new("f.toml"))).unwrap();
+            assert_eq!(c.socket_mode(), Some(0o666));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn unix_socket_mode_is_checked() {
+        let unix = |mode: &str| {
+            let mut c = Config {
+                listen: "unix:/run/f.sock".into(),
+                ..Config::default()
+            };
+            c.unix_socket_mode = Some(mode.into());
+            c.validate()
+        };
+        assert!(unix("660").is_ok());
+        assert!(unix("0777").is_ok());
+        for bad in ["", "8", "1777", "0o", "rw-rw----", "-1"] {
+            assert!(unix(bad).is_err(), "{bad:?} must be refused");
+        }
+        let tcp = Config {
+            unix_socket_mode: Some("660".into()),
+            ..Config::default()
+        };
+        let err = tcp.validate().unwrap_err().to_string();
+        assert!(err.contains("unix:"), "{err}");
+        assert_eq!(Config::default().socket_mode(), None);
     }
 
     #[test]

@@ -49,7 +49,12 @@ use crate::common::config::Config;
 #[derive(Debug, Clone)]
 pub enum ListenMode {
     Tcp(SocketAddr),
-    Unix(PathBuf),
+    /// `mode`: permission bits set on the socket file right after it is
+    /// created (`unix_socket_mode`); `None` leaves what the umask gave.
+    Unix {
+        path: PathBuf,
+        mode: Option<u32>,
+    },
     TlsFiles {
         addr: SocketAddr,
         cert: PathBuf,
@@ -71,7 +76,10 @@ impl ListenMode {
             if cfg.tls_cert.is_some() || !cfg.acme_domains.is_empty() {
                 bail!("TLS settings cannot be combined with a unix socket listener");
             }
-            return Ok(ListenMode::Unix(PathBuf::from(path)));
+            return Ok(ListenMode::Unix {
+                path: PathBuf::from(path),
+                mode: cfg.socket_mode(),
+            });
         }
         let addr: SocketAddr = cfg
             .listen
@@ -193,8 +201,8 @@ pub async fn serve(
         ListenMode::Tcp(addr) => {
             serve_tcp(router, addr, stop_rx, max_connections, on_listening).await
         }
-        ListenMode::Unix(path) => {
-            serve_unix(router, path, stop_rx, max_connections, on_listening).await
+        ListenMode::Unix { path, mode } => {
+            serve_unix(router, path, mode, stop_rx, max_connections, on_listening).await
         }
         #[cfg(feature = "tls")]
         ListenMode::TlsFiles { addr, cert, key } => {
@@ -403,11 +411,12 @@ async fn serve_tcp(
 async fn serve_unix(
     router: Router,
     path: PathBuf,
+    mode: Option<u32>,
     stop: tokio::sync::watch::Receiver<bool>,
     max_connections: usize,
     on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     // A socket file left by a previous run blocks `bind`; remove it, but never
     // delete anything that is not a socket.
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
@@ -422,10 +431,19 @@ async fn serve_unix(
     }
     let listener = tokio::net::UnixListener::bind(&path)
         .with_context(|| format!("binding {}", path.display()))?;
+    // Connecting to a unix socket needs write permission on its file. A proxy
+    // running as another user (nginx as www-data, say) can only connect if the
+    // operator opens the mode up, e.g. 660 plus a shared group. Set before
+    // `on_listening`, so nothing is told the socket is ready before it is.
+    if let Some(mode) = mode {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("setting mode {mode:o} on {}", path.display()))?;
+    }
     tracing::info!(path = %path.display(), "listening (unix socket)");
     on_listening();
-    // No peer address over a unix socket: the proxy's X-Forwarded-For is the
-    // only source, so `trusted_proxies` should include the proxy.
+    // No peer address over a unix socket: the proxy on the other end is
+    // trusted as is (`client_ip`), so its X-Forwarded-For is the only source.
+    // `trusted_proxies` matters only for further proxies in front of it.
     let served = serve_listener(listener, router, stop, max_connections, |io, _| async {
         Some((io, false))
     })
@@ -438,6 +456,7 @@ async fn serve_unix(
 async fn serve_unix(
     _router: Router,
     _path: PathBuf,
+    _mode: Option<u32>,
     _stop: tokio::sync::watch::Receiver<bool>,
     _max_connections: usize,
     _on_listening: impl FnOnce(),
