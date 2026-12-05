@@ -331,6 +331,7 @@ pub async fn build_with(
             clock: state.clock.clone(),
             pauses: Default::default(),
             target_policy: state.cfg.target_policy(),
+            tz: state.cfg.notify_tz(),
         },
         state.outbox_wake.clone(),
         state.clock.clone(),

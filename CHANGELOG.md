@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Alerts show what the failing job sent.** When a `fail` or non-zero exit-code
+  ping takes a check down, its alert includes the end of that ping's body (at most
+  500 characters): a `<pre>` block on Telegram, an "Output:" section on Slack and
+  Discord, and a new `detail` field in webhook JSON (`null` otherwise; adding a field
+  keeps webhook version 1). It is stored with the status change (migration `0003`,
+  instant: it only adds a column), so it survives the ping being trimmed.
+- **`notify_timezone`** (`FERROPING_NOTIFY_TIMEZONE`, default `UTC`): the IANA time
+  zone for the times in alert messages, e.g. `Asia/Ho_Chi_Minh` shows
+  `2026-12-06 01:04:30 +07`. Webhook JSON keeps its UTC fields.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added

@@ -245,6 +245,7 @@ bằng dấu phẩy.
 | `FERROPING_METRICS_TOKEN` | chưa đặt | Khi đặt, `/metrics` yêu cầu `Authorization: Bearer <token>`. Không được để trống |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` hoặc `json` |
 | `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Cho phép gửi thông báo tới địa chỉ nội bộ (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). Xem [Đích gửi webhook](#đích-gửi-webhook) |
+| `FERROPING_NOTIFY_TIMEZONE` | `UTC` | Múi giờ IANA cho thời gian trong tin cảnh báo (`Asia/Ho_Chi_Minh`, `Europe/Berlin`). JSON của webhook luôn dùng UTC |
 
 Mức chi tiết của log đặt bằng `RUST_LOG` (ví dụ `RUST_LOG=ferroping=debug`).
 
@@ -401,7 +402,11 @@ với `kind` và `config` theo bảng dưới. Sau đó gắn kênh vào các ch
 | `webhook` | `{"url": "https://example.com/hook"}`: nhận một POST JSON |
 
 Mỗi cảnh báo gồm tên check, trạng thái mới, thời điểm ping cuối và link tới
-dashboard. Cách gửi cảnh báo:
+dashboard. Khi một ping `fail` hoặc exit code khác 0 làm check chuyển sang down, cảnh
+báo còn hiện nội dung tác vụ đã gửi: phần cuối của body ping, tối đa 500 ký tự (hãy
+gửi vài dòng cuối của tác vụ, ví dụ `tail -n 20 job.log | curl --data-binary @- …/fail`).
+Thời gian hiển thị theo `notify_timezone` (`FERROPING_NOTIFY_TIMEZONE`, mặc định UTC).
+Cách gửi cảnh báo:
 
 - **Ít nhất một lần.** Cảnh báo chỉ được đánh dấu đã gửi sau khi endpoint nhận
   nó. Nếu ferroping dừng (hoặc request hết thời gian chờ) sau khi endpoint đã
@@ -491,6 +496,7 @@ Kênh `webhook` nhận JSON dưới đây (`event` là `"test"` khi bấm nút *
   "at": "2026-12-02T03:40:00Z",
   "last_ping_at": "2026-12-01T03:02:11Z",
   "reason": "deadline missed",
+  "detail": null,
   "url": "https://ping.example.com/checks/…",
   "text": "…"
 }

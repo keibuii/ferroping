@@ -99,9 +99,12 @@ pub struct BatchStats {
     pub elapsed: Duration,
 }
 
+/// Insert a flip and queue its notifications. `detail` is the end of the
+/// failing ping's body, kept for the alert (`notify::excerpt`).
 async fn insert_flip(
     tx: &mut sqlx::SqliteConnection,
     flip: &Flip,
+    detail: Option<&str>,
     stats: &mut BatchStats,
 ) -> Result<(), sqlx::Error> {
     let check_id = flip.check_id.to_string();
@@ -110,13 +113,14 @@ async fn insert_flip(
     let at = ts(flip.at);
     // `WHERE EXISTS`: the check may have been deleted while this event waited.
     let res = sqlx::query!(
-        r#"INSERT INTO flips (check_id, from_status, to_status, at, reason)
-           SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM checks WHERE id = ?)"#,
+        r#"INSERT INTO flips (check_id, from_status, to_status, at, reason, detail)
+           SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM checks WHERE id = ?)"#,
         check_id,
         from,
         to,
         at,
         flip.reason,
+        detail,
         check_id
     )
     .execute(&mut *tx)
@@ -291,14 +295,21 @@ async fn write_batch_on(
                 if let Some(f) = flip {
                     stats.pings += insert_pings(&mut tx, &pending).await? as usize;
                     pending.clear();
-                    insert_flip(&mut tx, f, &mut stats).await?;
+                    // A ping that takes a check down is a `fail` or a
+                    // non-zero exit code: keep what the job said.
+                    let detail = if f.to == crate::domain::model::Status::Down {
+                        crate::notify::excerpt(&record.body)
+                    } else {
+                        None
+                    };
+                    insert_flip(&mut tx, f, detail.as_deref(), &mut stats).await?;
                 }
                 latest.insert(snapshot.check_id, snapshot);
             }
             WriteEvent::Flip { flip, snapshot } => {
                 stats.pings += insert_pings(&mut tx, &pending).await? as usize;
                 pending.clear();
-                insert_flip(&mut tx, flip, &mut stats).await?;
+                insert_flip(&mut tx, flip, None, &mut stats).await?;
                 latest.insert(snapshot.check_id, snapshot);
             }
         }

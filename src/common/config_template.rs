@@ -51,8 +51,10 @@ pub fn default_toml() -> String {
         max_connections,
         metrics_enabled,
         allow_private_targets,
+        notify_timezone,
         ..
     } = d;
+    let notify_timezone = quoted(&notify_timezone);
     let queue_mib = writer_queue_bytes / (1024 * 1024);
 
     format!(
@@ -175,6 +177,9 @@ log_format = {log_format}
 # 192.168/16, 100.64/10, fc00::/7, fe80::/10). Cloud metadata, 0.0.0.0,
 # multicast and broadcast stay blocked either way.
 allow_private_targets = {allow_private_targets}
+# Time zone for the times in alert messages (an IANA name such as
+# "Asia/Ho_Chi_Minh"). Webhook JSON always carries UTC.
+notify_timezone = {notify_timezone}
 "#
     )
 }

@@ -257,6 +257,7 @@ variables.
 | `FERROPING_METRICS_TOKEN` | unset | When set, `/metrics` requires `Authorization: Bearer <token>`. Must not be empty |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` or `json` |
 | `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Let notifications go to private addresses (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). See [Webhook targets](#webhook-targets) |
+| `FERROPING_NOTIFY_TIMEZONE` | `UTC` | IANA time zone for the times in alert messages (`Asia/Ho_Chi_Minh`, `Europe/Berlin`). Webhook JSON always carries UTC |
 
 Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 
@@ -414,7 +415,11 @@ Then link it to checks and press **Test**.
 | `webhook` | `{"url": "https://example.com/hook"}`: receives a JSON POST |
 
 Each alert includes the check name, its new status, the last ping time, and a
-link to the dashboard. Delivery works like this:
+link to the dashboard. When a `fail` or non-zero exit-code ping takes a check down,
+the alert also shows what the job sent: the end of the ping body, at most 500
+characters (send your job's last lines, e.g. `tail -n 20 job.log | curl --data-binary @- …/fail`).
+Times are shown in `notify_timezone` (`FERROPING_NOTIFY_TIMEZONE`, default UTC). Delivery
+works like this:
 
 - **At least once.** An alert is marked sent only after the endpoint accepted
   it. If ferroping stops (or the request times out) after the endpoint got it
@@ -506,6 +511,7 @@ button):
   "at": "2026-12-02T03:40:00Z",
   "last_ping_at": "2026-12-01T03:02:11Z",
   "reason": "deadline missed",
+  "detail": null,
   "url": "https://ping.example.com/checks/…",
   "text": "…"
 }

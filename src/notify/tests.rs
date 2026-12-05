@@ -25,6 +25,8 @@ fn down() -> Notification {
         reason: "deadline missed".into(),
         url: Some("https://ping.example.com/checks/00000000-0000-0000-0000-000000000000".into()),
         is_test: false,
+        detail: None,
+        tz: chrono_tz::UTC,
     }
 }
 
@@ -54,6 +56,32 @@ fn text_mentions_name_status_reason_and_link() {
     up.status = Status::Up;
     up.previous = Status::Down;
     assert!(up.text().contains("UP"));
+}
+
+#[test]
+fn excerpt_keeps_the_end_of_the_body() {
+    assert_eq!(excerpt("  \n "), None);
+    assert_eq!(excerpt(" disk full \n").as_deref(), Some("disk full"));
+    let long = format!("{}END", "é".repeat(1000));
+    let e = excerpt(&long).unwrap();
+    assert!(e.starts_with('…') && e.ends_with("END"));
+    assert_eq!(e.chars().count(), DETAIL_CHARS + 1);
+}
+
+#[test]
+fn messages_show_times_in_the_configured_zone_and_the_detail() {
+    let mut n = down();
+    n.tz = chrono_tz::Asia::Ho_Chi_Minh;
+    n.detail = Some("<b>disk</b> full".into());
+    // t0 is 12:00 UTC, the last ping an hour earlier: 18:00 in UTC+7.
+    let t = n.text();
+    assert!(t.contains("Last ping: 2026-12-02 18:00:00 +07."), "{t}");
+    assert!(t.contains("Output:\n<b>disk</b> full"), "{t}");
+    let h = n.telegram_html();
+    assert!(h.contains("Last ping: 2026-12-02 18:00:00 +07"), "{h}");
+    assert!(h.contains("<pre>&lt;b&gt;disk&lt;/b&gt; full</pre>"), "{h}");
+    // The default stays UTC.
+    assert!(down().text().contains("2026-12-02 11:00:00 UTC"));
 }
 
 #[tokio::test]
@@ -420,6 +448,7 @@ fn ctx_at(pool: db::SqlitePool, clock_now: DateTime<Utc>) -> dispatcher::Dispatc
         clock: std::sync::Arc::new(FixedClock(clock_now)),
         pauses: Default::default(),
         target_policy: ALLOW_PRIVATE,
+        tz: chrono_tz::UTC,
     }
 }
 

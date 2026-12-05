@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT o.id AS \"id!\", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason,\n                  c.name AS check_name, c.last_ping_at,\n                  ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at\n           FROM outbox o INDEXED BY outbox_channel_due\n           JOIN flips f ON f.id = o.flip_id\n           JOIN checks c ON c.id = f.check_id\n           JOIN channels ch ON ch.id = o.channel_id\n           WHERE o.channel_id = ? AND o.state = 'pending' AND o.next_attempt_at <= ?\n             AND NOT EXISTS (\n               SELECT 1 FROM flips older_f\n               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id\n               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id\n                 AND older.state = 'pending' AND older.id < o.id)\n           ORDER BY o.next_attempt_at, o.id\n           LIMIT ?",
+  "query": "SELECT o.id AS \"id!\", o.attempts, f.check_id, f.from_status, f.to_status, f.at, f.reason, f.detail,\n                  c.name AS check_name, c.last_ping_at,\n                  ch.id AS channel_id, ch.name AS channel_name, ch.kind, ch.config, ch.created_at AS channel_created_at\n           FROM outbox o INDEXED BY outbox_channel_due\n           JOIN flips f ON f.id = o.flip_id\n           JOIN checks c ON c.id = f.check_id\n           JOIN channels ch ON ch.id = o.channel_id\n           WHERE o.channel_id = ? AND o.state = 'pending' AND o.next_attempt_at <= ?\n             AND NOT EXISTS (\n               SELECT 1 FROM flips older_f\n               CROSS JOIN outbox older INDEXED BY outbox_flip ON older.flip_id = older_f.id\n               WHERE older_f.check_id = f.check_id AND older.channel_id = o.channel_id\n                 AND older.state = 'pending' AND older.id < o.id)\n           ORDER BY o.next_attempt_at, o.id\n           LIMIT ?",
   "describe": {
     "columns": [
       {
@@ -81,8 +81,19 @@
         }
       },
       {
-        "name": "check_name",
+        "name": "detail",
         "ordinal": 7,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "flips",
+            "name": "detail"
+          }
+        }
+      },
+      {
+        "name": "check_name",
+        "ordinal": 8,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -93,7 +104,7 @@
       },
       {
         "name": "last_ping_at",
-        "ordinal": 8,
+        "ordinal": 9,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -104,7 +115,7 @@
       },
       {
         "name": "channel_id",
-        "ordinal": 9,
+        "ordinal": 10,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -115,7 +126,7 @@
       },
       {
         "name": "channel_name",
-        "ordinal": 10,
+        "ordinal": 11,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -126,7 +137,7 @@
       },
       {
         "name": "kind",
-        "ordinal": 11,
+        "ordinal": 12,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -137,7 +148,7 @@
       },
       {
         "name": "config",
-        "ordinal": 12,
+        "ordinal": 13,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -148,7 +159,7 @@
       },
       {
         "name": "channel_created_at",
-        "ordinal": 13,
+        "ordinal": 14,
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -169,6 +180,7 @@
       false,
       false,
       false,
+      true,
       false,
       true,
       false,
@@ -178,5 +190,5 @@
       false
     ]
   },
-  "hash": "00d5b4e19ea6442c1d2d824d84b8114084bac9d672236be22b23eeaabb40bfa7"
+  "hash": "3eb0544e22efe445486853d7b7f9c8f0ae629d5304734a956e215be68e69d1a0"
 }
