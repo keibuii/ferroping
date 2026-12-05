@@ -2,18 +2,41 @@
 
 # ferroping
 
-**Công cụ giám sát heartbeat nhẹ, chịu tải cao, viết bằng Rust**
+**Giám sát cron job tự host: lựa chọn thay thế Healthchecks.io nhẹ và nhanh, viết bằng Rust**
 
 [English](README.md)
 
-Cron job, tác vụ backup hay worker của bạn gửi ping tới ferroping mỗi khi chạy.
-Nếu ping không đến đúng hạn, hoặc tác vụ báo lỗi, ferroping cảnh báo cho bạn qua
-Telegram, Slack, Discord hoặc webhook.
+ferroping là công cụ **giám sát heartbeat** (còn gọi là *dead man's switch*) cho
+mọi thứ chạy theo lịch: cron job, backup, dump cơ sở dữ liệu, pipeline ETL và xử
+lý dữ liệu, worker hàng đợi, CI chạy định kỳ, Kubernetes CronJob, systemd timer.
 
-URL ping tương thích với [Healthchecks.io](https://healthchecks.io), nên các
-script hiện có vẫn chạy được. ferroping chỉ là một file chạy duy nhất, kèm sẵn
-cơ sở dữ liệu SQLite, và được thiết kế để xử lý hàng chục nghìn ping mỗi giây
-trên một CPU.
+Mỗi tác vụ gửi một request HTTP ("ping") tới ferroping khi chạy. Nếu ping không
+đến đúng hạn, hoặc tác vụ báo lỗi, ferroping cảnh báo cho bạn qua Telegram,
+Slack, Discord hoặc webhook. Công cụ giám sát uptime chỉ phát hiện dịch vụ bị
+sập; ferroping phát hiện tác vụ **âm thầm ngừng chạy**.
+
+```sh
+# cuối một cron job: ping khi thành công, báo lỗi nếu thất bại
+0 3 * * * backup.sh && curl -fsS -m 10 https://ferroping.example.com/ping/<key> \
+                    || curl -fsS -m 10 https://ferroping.example.com/ping/<key>/fail
+```
+
+### Vì sao chọn ferroping
+
+- **Dùng thay ngay cho URL ping của Healthchecks.io.** `/ping/<uuid>`, `/start`,
+  `/fail`, `/<exit-code>` và `/log` hoạt động như Healthchecks: chuyển check sang
+  với UUID cũ và chỉ cần đổi host trong script
+  ([cách làm](#chuyển-từ-healthchecks-sang)).
+- **Một file chạy nhỏ, không cần dựng thêm gì.** Một binary tĩnh (hoặc image
+  container 18,6 MB) kèm sẵn SQLite: không Postgres, không Redis, không runtime
+  Python. Khoảng 15 MB RAM với 10 000 check.
+- **Nhanh trên máy chủ nhỏ.** 20 000 đến 31 000 ping được lưu mỗi giây trên một
+  CPU qua HTTP thường, khoảng 14 600 với TLS ([số đo](#hiệu-năng)).
+- **Không báo động nhầm sau khi chính nó gián đoạn.** Sau khi khởi động lại hoặc
+  quá tải, ferroping chờ thêm một khoảng grace rồi mới báo check down, nên bạn
+  không bị dội cảnh báo vì những ping nó lỡ mất.
+- **Không mất cảnh báo.** Cảnh báo đi qua một outbox bền vững và được gửi lại
+  với backoff qua các lần khởi động lại và khi API chat chập chờn.
 
 ## Tính năng
 

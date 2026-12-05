@@ -30,6 +30,14 @@ All notable changes to this project are documented here. The format follows
 - **An invalid channel URL is no longer repeated in the error message**, since it
   may hold a secret.
 
+### Fixed
+
+- **Times no longer change after a restart.** The running process kept times
+  (`last_ping_at`, `next_deadline`, `created_at`, ...) to the microsecond, but the
+  database stores milliseconds, so the API showed `...26.717477Z` before a restart and
+  `...26.717Z` after it. Every time is now cut to whole milliseconds when it is read
+  from the clock, so the API shows the same value before and after.
+
 ## [0.2.0] - 2026-12-05
 
 ### Changed

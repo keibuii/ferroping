@@ -2,18 +2,42 @@
 
 # ferroping
 
-**Lightweight, high-throughput heartbeat monitor written in Rust**
+**Self-hosted cron job monitoring: a fast, lightweight Healthchecks.io alternative written in Rust**
 
 [Tiếng Việt](README.vi.md)
 
-Your cron jobs, backups and workers ping ferroping when they run. If a ping
-doesn't arrive on time, or a job reports a failure, ferroping alerts you on
-Telegram, Slack, Discord or a webhook.
+ferroping is a **heartbeat monitor** (also called a *dead man's switch*) for
+everything that runs on a schedule: cron jobs, backups, database dumps, ETL and
+data pipelines, queue workers, scheduled CI jobs, Kubernetes CronJobs, systemd
+timers.
 
-The ping URLs are compatible with [Healthchecks.io](https://healthchecks.io), so
-existing scripts keep working. ferroping is a single static binary with an
-embedded SQLite database, built to handle tens of thousands of pings per second
-on one CPU.
+Each job sends an HTTP request ("ping") to ferroping when it runs. When a ping
+doesn't arrive on time, or a job reports a failure, ferroping alerts you on
+Telegram, Slack, Discord or a webhook. Uptime monitors only notice a service that
+is down; ferroping notices the job that **silently stopped running**.
+
+```sh
+# at the end of a cron job: ping on success, report the failure otherwise
+0 3 * * * backup.sh && curl -fsS -m 10 https://ferroping.example.com/ping/<key> \
+                    || curl -fsS -m 10 https://ferroping.example.com/ping/<key>/fail
+```
+
+### Why ferroping
+
+- **Drop-in for Healthchecks.io ping URLs.** `/ping/<uuid>`, `/start`, `/fail`,
+  `/<exit-code>` and `/log` work as in Healthchecks: move a check over with its old
+  UUID and change only the host in your scripts
+  ([how](#migrating-from-healthchecks)).
+- **One small binary, nothing else to run.** A single static binary (or an 18.6 MB
+  container image) with an embedded SQLite database: no Postgres, no Redis, no
+  Python runtime. About 15 MB of RAM with 10 000 checks.
+- **Fast on a small server.** 20 000 to 31 000 saved pings per second on one CPU
+  over plain HTTP, about 14 600 with TLS ([measurements](#performance)).
+- **No false alarms after its own downtime.** After a restart or an overload,
+  ferroping waits one grace period before declaring checks down, so you don't get
+  an alert storm for pings it simply missed.
+- **Alerts are not lost.** They go through a durable outbox and are retried with
+  backoff across restarts and flaky chat APIs.
 
 ## Features
 
