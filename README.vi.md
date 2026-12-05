@@ -6,6 +6,8 @@
 
 [English](README.md)
 
+<p align="center"><img src="docs/assets/dashboard.gif" width="800" alt="Dashboard của ferroping: danh sách check, một check bị lỗi kèm nội dung tác vụ gửi, bộ lọc theo tag và một channel Telegram"></p>
+
 ferroping là công cụ **giám sát heartbeat** (còn gọi là *dead man's switch*) cho
 mọi thứ chạy theo lịch: cron job, backup, dump cơ sở dữ liệu, pipeline ETL và xử
 lý dữ liệu, worker hàng đợi, CI chạy định kỳ, Kubernetes CronJob, systemd timer.
