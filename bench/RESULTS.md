@@ -1648,3 +1648,88 @@ because plain runs before them.
 - **Behind Caddy nothing has changed.** Caddy on the same CPU is still the limit:
   ferroping uses ~42% of the core and nothing is rejected (2xx/s = req/s), so saved/s
   follows the requests Caddy forwards. Latency is Caddy's (p99 ~21.5 ms, as then).
+
+## 2026-12-05: Caddy over a Unix socket
+
+**Question.** How much does ferroping gain behind Caddy when Caddy reaches it over a
+Unix socket instead of TCP, with the same CPU layout?
+
+### Method
+
+- New scenario `caddy-unix` in `bench/run.sh` (not in the default list). ferroping
+  listens on `unix:/sock/ferroping.sock` in a second named volume (`SOCK_VOLUME`, default
+  `fpbench-sock`), mounted in both containers; Caddy has
+  `reverse_proxy unix//sock/ferroping.sock`. Everything else is the `caddy` scenario:
+  Caddy 2.11.9 with `tls internal`, both pinned to CPU 0, the load generator on CPU 1.
+- The volume's root is chowned to 65532 (the image's user) by a one-off container, so
+  ferroping can create the socket. ferroping creates it `srwxr-xr-x` (umask 022), owned by
+  65532; Caddy runs as root, so it can connect. A proxy that does not run as root or as
+  65532 could not (connecting needs write permission on the socket).
+- With no TCP port, the health wait and every `/metrics` read go through Caddy
+  (`MURL=https://fpb-caddy`). saved/s still comes from ferroping's own writer counter.
+- **Client IPs.** `client_ip` trusts a Unix-socket peer (it has no address) and takes the
+  rightmost `X-Forwarded-For` entry that is not in `trusted_proxies`. Caddy does not
+  trust incoming `X-Forwarded-For` by default and replaces it with the client's address,
+  so `caddy-unix` sets no `FERROPING_TRUSTED_PROXIES`. Checked: a ping sent through Caddy
+  with `X-Forwarded-For: 6.6.6.6` was stored with the sender's container address.
+- Image from `a1343b1` (ping storage 0002), 100 000 checks, `WARMUP=1`, concurrency 64,
+  30 s. Each invocation creates fresh checks and runs both scenarios on the same volume;
+  the order alternates (caddy first in invocations 1, 3, 5, caddy-unix first in 2, 4).
+- Overload (`RATE=0`): 5 invocations, so 5 runs each. Paced (`RATE=6000`, below the TCP
+  setup's ~7 900/s ceiling, so both keep up): 3 invocations.
+- CPU is the mean of streamed `docker stats` readings from 3 to 28 s of each run
+  (13 readings). p is an exact two-sided Mann-Whitney test. With 5 against 5 the
+  smallest possible p is 0.008; with 3 against 3 it is 0.10.
+
+### Overload (`RATE=0`)
+
+| | req/s | **saved/s** mean / median | p50 | p99 | p99.9 | ferroping CPU | Caddy CPU | ferroping RSS load | Caddy RSS |
+|---|---|---|---|---|---|---|---|---|---|
+| TCP | 7 902 | **7 862 / 7 864** | 7.07 ms | 21.5 ms | 24.9 ms | 42.0% | 56.8% | 107–117 MiB | 59 MiB |
+| Unix socket | 9 424 | **9 364 / 9 370** | 5.96 ms | 17.7 ms | 20.8 ms | 43.4% | 55.9% | 100–112 MiB | 59 MiB |
+| socket / TCP | 1.19 | **1.19** (p 0.008) | 0.84 | 0.82 | 0.83 | | | | |
+
+Ranges of saved/s: TCP 7 740–7 985, socket 9 301–9 403; every socket run beat every TCP
+run. 2xx/s = req/s in every run: nothing rejected, no 5xx, no connection errors, no
+write errors, no merge errors.
+
+| Invocation | TCP saved/s | socket saved/s | TCP p99 | socket p99 |
+|---|---|---|---|---|
+| 1 (TCP first) | 7 740 | 9 403 | 21.8 ms | 17.5 ms |
+| 2 (socket first) | 7 804 | 9 301 | 21.7 ms | 17.8 ms |
+| 3 (TCP first) | 7 985 | 9 370 | 21.5 ms | 17.6 ms |
+| 4 (socket first) | 7 864 | 9 362 | 21.4 ms | 17.9 ms |
+| 5 (TCP first) | 7 917 | 9 386 | 21.1 ms | 17.4 ms |
+
+### Paced (`RATE=6000`)
+
+| | saved/s | p50 | p99 | p99.9 | ferroping CPU | Caddy CPU | both |
+|---|---|---|---|---|---|---|---|
+| TCP | 5 999 | 5.17 ms | 18.4 ms | 22.5 ms | 31.4% | 49.0% | 80.5% |
+| Unix socket | 6 001 | 4.17 ms | 14.8 ms | 18.3 ms | 26.8% | 42.7% | 69.4% |
+| socket / TCP | 1.00 | 0.81 | 0.80 | 0.81 | 0.85 | 0.87 | 0.86 |
+
+All three runs of each kind kept up (5 992–6 002 saved/s). Every socket value of
+latency and CPU is below every TCP value (p 0.10, the smallest possible for 3 against 3).
+
+### What this shows
+
+- **The socket is worth ~19% more saved/s behind Caddy** (7 860 to 9 360/s), with the
+  same shape: Caddy and ferroping still share one core (~99% together) and Caddy still
+  takes the larger part, so the request rate is still what Caddy forwards.
+- **The gain is CPU per request.** At 6 000 req/s the pair uses 134 µs of CPU per
+  request over TCP and 116 µs over the socket (−14%): ferroping −15%, Caddy −13%. The
+  TCP path between the two containers (TCP stack and the Docker bridge, on both sides)
+  is what the socket skips; this run does not split that cost further. Under overload
+  this saving is what turns into the extra 19% of requests.
+- **Latency drops ~20%** at both rates (p99 21.5 to 17.7 ms under overload, 18.4 to
+  14.8 ms paced), because the shared core is less busy.
+- **Memory does not change** (Caddy 59 MiB either way; ferroping's RSS ranges overlap).
+- **Scope.** Both containers on one Docker host and one core. Caddy's TCP upstream here
+  crosses a Docker bridge (veth), which is dearer than plain host loopback, so on a
+  host without Docker the TCP gap is probably smaller. The socket does not reach
+  direct TLS (14 600 saved/s): Caddy's own work is still the limit.
+- **Practical.** Behind a proxy on the same host, prefer `FERROPING_LISTEN=unix:…`. The
+  socket is created `0755`, so the proxy must run as root or as ferroping's user
+  (nothing in ferroping sets a socket mode or group today); `trusted_proxies` is not needed for a socket peer, but
+  the proxy must set `X-Forwarded-For` itself (Caddy does by default).
