@@ -70,8 +70,13 @@ pub struct Config {
     pub pings_kept_per_check: u32,
     pub flips_kept_per_check: u32,
     pub retention_interval_secs: u64,
-    /// SQLite page cache per connection, in MiB. Bigger = faster writes with many checks.
+    /// SQLite page cache of each shared pool connection (API, dashboard,
+    /// alerts, retention), in MiB.
     pub sqlite_cache_mb: u32,
+    /// SQLite page cache of the writer's own connection, in MiB. The writer
+    /// is the one that touches pages all over a full database (the ping merge),
+    /// so this is the cache that sets the write throughput with many checks.
+    pub writer_cache_mb: u32,
     #[serde(deserialize_with = "list_or_csv")]
     pub trusted_proxies: Vec<IpNet>,
     pub tls_cert: Option<PathBuf>,
@@ -110,6 +115,7 @@ impl Default for Config {
             flips_kept_per_check: 100,
             retention_interval_secs: 300,
             sqlite_cache_mb: crate::db::DEFAULT_CACHE_MB,
+            writer_cache_mb: crate::db::DEFAULT_WRITER_CACHE_MB,
             trusted_proxies: Vec::new(),
             tls_cert: None,
             tls_key: None,
@@ -189,6 +195,11 @@ impl Config {
         if self.sqlite_cache_mb > MAX_SQLITE_CACHE_MB {
             return Err(ConfigError::Invalid(format!(
                 "sqlite_cache_mb must be at most {MAX_SQLITE_CACHE_MB}"
+            )));
+        }
+        if self.writer_cache_mb > MAX_SQLITE_CACHE_MB {
+            return Err(ConfigError::Invalid(format!(
+                "writer_cache_mb must be at most {MAX_SQLITE_CACHE_MB}"
             )));
         }
         if !(1..=MAX_PINGS_KEPT).contains(&self.pings_kept_per_check) {
@@ -298,7 +309,7 @@ impl Config {
     }
 }
 
-/// Largest `sqlite_cache_mb` accepted (4 GiB per connection is already far
+/// Largest `sqlite_cache_mb` and `writer_cache_mb` accepted (4 GiB per connection is already far
 /// beyond the 1 CPU / 4 GB target).
 const MAX_SQLITE_CACHE_MB: u32 = 4096;
 /// Largest `pings_kept_per_check` accepted. The writer trims each check to
@@ -363,6 +374,7 @@ impl fmt::Debug for Config {
             flips_kept_per_check,
             retention_interval_secs,
             sqlite_cache_mb,
+            writer_cache_mb,
             trusted_proxies,
             tls_cert,
             tls_key,
@@ -393,6 +405,7 @@ impl fmt::Debug for Config {
             .field("flips_kept_per_check", flips_kept_per_check)
             .field("retention_interval_secs", retention_interval_secs)
             .field("sqlite_cache_mb", sqlite_cache_mb)
+            .field("writer_cache_mb", writer_cache_mb)
             .field("trusted_proxies", trusted_proxies)
             .field("tls_cert", tls_cert)
             .field("tls_key", tls_key)
@@ -742,6 +755,14 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("sqlite_cache_mb")
+        );
+        assert!(cfg(|c| c.writer_cache_mb = 4096).validate().is_ok());
+        let c = cfg(|c| c.writer_cache_mb = 4097);
+        assert!(
+            c.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("writer_cache_mb")
         );
     }
 

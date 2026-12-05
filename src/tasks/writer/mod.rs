@@ -85,6 +85,9 @@ pub struct WriterConfig {
     pub flush_interval: Duration,
     /// Pings kept per check (`pings_kept_per_check`): each merge trims to it.
     pub pings_kept: u32,
+    /// SQLite page cache of the writer's own connection, in MiB
+    /// (`writer_cache_mb`). See [`acquire_writer_conn`].
+    pub cache_mb: u32,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -391,18 +394,51 @@ async fn drained(drain: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Take a connection from the pool for the writer and give it its own page
+/// cache size.
+///
+/// Only the writer touches pages all over the file: each merge deletes and
+/// inserts the pings of thousands of checks in `pings_main`. With a full
+/// database (100 000 checks, 583 MB), a bigger cache on this one connection
+/// saved 30% more pings per second at 64 MiB and 50% more at 256 MiB than the
+/// pool's 16 MiB (bench/RESULTS.md, 2026-12-05). The pool's other
+/// connections only serve small reads, so they keep `sqlite_cache_mb`.
+///
+/// The pragma belongs to the connection, and the writer never hands its
+/// connection back to the pool (it closes it when it replaces or ends it), so
+/// the bigger cache never reaches a reader.
+async fn acquire_writer_conn(
+    pool: &SqlitePool,
+    cache_mb: u32,
+) -> Result<PoolConnection<Sqlite>, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    // Negative cache_size means KiB rather than pages. A number, not user
+    // text: `format!` cannot inject anything here.
+    let set = format!("PRAGMA cache_size = -{}", u64::from(cache_mb) * 1024);
+    if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(set))
+        .execute(&mut *conn)
+        .await
+    {
+        // Do not return a connection in an unknown state to the pool.
+        conn.close_on_drop();
+        return Err(e);
+    }
+    Ok(conn)
+}
+
 /// Check one connection out of the pool for the writer's whole life, retrying
 /// with backoff if the pool cannot give one (the database just opened, so this
 /// should succeed at once). Gives up, returning `None`, as soon as `drain` is
 /// set: then [`WriterDb`] tries once more when it actually has to write.
 async fn acquire_dedicated(
     pool: &SqlitePool,
+    cache_mb: u32,
     drain: &mut watch::Receiver<bool>,
 ) -> Option<PoolConnection<Sqlite>> {
     let mut pause = RETRY_MIN;
     loop {
         tokio::select! {
-            res = pool.acquire() => match res {
+            res = acquire_writer_conn(pool, cache_mb) => match res {
                 Ok(conn) => return Some(conn),
                 Err(e) => {
                     tracing::error!(error = %e, "writer cannot get a database connection; will retry");
@@ -444,6 +480,8 @@ struct WriterDb {
     clock: Arc<dyn Clock>,
     /// Pings kept per check, passed to every merge.
     keep: u32,
+    /// Page cache of every connection the writer takes, in MiB.
+    cache_mb: u32,
 }
 
 impl WriterDb {
@@ -463,7 +501,12 @@ impl WriterDb {
         let res = match self.conn.as_mut() {
             Some(conn) => write_batch_on(conn, buf).await,
             // Bounded, so a shutdown budget still means something.
-            None => match tokio::time::timeout(RETRY_MAX, self.pool.acquire()).await {
+            None => match tokio::time::timeout(
+                RETRY_MAX,
+                acquire_writer_conn(&self.pool, self.cache_mb),
+            )
+            .await
+            {
                 Ok(Ok(conn)) => write_batch_on(self.conn.insert(conn), buf).await,
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(sqlx::Error::PoolTimedOut),
@@ -564,7 +607,9 @@ impl WriterDb {
         // Without a connection (a broken one was dropped), get one the way a
         // batch does, and keep it: `merge_staged` runs on one connection.
         if self.conn.is_none() {
-            match tokio::time::timeout(RETRY_MAX, self.pool.acquire()).await {
+            match tokio::time::timeout(RETRY_MAX, acquire_writer_conn(&self.pool, self.cache_mb))
+                .await
+            {
                 Ok(Ok(conn)) => self.conn = Some(conn),
                 Ok(Err(e)) => return note_merge(&self.metrics, Err(e)),
                 Err(_) => return note_merge(&self.metrics, Err(sqlx::Error::PoolTimedOut)),
@@ -598,7 +643,7 @@ async fn run_writer(
     // Acquired here, inside whichever runtime runs the writer (its own thread
     // in production, the test runtime otherwise), and closed below before the
     // task ends, so shutdown can then close the pool without waiting for it.
-    let conn = acquire_dedicated(&pool, &mut drain).await;
+    let conn = acquire_dedicated(&pool, cfg.cache_mb, &mut drain).await;
     let mut db = WriterDb {
         pool,
         conn,
@@ -608,6 +653,7 @@ async fn run_writer(
         metrics: metrics.clone(),
         clock,
         keep: cfg.pings_kept,
+        cache_mb: cfg.cache_mb,
     };
     let mut buf: Vec<WriteEvent> = Vec::with_capacity(cfg.batch_max.min(10_000));
     let mut stop = false;

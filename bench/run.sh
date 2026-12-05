@@ -37,6 +37,7 @@
 #   PREFILL=1               before the scenarios, warm up with pings until the DB
 #                           holds PREFILL_PINGS (default 120) pings per check, with
 #                           retention off, so the first measured pass has real work
+#                           (at most PREFILL_ROUNDS rounds of 30 s, default 20)
 #   SAMPLE_SECS=2           sample /metrics every N seconds during each run into
 #                           bench/out/<scenario>.samples (for saved/s over time)
 #   SHUFFLE=1               ping the checks in random order instead of creation
@@ -52,6 +53,9 @@
 #   BODY_BYTES=200          send every ping (prefill and measured) as a POST with a body
 #                           of this many bytes (default 0: GET, no body)
 #   KEPT=10000              pings_kept_per_check, for the prefill and the measured runs
+#   CACHE_MB=64             sqlite_cache_mb for the measured runs (the prefill keeps the
+#                           default, so every value starts from the same database)
+#   WRITER_CACHE_MB=256     writer_cache_mb for the measured runs (same rule)
 #   FLIP_WATCH=1            during each measured run, also run `loadgen flips`: timed
 #                           flips on checks of its own, each timed from its ping until
 #                           the API's flip list shows it (bench/out/<scenario>.flips)
@@ -93,6 +97,7 @@ NGINX_IMAGE=${NGINX_IMAGE:-nginx:stable-alpine}
 RETENTION_INTERVAL=${RETENTION_INTERVAL:-}
 PREFILL=${PREFILL:-0}
 PREFILL_PINGS=${PREFILL_PINGS:-120}
+PREFILL_ROUNDS=${PREFILL_ROUNDS:-20}
 SAMPLE_SECS=${SAMPLE_SECS:-0}
 SHUFFLE=${SHUFFLE:-0}
 METRICS_TOKEN=${METRICS_TOKEN:-}
@@ -103,6 +108,8 @@ VOLUME=${VOLUME:-fpbench-data}
 SOCK_VOLUME=${SOCK_VOLUME:-fpbench-sock}
 BODY_BYTES=${BODY_BYTES:-0}
 KEPT=${KEPT:-}
+CACHE_MB=${CACHE_MB:-}
+WRITER_CACHE_MB=${WRITER_CACHE_MB:-}
 FLIP_WATCH=${FLIP_WATCH:-0}
 FLIP_INTERVAL_MS=${FLIP_INTERVAL_MS:-1000}
 READS=${READS:-0}
@@ -135,7 +142,7 @@ docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/
   echo "loadgen     $LOADGEN_IMAGE $(docker image inspect --format '{{.Id}}' "$LOADGEN_IMAGE")"
   echo "settings    CHECKS=$CHECKS CONCURRENCY=$CONCURRENCY DURATION=$DURATION RATE=$RATE" \
        "RETENTION_INTERVAL=${RETENTION_INTERVAL:-default} PREFILL=$PREFILL SAMPLE_SECS=$SAMPLE_SECS" \
-       "SHUFFLE=$SHUFFLE FLIP_CHECKS=$FLIP_CHECKS BODY_BYTES=$BODY_BYTES KEPT=${KEPT:-default}" \
+       "SHUFFLE=$SHUFFLE FLIP_CHECKS=$FLIP_CHECKS BODY_BYTES=$BODY_BYTES KEPT=${KEPT:-default} CACHE_MB=${CACHE_MB:-default} WRITER_CACHE_MB=${WRITER_CACHE_MB:-default}" \
        "FLIP_WATCH=$FLIP_WATCH READS=$READS READ_LIMIT=$READ_LIMIT WARMUP=$WARMUP"
   echo "host load   $(uptime | sed 's/.*load average[s]*: //')"
 } > "$OUT/meta.txt"
@@ -233,6 +240,8 @@ fi
 KEPT_ENV=()
 [ -n "$KEPT" ] && KEPT_ENV=(-e "FERROPING_PINGS_KEPT_PER_CHECK=$KEPT")
 FP_ENV+=(${KEPT_ENV[@]+"${KEPT_ENV[@]}"})
+[ -n "$CACHE_MB" ] && FP_ENV+=(-e "FERROPING_SQLITE_CACHE_MB=$CACHE_MB")
+[ -n "$WRITER_CACHE_MB" ] && FP_ENV+=(-e "FERROPING_WRITER_CACHE_MB=$WRITER_CACHE_MB")
 AUTH=()
 if [ -n "$METRICS_TOKEN" ]; then
   FP_ENV+=(-e "FERROPING_METRICS_TOKEN=$METRICS_TOKEN")
@@ -296,12 +305,13 @@ if [ "$PREFILL" = "1" ]; then
   start_ferroping http://fpb-ferroping:8000/healthz
   FP_ENV=("${FP_SAVE[@]}")
   log "prefill: $want pings"
-  # Bounded: 20 rounds of 30 s is far more than any sane prefill needs.
-  for try in $(seq 1 21); do
+  # Bounded: PREFILL_ROUNDS rounds of 30 s (default 20, enough for 10 000 checks;
+  # 100 000 checks at ~12k saved/s need ~30 for 100 pings each).
+  for try in $(seq 1 $((PREFILL_ROUNDS + 1))); do
     have=$(metric ferroping_writer_events_total)
     [ "${have:-0}" -ge "$want" ] && break
-    if [ "$try" = 21 ]; then
-      echo "!! prefill: only ${have:-0} of $want events saved after 20 rounds" >&2; exit 1
+    if [ "$try" = $((PREFILL_ROUNDS + 1)) ]; then
+      echo "!! prefill: only ${have:-0} of $want events saved after $PREFILL_ROUNDS rounds" >&2; exit 1
     fi
     loadgen run --base http://fpb-ferroping:8000 --ids /out/ids.txt --concurrency "$CONCURRENCY" \
       --duration 30 --rate 0 --body-bytes "$BODY_BYTES" > /dev/null

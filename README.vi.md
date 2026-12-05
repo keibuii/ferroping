@@ -189,7 +189,8 @@ bằng dấu phẩy.
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Số ping lịch sử giữ cho mỗi check, từ `1` đến `10000` (giá trị khác làm server không khởi động). Áp dụng ở mỗi lần gộp ping (mỗi 10 lô của writer): một check được cắt bớt khi nhận ping kế tiếp, nên giảm giá trị này không làm nhỏ lại check không còn nhận ping |
 | `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Số lần đổi trạng thái giữ cho mỗi check |
 | `FERROPING_RETENTION_INTERVAL_SECS` | `300` | Bao lâu dọn một lần các lần đổi trạng thái cũ, alert đã gửi/thất bại và mục giới hạn đăng nhập (ping do writer cắt, không phải tác vụ này) |
-| `FERROPING_SQLITE_CACHE_MB` | `16` | Bộ nhớ đệm trang SQLite cho mỗi kết nối |
+| `FERROPING_SQLITE_CACHE_MB` | `16` | Bộ nhớ đệm trang SQLite của mỗi kết nối dùng chung (API, dashboard, cảnh báo, retention) |
+| `FERROPING_WRITER_CACHE_MB` | `64` | Bộ nhớ đệm trang SQLite của kết nối writer; quyết định tốc độ ghi khi database đầy và có nhiều check |
 | `FERROPING_TRUSTED_PROXIES` | trống | IP/CIDR được phép đặt IP client qua `X-Forwarded-For` / `Forwarded` |
 | `FERROPING_TLS_CERT`, `FERROPING_TLS_KEY` | chưa đặt | File PEM: phục vụ HTTPS bằng chứng chỉ này |
 | `FERROPING_ACME_DOMAINS` | trống | Lấy chứng chỉ Let's Encrypt cho các domain này |
@@ -477,7 +478,7 @@ dùng Litestream để sao lưu liên tục. Chi tiết và sổ tay xử lý s�
 
 ## Dung lượng
 
-- **RAM** ≈ 600 B mỗi check + `sqlite_cache_mb` × 9 kết nối + `writer_queue_bytes`.
+- **RAM** ≈ 600 B mỗi check + `writer_cache_mb` + `sqlite_cache_mb` × 8 kết nối + `writer_queue_bytes`.
 - **Đĩa**, trường hợp tệ nhất: `pings_kept_per_check` × `ping_body_limit` × số check, cộng thêm index.
 
 Cách tính nằm ở [`docs/operations.md`](docs/operations.md#capacity).

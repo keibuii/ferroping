@@ -149,13 +149,14 @@ async fn writer_runs_on_dedicated_thread_in_multi_thread_runtime() {
 async fn writer_db(pool: &SqlitePool, metrics: Arc<Metrics>, clock: Arc<dyn Clock>) -> WriterDb {
     WriterDb {
         pool: pool.clone(),
-        conn: Some(pool.acquire().await.unwrap()),
+        conn: Some(acquire_writer_conn(pool, 1).await.unwrap()),
         failures: 0,
         shutdown_failing_since: None,
         wake: Arc::new(Notify::new()),
         metrics,
         clock,
         keep: 100,
+        cache_mb: 1,
     }
 }
 
@@ -634,6 +635,7 @@ async fn drain_writes_everything_queued_and_closes_the_channel() {
             batch_max: 7, // the 40 queued events need several batches
             flush_interval: Duration::from_secs(60),
             pings_kept: 100,
+            cache_mb: 1,
         },
         Arc::new(Notify::new()),
         Arc::new(Metrics::default()),
@@ -782,6 +784,7 @@ fn cfg(flush: Duration) -> WriterConfig {
         batch_max: 5_000,
         flush_interval: flush,
         pings_kept: 100,
+        cache_mb: 1,
     }
 }
 
@@ -871,4 +874,24 @@ async fn flip_commit_delay_is_recorded() {
     let mut buf = vec![ping_event(&c, 1)];
     assert!(wdb.flush(&mut buf).await);
     assert_eq!(delay(), recorded);
+}
+
+/// The writer's connection gets `writer_cache_mb`; the pool's other
+/// connections keep `sqlite_cache_mb`, even while the writer holds its own.
+#[tokio::test]
+async fn writer_connection_has_its_own_cache_size() {
+    async fn cache_kib(conn: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(conn)
+            .await
+            .unwrap()
+    }
+    let (pool, _d) = db::tests::test_pool().await;
+    let mut writer = acquire_writer_conn(&pool, 64).await.unwrap();
+    assert_eq!(cache_kib(&mut writer).await, -64 * 1024);
+    let mut reader = pool.acquire().await.unwrap();
+    assert_eq!(
+        cache_kib(&mut reader).await,
+        -i64::from(db::DEFAULT_CACHE_MB) * 1024
+    );
 }

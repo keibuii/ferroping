@@ -60,6 +60,11 @@ pub type DbResult<T> = Result<T, DbError>;
 /// SQLite page cache per connection, in MiB, when the caller does not choose.
 pub const DEFAULT_CACHE_MB: u32 = 16;
 
+/// The writer's page cache, in MiB, by default (`writer_cache_mb`). With a
+/// full database of 100 000 checks it saved 30% more pings per second than
+/// 16 MiB, for ~50 MiB more RSS (bench/RESULTS.md, 2026-12-05).
+pub const DEFAULT_WRITER_CACHE_MB: u32 = 64;
+
 /// Pool connections shared by HTTP handlers, the dispatcher and retention.
 /// The pool holds one more, which the writer keeps for itself.
 pub const SHARED_CONNECTIONS: u32 = 8;
