@@ -114,6 +114,8 @@ async fn trim_flips(
     changed: &[CheckId],
 ) -> DbResult<u64> {
     let mut deleted = 0;
+    // Config validation refuses 0; `max(1)` still guards a direct caller, as 0
+    // would delete every flip, pending alerts included.
     let flip_offset = i64::from(cfg.flips_kept.max(1)) - 1;
     for (i, chunk) in changed.chunks(CHECKS_PER_STATEMENT).enumerate() {
         if i > 0 {

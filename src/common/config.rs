@@ -207,6 +207,16 @@ impl Config {
                 "pings_kept_per_check must be between 1 and {MAX_PINGS_KEPT}"
             )));
         }
+        if !(1..=MAX_FLIPS_KEPT).contains(&self.flips_kept_per_check) {
+            return Err(ConfigError::Invalid(format!(
+                "flips_kept_per_check must be between 1 and {MAX_FLIPS_KEPT}"
+            )));
+        }
+        if !(1..=MAX_RETENTION_INTERVAL_SECS).contains(&self.retention_interval_secs) {
+            return Err(ConfigError::Invalid(format!(
+                "retention_interval_secs must be between 1 and {MAX_RETENTION_INTERVAL_SECS} (7 days)"
+            )));
+        }
         if self.writer_queue_bytes < self.ping_body_limit {
             // The byte budget is reserved per ping; a budget smaller than one
             // body means even a single full-size ping could never be queued.
@@ -315,6 +325,12 @@ const MAX_SQLITE_CACHE_MB: u32 = 4096;
 /// Largest `pings_kept_per_check` accepted. The writer trims each check to
 /// this many pings on every merge, so 0 would empty every pinged check.
 const MAX_PINGS_KEPT: u32 = 10_000;
+/// Largest `flips_kept_per_check` accepted, as for pings. 0 is refused too: it
+/// would delete every status change, including those whose alerts are pending.
+const MAX_FLIPS_KEPT: u32 = 10_000;
+/// Longest `retention_interval_secs` accepted: 7 days, the age at which sent
+/// alerts are deleted. Far larger values would also overflow the timer.
+const MAX_RETENTION_INTERVAL_SECS: u64 = 7 * 24 * 3600;
 /// Ping bodies are cut to this many bytes whatever `ping_body_limit` says.
 const MAX_PING_BODY_LIMIT: usize = 1024 * 1024;
 
@@ -772,6 +788,33 @@ mod tests {
         assert!(cfg(|c| c.pings_kept_per_check = 10_001).validate().is_err());
         assert!(cfg(|c| c.pings_kept_per_check = 1).validate().is_ok());
         assert!(cfg(|c| c.pings_kept_per_check = 10_000).validate().is_ok());
+    }
+
+    #[test]
+    fn flips_kept_range_is_checked() {
+        assert!(cfg(|c| c.flips_kept_per_check = 0).validate().is_err());
+        assert!(cfg(|c| c.flips_kept_per_check = 10_001).validate().is_err());
+        assert!(cfg(|c| c.flips_kept_per_check = 1).validate().is_ok());
+        assert!(cfg(|c| c.flips_kept_per_check = 10_000).validate().is_ok());
+    }
+
+    #[test]
+    fn retention_interval_range_is_checked() {
+        let err = cfg(|c| c.retention_interval_secs = 0)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("retention_interval_secs"));
+        assert!(
+            cfg(|c| c.retention_interval_secs = 604_801)
+                .validate()
+                .is_err()
+        );
+        assert!(cfg(|c| c.retention_interval_secs = 1).validate().is_ok());
+        assert!(
+            cfg(|c| c.retention_interval_secs = 604_800)
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]

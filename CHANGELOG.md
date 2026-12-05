@@ -20,8 +20,9 @@ All notable changes to this project are documented here. The format follows
   only checks with a new flip since the previous pass. `kind`, `method` and
   `received_at` are stored as integers and new `remote_addr` values as raw bytes. A duplicate `(check_seq, n)`
   replaces the stored ping instead of failing the merge.
-- **Breaking config change:** `pings_kept_per_check` must be between 1 and 10000; any
-  other value is now a startup error. Lowering it trims a check at its next merge, so a
+- **Breaking config change:** `pings_kept_per_check` and `flips_kept_per_check` must
+  be between 1 and 10000, and `retention_interval_secs` between 1 and 604800 (7 days);
+  any other value is now a startup error (0 used to count as 1 for the last two). Lowering it trims a check at its next merge, so a
   check that gets no more pings keeps its old rows.
 - **Upgrade cost.** The migration rewrites the ping tables: it needs free disk about
   twice the size of the database and about 0.5 GB of RAM (measured on a 1.2 GB database
@@ -85,6 +86,21 @@ All notable changes to this project are documented here. The format follows
   exit with "No CA certificates were loaded from the system"; they now fall back
   to Mozilla's CA certificates compiled into the binary and log a warning. The
   system's certificates still come first when there are any.
+
+### Known limitations
+
+Of the v0.1.0 limitations:
+
+- **Fixed or gone:** a heavy retention pass no longer slows the writer (retention no
+  longer deletes pings, and it pauses between statements); retention no longer locks
+  the writer out; the release binaries start without system CA certificates.
+- **Still open:** throughput 10–15% below the pre-hardening build (the accept loop;
+  its optimisation, planned for this version, is not done); a crash loses pings still
+  in the write queue; alerts are delivered at least once; the cron hour skipped by a
+  spring-forward jump; about 600 bytes of memory per check; a merge holds the write
+  lock for up to about 0.5 s; Teredo and ISATAP addresses are not unwrapped by the
+  SSRF guard; the `down` hold after a backwards clock step. Details in the 0.1.0
+  section below.
 
 ## [0.1.0] - 2026-12-03
 

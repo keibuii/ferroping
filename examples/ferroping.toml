@@ -59,10 +59,10 @@ trusted_proxies = ["127.0.0.1/32", "::1/128"]
 # Pings kept per check, 1 to 10000. The writer trims each check to it at every
 # merge of staged pings (every 10 batches). Disk: about 6.5 KB per check at 100.
 pings_kept_per_check = 100
-# Status changes (up/down flips) kept per check; 0 counts as 1.
+# Status changes (up/down flips) kept per check, 1 to 10000.
 flips_kept_per_check = 100
 # How often old status changes, sent/failed alerts older than 7 days and old
-# login-limiter rows are trimmed, in seconds; 0 counts as 1.
+# login-limiter rows are trimmed, in seconds (1 to 604800, 7 days).
 # retention_interval_secs = 300
 
 # SQLite page cache in MiB (at most 4096 each). A cache fills only as pages are

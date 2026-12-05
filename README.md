@@ -218,8 +218,8 @@ variables.
 | `FERROPING_WRITER_QUEUE_CAPACITY` | `100000` | Pings that may wait for the database; beyond that, `503` |
 | `FERROPING_WRITER_QUEUE_BYTES` | `67108864` | Body bytes that may wait for the database (64 MiB); beyond that, `503`. The bytes are released when the writer takes a ping off the queue, not when it is saved: while database writes are failing, the batch being retried holds its bodies too, so body memory can approach twice this value |
 | `FERROPING_PINGS_KEPT_PER_CHECK` | `100` | Ping history kept per check, `1` to `10000` (anything else is a startup error). Applied at each merge of staged pings (every 10 writer batches): a check is trimmed when it next gets a ping, so lowering it does not shrink a check that no longer gets pings |
-| `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check |
-| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old status changes, sent/failed alerts and login-limiter entries are trimmed (pings are trimmed by the writer, not by this) |
+| `FERROPING_FLIPS_KEPT_PER_CHECK` | `100` | Status-change history kept per check, `1` to `10000` (any other value stops the start) |
+| `FERROPING_RETENTION_INTERVAL_SECS` | `300` | How often old status changes, sent/failed alerts and login-limiter entries are trimmed (pings are trimmed by the writer, not by this), `1` to `604800` (7 days) |
 | `FERROPING_SQLITE_CACHE_MB` | `16` | SQLite page cache of each shared connection (API, dashboard, alerts, retention) |
 | `FERROPING_WRITER_CACHE_MB` | `64` | SQLite page cache of the writer's connection; sets the write throughput with a full database of many checks |
 | `FERROPING_TRUSTED_PROXIES` | empty | IPs/CIDRs allowed to set the client IP through `X-Forwarded-For` / `Forwarded` |
@@ -535,7 +535,17 @@ compacted copy (`VACUUM INTO`); stop the server and restore from that copy. Duri
 migration the server does not answer `/livez`; the log shows when it starts and ends.
 The Docker image's health check waits 10 minutes (`--start-period=10m`). On Kubernetes
 give the first start enough time (a startup probe) or relax the probes for that upgrade.
-`pings_kept_per_check` must now be between 1 and 10000; any other value stops the start.
+
+**From v0.1 to v0.2**, besides the migration above:
+
+- **The default port is now 7464**, not 8000. If you relied on the default (a
+  `-p 8000:8000` mapping, a proxy pointing at `:8000`, `base_url` left at its
+  default), either set `FERROPING_LISTEN` (`0.0.0.0:8000` in Docker,
+  `127.0.0.1:8000` for the binary) and `FERROPING_BASE_URL` to keep 8000, or move the
+  mapping and the proxy to 7464 (`-p 8000:7464` keeps the outside port).
+- `pings_kept_per_check` and `flips_kept_per_check` must be between 1 and 10000, and
+  `retention_interval_secs` between 1 and 604800; any other value stops the start.
+  Check your config with `ferroping check-config` before switching.
 
 ## Performance
 
@@ -577,7 +587,7 @@ them, and with 16 MiB it saved about 9 600/s.
 
 ## Roadmap
 
-These are not in v0.1 and are candidates for later versions:
+These are not in ferroping yet and are candidates for later versions:
 
 - multiple users, teams and permissions;
 - email, Zalo, PagerDuty and SMS channels;
