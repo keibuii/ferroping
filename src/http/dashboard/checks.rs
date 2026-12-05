@@ -33,6 +33,9 @@ struct CheckPage {
     channels: Vec<String>,
     pings: Vec<PingRow>,
     flips: Vec<FlipRow>,
+    /// The time zone the times above are shown in (`notify_timezone`), so the
+    /// page and the alerts agree.
+    tz: String,
 }
 
 pub(super) async fn check_page(
@@ -44,6 +47,7 @@ pub(super) async fn check_page(
         return Err(ServiceError::NotFound.into());
     };
     let now = state.clock.now();
+    let tz = state.cfg.notify_tz();
     let all_channels = db::channels::list(&state.pool).await?;
     let pings = db::pings::list_for_check(&state.pool, check.id, 50)
         .await?
@@ -53,7 +57,11 @@ pub(super) async fn check_page(
                 Some(c) => format!("exit {c}"),
                 None => p.kind.as_str().to_string(),
             },
-            at: p.at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            at: p
+                .at
+                .with_timezone(&tz)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             ago: ago(now, Some(p.at)),
             remote_addr: p.remote_addr.unwrap_or_default(),
             duration: p.duration_ms.map(|d| format!("{d} ms")).unwrap_or_default(),
@@ -66,7 +74,11 @@ pub(super) async fn check_page(
         .map(|f| FlipRow {
             from: f.from.as_str(),
             to: f.to.as_str(),
-            at: f.at.format("%Y-%m-%d %H:%M:%S").to_string(),
+            at: f
+                .at
+                .with_timezone(&tz)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
             reason: f.reason,
         })
         .collect();
@@ -89,6 +101,7 @@ pub(super) async fn check_page(
             .collect(),
         pings,
         flips,
+        tz: tz.name().to_string(),
     }))
 }
 

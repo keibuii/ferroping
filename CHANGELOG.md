@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The dashboard shows times in `notify_timezone`.** The check page's ping and
+  status-change times were always UTC, while alerts used `notify_timezone`; now both
+  use it, and the column headers name the zone. With the default (`UTC`) nothing
+  changes.
+
 ## [0.4.0] - 2026-12-06
 
 ### Added

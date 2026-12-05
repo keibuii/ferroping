@@ -259,7 +259,7 @@ variables.
 | `FERROPING_METRICS_TOKEN` | unset | When set, `/metrics` requires `Authorization: Bearer <token>`. Must not be empty |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` or `json` |
 | `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Let notifications go to private addresses (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). See [Webhook targets](#webhook-targets) |
-| `FERROPING_NOTIFY_TIMEZONE` | `UTC` | IANA time zone for the times in alert messages (`Asia/Ho_Chi_Minh`, `Europe/Berlin`). Webhook JSON always carries UTC |
+| `FERROPING_NOTIFY_TIMEZONE` | `UTC` | IANA time zone for the times in alert messages and on the dashboard (`Asia/Ho_Chi_Minh`, `Europe/Berlin`). Webhook JSON always carries UTC |
 
 Logging verbosity uses `RUST_LOG` (for example `RUST_LOG=ferroping=debug`).
 

@@ -177,8 +177,8 @@ log_format = {log_format}
 # 192.168/16, 100.64/10, fc00::/7, fe80::/10). Cloud metadata, 0.0.0.0,
 # multicast and broadcast stay blocked either way.
 allow_private_targets = {allow_private_targets}
-# Time zone for the times in alert messages (an IANA name such as
-# "Asia/Ho_Chi_Minh"). Webhook JSON always carries UTC.
+# Time zone for the times in alert messages and on the dashboard (an IANA
+# name such as "Asia/Ho_Chi_Minh"). Webhook JSON always carries UTC.
 notify_timezone = {notify_timezone}
 "#
     )

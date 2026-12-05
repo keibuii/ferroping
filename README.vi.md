@@ -247,7 +247,7 @@ bằng dấu phẩy.
 | `FERROPING_METRICS_TOKEN` | chưa đặt | Khi đặt, `/metrics` yêu cầu `Authorization: Bearer <token>`. Không được để trống |
 | `FERROPING_LOG_FORMAT` | `pretty` | `pretty` hoặc `json` |
 | `FERROPING_ALLOW_PRIVATE_TARGETS` | `false` | Cho phép gửi thông báo tới địa chỉ nội bộ (loopback, `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`, `fe80::/10`). Xem [Đích gửi webhook](#đích-gửi-webhook) |
-| `FERROPING_NOTIFY_TIMEZONE` | `UTC` | Múi giờ IANA cho thời gian trong tin cảnh báo (`Asia/Ho_Chi_Minh`, `Europe/Berlin`). JSON của webhook luôn dùng UTC |
+| `FERROPING_NOTIFY_TIMEZONE` | `UTC` | Múi giờ IANA cho thời gian trong tin cảnh báo và trên dashboard (`Asia/Ho_Chi_Minh`, `Europe/Berlin`). JSON của webhook luôn dùng UTC |
 
 Mức chi tiết của log đặt bằng `RUST_LOG` (ví dụ `RUST_LOG=ferroping=debug`).
 
