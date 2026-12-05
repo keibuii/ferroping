@@ -2,7 +2,17 @@
 # Benchmark ferroping in Docker with CPU and memory limits.
 #
 #   bench/run.sh            # all scenarios
-#   bench/run.sh plain      # one of: plain tls caddy
+#   bench/run.sh plain      # one of: plain tls caddy caddy-unix
+#
+# caddy-unix (not in the default list) is caddy with ferroping on a Unix socket:
+# ferroping listens on unix:/sock/ferroping.sock in the volume SOCK_VOLUME (default
+# fpbench-sock, chowned to the image's user 65532 so it can create the socket; Caddy
+# runs as root and can connect), and Caddy proxies to `unix//sock/ferroping.sock`.
+# No FERROPING_TRUSTED_PROXIES: a Unix-socket peer is always trusted, and Caddy
+# replaces X-Forwarded-For with the load generator's address, so that is the
+# stored client IP. ferroping has no TCP port there, so the health wait and every
+# /metrics read go through Caddy (MURL=https://fpb-caddy); the numbers are still
+# ferroping's own counters.
 #
 # Every invocation starts from a fresh, empty data volume and creates CHECKS
 # checks (an old volume or ids.txt could come from an older schema or ping URL).
@@ -75,6 +85,7 @@ FLIP_CHECKS=${FLIP_CHECKS:-0}
 FP_IMAGE=${FP_IMAGE:-}
 LOADGEN_IMAGE=${LOADGEN_IMAGE:-ferroping-loadgen:bench}
 VOLUME=${VOLUME:-fpbench-data}
+SOCK_VOLUME=${SOCK_VOLUME:-fpbench-sock}
 BODY_BYTES=${BODY_BYTES:-0}
 KEPT=${KEPT:-}
 FLIP_WATCH=${FLIP_WATCH:-0}
@@ -121,22 +132,26 @@ if [ ! -f "$OUT/cert.pem" ]; then
     -keyout "$OUT/key.pem" -out "$OUT/cert.pem" 2>/dev/null
   chmod 644 "$OUT/key.pem"
 fi
-cat > "$OUT/Caddyfile" <<'CADDY'
+caddyfile() { # upstream
+  cat <<CADDY
 {
 	auto_https disable_redirects
 }
 https://fpb-caddy {
 	tls internal
-	reverse_proxy fpb-ferroping:8000
+	reverse_proxy $1
 }
 CADDY
+}
+caddyfile fpb-ferroping:8000 > "$OUT/Caddyfile"
+caddyfile unix//sock/ferroping.sock > "$OUT/Caddyfile.unix"
 
 loadgen() {
   docker run --rm --network "$NET" --cpuset-cpus="$LOADGEN_CPU" \
     -v "$PWD/$OUT:/out" "$LOADGEN_IMAGE" "$@"
 }
 
-start_ferroping() { # healthz-url extra-docker-args...
+start_ferroping() { # healthz-url|- extra-docker-args...   (- = do not wait)
   local health=$1; shift
   cleanup
   docker run -d --name fpb-ferroping --network "$NET" \
@@ -144,6 +159,11 @@ start_ferroping() { # healthz-url extra-docker-args...
     -v "$VOLUME":/data -v "$PWD/$OUT:/certs:ro" \
     -e FERROPING_API_KEY=bench -e FERROPING_BASE_URL=http://fpb-ferroping:8000 \
     "${FP_ENV[@]}" "$@" "$FP_IMAGE" >/dev/null
+  [ "$health" = "-" ] || wait_healthy "$health"
+}
+
+wait_healthy() { # healthz-url
+  local health=$1
   for _ in $(seq 1 100); do
     docker run --rm --network "$NET" --entrypoint wget "$LOADGEN_IMAGE" \
       -qO- --no-check-certificate "$health" >/dev/null 2>&1 && return 0
@@ -362,6 +382,16 @@ for s in $SCENARIOS; do
         -v "$PWD/$OUT/Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" >/dev/null
       sleep 2
       run_scenario caddy https://fpb-caddy fpb-caddy ;;
+    caddy-unix)
+      MURL=https://fpb-caddy
+      docker volume create "$SOCK_VOLUME" >/dev/null
+      docker run --rm -v "$SOCK_VOLUME":/sock --entrypoint chown "$LOADGEN_IMAGE" 65532:65532 /sock
+      start_ferroping - -v "$SOCK_VOLUME":/sock -e FERROPING_LISTEN=unix:/sock/ferroping.sock
+      docker run -d --name fpb-caddy --network "$NET" --cpuset-cpus="$SERVER_CPU" \
+        -v "$SOCK_VOLUME":/sock -v "$PWD/$OUT/Caddyfile.unix:/etc/caddy/Caddyfile:ro" \
+        "$CADDY_IMAGE" >/dev/null
+      wait_healthy https://fpb-caddy/healthz
+      run_scenario caddy-unix https://fpb-caddy fpb-caddy ;;
     *) echo "unknown scenario $s" >&2; exit 64 ;;
   esac
 done
