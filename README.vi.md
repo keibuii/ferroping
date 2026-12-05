@@ -479,25 +479,28 @@ khởi động đầu đủ thời gian (startup probe) hoặc nới lỏng prob
 
 ## Hiệu năng
 
-Đo trong container Docker giới hạn **1 CPU**, với 100.000 check được ping lần
-lượt (trường hợp tệ nhất cho cơ sở dữ liệu). Chi tiết và cách đo:
-[`bench/RESULTS.md`](bench/RESULTS.md).
+Đo ngày 2026-12-04 trong container Docker giới hạn **1 CPU** (máy ảo 2 CPU trên một
+laptop). Cách đo, số liệu thô và mọi thử nghiệm: [`bench/RESULTS.md`](bench/RESULTS.md).
 
-**Các số dưới đây đo ngày 2026-12-02, trước đợt gia cố bảo mật trước phát hành.**
-v0.1.0 (giới hạn kết nối, timeout cho header và body, header bảo mật) lưu được ít hơn
-khoảng 10–15% ping mỗi giây: 84% tốc độ của bản trước, cùng máy và cùng trình biên
-dịch (91% ở một lần đo trước đó, khi bản trước dùng trình biên dịch mới hơn). Việc tối ưu được lên kế hoạch cho v0.2. Vào một ngày máy chậm hơn, bản đã gia cố
-lưu được 14.400–14.800 ping/s khi gửi đều 20.000/s với 100.000 check.
+| Kịch bản | Ping lưu/s | Độ trễ p99 |
+|---|---|---|
+| 100.000 check được ping lần lượt, gửi đều 20.000/s | **20.000** (tất cả) | 3,3 ms |
+| 100.000 check, quá tải: mức tối đa giữ được | **~21.000** | 3,4 ms |
+| 10.000 check, lịch sử đầy, retention đang chạy, quá tải (10 phút) | **31.200** | 4,1 ms |
+| TLS (file chứng chỉ), 100.000 check, quá tải ¹ | **~14.600** | 4,4 ms |
+| Sau Caddy chạy trên cùng CPU, 100.000 check, quá tải ¹ | **~7.800** | 21,6 ms |
 
-| Kịch bản | Ping nhận/s | Ping lưu/s | Độ trễ p99 |
-|---|---|---|---|
-| HTTP thường, gửi 25.000/s | 25.000 | **23.500** | 3,0 ms |
-| HTTP thường, 10.000 check, quá tải | 35.800 | **32.600** | 3,9 ms |
-| TLS (file chứng chỉ), quá tải | 18.300 | 15.200 | 3,9 ms |
-| Sau Caddy chạy trên cùng CPU | 8.200 | 8.100 | 21,6 ms |
+¹ Đo ngày 2026-12-05, một ngày máy chậm hơn trên cùng máy: trong cùng các lần chạy đó
+HTTP thường lưu được khoảng 14.600/s, nên TLS gần như không tốn thêm. Khi chạy sau
+Caddy, Caddy dùng phần lớn CPU chung (ferroping khoảng 42%).
 
-Bộ nhớ: khoảng 15 MB lúc rảnh với 10.000 check; 70–100 MB với 100.000 check
-(113–160 MB khi quá tải với bản đã gia cố).
+- **Cảnh báo:** thay đổi trạng thái đọc được qua API trong vòng 251 ms (p99) khi
+  nhận 10.000 ping/s. Khi quá tải, thời gian chờ lâu nhất từ lúc đổi trạng thái đến
+  lúc commit là 3,8 s.
+- **Đọc lịch sử:** `GET /api/v1/checks/{id}/pings?limit=100` trả lời trong 12,4 ms
+  (p99), và 5,9 ms khi mỗi check giữ 10.000 ping.
+- **Bộ nhớ:** 96 MiB với 10.000 check khi có tải, khoảng 130 MiB với 100.000 check.
+- **Ổ đĩa:** giữ 100 ping mỗi check thì 10.000 check chiếm khoảng 65 MB.
 
 ## Lộ trình
 

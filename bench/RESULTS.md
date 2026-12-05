@@ -1560,3 +1560,91 @@ merge.
 does not recover the ~1.2% the 0002 merge costs at saturation (99.1–99.8% of the
 every-10 baseline, all n.s.), and it raises the longest write-lock hold from ~0.45 s to
 ~0.8 s (every 20) or ~1.05 s (defer, cap 150k). The merge stays every 10 batches.
+
+## 2026-12-05: TLS and Caddy on ping storage 0002
+
+The first table's TLS and Caddy rows were measured on 2026-12-02 with v0.1.0, before the
+hardened accept loop and before ping storage 0002. This re-measures both on the current
+code, in the same scenario, so the README can quote current numbers.
+
+| | |
+|---|---|
+| Code | `92836ddc22a514c4c22c76bc563efcd4470fbe0c` (main; the branch it was run from differs only in docs) |
+| ferroping image | `sha256:20fa8a14474da2aba3f67d935ea3877658057adb83026439f1e71b333d427193` |
+| loadgen image | `sha256:1cebb48b2c1442ac64805b1f3207980c3623022299eeb0a3a792d363f41c6bf3` |
+| Caddy | `caddy:2` = v2.11.9 (as on 2026-12-02), `sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b` |
+| Host | same Mac, Colima VM with 2 CPUs and 2 GiB; 1-minute host load 1.9–2.4 at the start of each invocation |
+
+**Scenario.** Exactly the 2026-12-02 one: `bench/run.sh plain tls caddy`, 100 000 checks,
+overload (`RATE=0`), concurrency 64, 30 s per scenario, one fresh volume per invocation
+shared by the three scenarios in that order. So TLS and Caddy start on checks that are
+already `up` (plain ran first) and a database that already holds plain's pings, as then.
+
+**WARMUP.** `WARMUP=1` is now the default; the 2026-12-02 rows predate it, so they are
+`WARMUP=0`. For TLS and Caddy the choice hardly matters: plain has already flipped every
+check `new → up`, and the warm-up only adds 100 000 pings first. Both were run, 3
+invocations each, interleaved (0, 1, 0, 1, 0, 1). The headline uses `WARMUP=0`, the
+original scenario. CPU is the mean of ~13 `docker stats` readings from 3 s to 28 s of
+the load window (the script's own single mid-run reading of ferroping gave 99–100% for
+TLS and 40–49% in the Caddy runs). RSS is the process alone, mid-run. Write
+errors, merge errors and ping-number conflicts: 0 in all 18 scenario runs.
+
+### Per run
+
+| WARMUP | Run | Scenario | req/s | 2xx/s | **saved/s** | p50 | p99 | ferroping CPU | Caddy CPU | RSS idle / load | Caddy RSS |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | 1 | TLS | 43 101 | 17 685 | **14 500** | 0.82 ms | 4.44 ms | 98.9% | | 94 / 153 MiB | |
+| 0 | 2 | TLS | 45 503 | 18 095 | **14 833** | 0.80 ms | 4.42 ms | 99.1% | | 100 / 142 MiB | |
+| 0 | 3 | TLS | 43 108 | 17 666 | **14 500** | 0.82 ms | 4.41 ms | 98.7% | | 100 / 161 MiB | |
+| 1 | 1 | TLS | 45 219 | 17 833 | **14 666** | 0.80 ms | 4.50 ms | 99.3% | | 95 / 143 MiB | |
+| 1 | 2 | TLS | 46 028 | 18 000 | **14 833** | 0.80 ms | 4.43 ms | 98.8% | | 96 / 134 MiB | |
+| 1 | 3 | TLS | 45 117 | 17 348 | **14 166** | 0.80 ms | 4.32 ms | 99.1% | | 95 / 132 MiB | |
+| 0 | 1 | Caddy | 7 861 | 7 861 | **7 840** | 7.12 ms | 21.52 ms | 42.5% | 56.1% | 99 / 117 MiB | 60 MiB |
+| 0 | 2 | Caddy | 7 929 | 7 929 | **7 883** | 7.02 ms | 21.58 ms | 41.7% | 56.9% | 94 / 131 MiB | 60 MiB |
+| 0 | 3 | Caddy | 7 932 | 7 932 | **7 841** | 7.03 ms | 21.69 ms | 41.8% | 56.9% | 99 / 121 MiB | 59 MiB |
+| 1 | 1 | Caddy | 7 879 | 7 879 | **7 810** | 7.13 ms | 21.15 ms | 42.7% | 56.1% | 106 / 123 MiB | 59 MiB |
+| 1 | 2 | Caddy | 7 898 | 7 898 | **7 822** | 7.08 ms | 21.26 ms | 42.0% | 57.2% | 108 / 121 MiB | 59 MiB |
+| 1 | 3 | Caddy | 7 849 | 7 849 | **7 724** | 7.15 ms | 21.10 ms | 42.7% | 56.0% | 108 / 118 MiB | 59 MiB |
+
+Saved/s moves in steps of ~167/s here (full 5 000-event batches over 30 s), so the TLS
+values 14 166 / 14 500 / 14 666 / 14 833 are neighbouring steps. Spread of saved/s
+within each group of three: TLS 2.3% (`WARMUP=0`) and 4.6% (`WARMUP=1`), Caddy 0.5% and
+1.3%, so three runs each were enough.
+
+### Summary, against 2026-12-02
+
+| Scenario | | req/s | 2xx/s | **saved/s** (mean / median) | p50 | p99 | ferroping CPU | RSS under load |
+|---|---|---|---|---|---|---|---|---|
+| TLS (cert files) | 2026-12-02 | 62 400 | 18 300 | **15 200** | 0.58 ms | 3.9 ms | 98% | |
+| | now, `WARMUP=0` | 43 900 | 17 800 | **14 600 / 14 500** | 0.82 ms | 4.4 ms | 99% | 142–161 MiB |
+| | now, `WARMUP=1` | 45 500 | 17 700 | **14 560 / 14 670** | 0.80 ms | 4.4 ms | 99% | 132–143 MiB |
+| Behind Caddy (same CPU) | 2026-12-02 | 8 200 | 8 200 | **8 100** | 6.7 ms | 21.6 ms | 39% (Caddy 60%) | |
+| | now, `WARMUP=0` | 7 910 | 7 910 | **7 855 / 7 841** | 7.0 ms | 21.6 ms | 42% (Caddy 57%) | 117–131 MiB (Caddy 59–60) |
+| | now, `WARMUP=1` | 7 880 | 7 880 | **7 785 / 7 810** | 7.1 ms | 21.2 ms | 42% (Caddy 56%) | 118–123 MiB (Caddy 59) |
+
+Plain HTTP in the same invocations, as a control for the host: with `WARMUP=1`, 53 900
+req/s, 17 900 2xx/s, **14 600 saved/s** (14 500–14 666), p99 4.1–4.4 ms, against 68 600 /
+19 700 / 16 700 on 2026-12-02. With `WARMUP=0` plain saves only 7 500–7 900/s: its
+window includes the 100 000 one-time `new → up` flips, each committed with
+`synchronous = FULL` (why `WARMUP=1` became the default). TLS and Caddy never pay this,
+because plain runs before them.
+
+### What this shows
+
+- **TLS and Caddy work on the current build.** No errors, no failed batches, and the
+  same shape as on 2026-12-02.
+- **Saved/s is close to the old rows: TLS ~96%, Caddy ~97%** of the 2026-12-02 figures.
+  These are different days on a laptop host, and the runs then used Docker's own VM,
+  now Colima. The plain control is ~87% of its old figure on the same host today, so a
+  few percent either way is not a code change.
+- **TLS answers ~30% fewer requests per second** (43.9–46.0k against 62.4k), mostly
+  rejected ones: 2xx/s is only ~3% lower. Under overload most requests get a fast 503,
+  so req/s mostly measures the cost of that path, which the hardened accept loop and
+  the security headers raised (see "Regression status" in the 2026-12-03 section). A
+  cheaper 503 path would raise req/s more than saved/s. p50 rose from 0.58 to 0.80 ms
+  and p99 from 3.9 to 4.4 ms.
+- **TLS now saves as much as plain** (14 600/s each, `WARMUP=1`). On 2026-12-02 it saved
+  91% of plain. Fewer rejected requests per second leave the writer about the same CPU.
+- **Behind Caddy nothing has changed.** Caddy on the same CPU is still the limit:
+  ferroping uses ~42% of the core and nothing is rejected (2xx/s = req/s), so saved/s
+  follows the requests Caddy forwards. Latency is Caddy's (p99 ~21.5 ms, as then).

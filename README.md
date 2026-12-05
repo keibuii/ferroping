@@ -493,25 +493,28 @@ give the first start enough time (a startup probe) or relax the probes for that 
 
 ## Performance
 
-Measured in a Docker container limited to **1 CPU**, with 100 000 checks pinged
-round-robin (the database's worst case). Details and method:
-[`bench/RESULTS.md`](bench/RESULTS.md).
+Measured on 2026-12-04 in a Docker container limited to **1 CPU** (a 2-CPU VM on a
+laptop). Method, raw numbers and every experiment: [`bench/RESULTS.md`](bench/RESULTS.md).
 
-**These numbers were measured on 2026-12-02, before the pre-release hardening.**
-v0.1.0 (connection limits, header and body timeouts, security headers) saves about
-10–15% fewer pings per second: 84% of the earlier build's rate on the same host with the same
-compiler (91% in an earlier run where the earlier build used a newer compiler). Optimising this is planned for v0.2. On a later, slower host day, the
-hardened build saved 14 400–14 800 pings/s when paced at 20 000/s with 100 000 checks.
+| Scenario | Saved pings/s | p99 latency |
+|---|---|---|
+| 100 000 checks pinged round-robin, paced at 20 000/s | **20 000** (all) | 3.3 ms |
+| 100 000 checks, overload: the most it sustains | **~21 000** | 3.4 ms |
+| 10 000 checks, full history, retention running, overload (10 min) | **31 200** | 4.1 ms |
+| TLS (cert files), 100 000 checks, overload ¹ | **~14 600** | 4.4 ms |
+| Behind Caddy on the same CPU, 100 000 checks, overload ¹ | **~7 800** | 21.6 ms |
 
-| Scenario | Accepted pings/s | Saved pings/s | p99 latency |
-|---|---|---|---|
-| Plain HTTP, 25 000/s offered | 25 000 | **23 500** | 3.0 ms |
-| Plain HTTP, 10 000 checks, overload | 35 800 | **32 600** | 3.9 ms |
-| TLS (cert files), overload | 18 300 | 15 200 | 3.9 ms |
-| Behind Caddy on the same CPU | 8 200 | 8 100 | 21.6 ms |
+¹ Measured on 2026-12-05, a slower day on the same host: plain HTTP saved about
+14 600/s in the same runs, so TLS costs little on top of it. Behind Caddy, Caddy uses
+most of the shared CPU (ferroping about 42%).
 
-Memory: ~15 MB idle with 10 000 checks; 70–100 MB with 100 000 checks
-(113–160 MB under overload with the hardened build).
+- **Alerts:** a status change is readable through the API within 251 ms at p99 under
+  10 000 pings/s. Under overload, the longest wait from a status change to its commit
+  was 3.8 s.
+- **Reading history:** `GET /api/v1/checks/{id}/pings?limit=100` answers in 12.4 ms at
+  p99 (5.9 ms when each check keeps 10 000 pings).
+- **Memory:** 96 MiB with 10 000 checks under load, about 130 MiB with 100 000.
+- **Disk:** with 100 pings kept per check, 10 000 checks take about 65 MB.
 
 ## Roadmap
 

@@ -24,6 +24,13 @@ All notable changes to this project are documented here. The format follows
   `ferroping backup` writes a compacted copy (`VACUUM INTO`) to restore from. The log
   shows when pending migrations start and end. Kubernetes users should give the first
   start enough time.
+- **Performance** (1 CPU, same host, against the v0.1 storage; details in
+  `bench/RESULTS.md` and the README's Performance section): with a full database and
+  retention running, 2.5× the saved pings/s (31 200 against 12 200), no more writer
+  stalls during retention passes, at most 3.8 s instead of 28 s from a status change
+  to its commit, and a 3.4× smaller file (65 MB against 224 MB). On an empty database
+  the most pings/s it sustains under overload is about 1.2% lower (each ping is written
+  twice: staged, then merged).
 - The Docker images' `HEALTHCHECK` has `--start-period=10m` so a long migration is not
   marked unhealthy.
 
