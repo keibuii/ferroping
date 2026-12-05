@@ -1846,4 +1846,61 @@ from retention's first pass in the same seconds. That pass visits every check af
 start (100 000 checks, 500 back-to-back transactions), so it likely held the write
 lock often enough for the writer to wait out its `busy_timeout`. The batch is retried
 and nothing is lost, but `writer_errors_total` counts it and `/readyz` is 503 for a
-moment. 0 of 8 nginx invocations hit it. Not fixed here.
+moment. 0 of 8 nginx invocations hit it. Not fixed here; see "retention no longer locks the
+writer out" below.
+
+## 2026-12-05: retention no longer locks the writer out
+
+Follow-up to "Runs that did not count" above. `bench/run.sh caddy-http` (100 000
+checks, ferroping and Caddy on one CPU, `RETENTION_INTERVAL=300`, so one retention
+pass per run: the first, which visits every check), images built from main (`c4928e6`)
+and from this branch.
+
+### Cause (instrumented build)
+
+A build that logged each retention transaction's lock hold showed:
+
+| | idle CPU | under caddy-http load (3 runs) |
+|---|---|---|
+| transactions in the pass | 500 (200 checks each) | 500 |
+| lock hold per transaction, median / max | 5.1 ms / 13 ms | 16.8 ms / 37 to 46 ms |
+| pass duration | 2.6 s | 7.7 to 7.9 s |
+| share of the pass with the lock held | | ~99.6% |
+| writer INSERT waits | none | 4.7 s, 5.0 s (failed), 5.0 s (failed) |
+
+No single hold is long. The transactions ran back to back, and SQLite's busy handler
+does not wait in line: it sleeps and retries (sleeps of up to 100 ms) and is not woken
+when the lock is freed, so the writer slept through every microsecond gap between two
+transactions. Under load each transaction also held the lock while the task waited to
+be polled between its 200 statements (5 ms of work became 17 to 46 ms). Once the pass
+lasted longer than the writer's 5 s `busy_timeout`, the batch failed.
+
+### Fix
+
+Each 200 checks are trimmed by one autocommit statement (`json_each` over their ids),
+so no lock is held across an await, and the pass pauses 150 ms between statements,
+longer than the busy handler's longest sleep. A first pass over 100 000 checks now
+takes ~75 s instead of 3 to 8 s; later passes visit only checks with new flips.
+
+The pause makes the writer win, so it is now retention that can wait out its
+`busy_timeout` while the writer commits back to back (the warm-up's flip flood). That
+pass is logged as a warning ("retention pass postponed") and retried at the next
+interval; nothing is lost.
+
+### Results
+
+| | main | fix |
+|---|---|---|
+| caddy-http runs with a failed write batch | **5 of 7** | **0 of 10** |
+| caddy-http saved/s, median | 8 193 | 8 135 |
+| caddy-http `flip_commit_delay_max`, median | 11.1 s | 8.1 s |
+| retention pass postponed | | 6 of 10 caddy-http runs, 3 of 7 plain runs |
+| paced `RATE=20000` saved/s (2 runs each) | 19 771, 19 771 | 19 940, 19 937 |
+| overload saved/s (5 runs each), median | 14 000 (13 500 to 14 833) | 14 000 (12 833 to 14 666) |
+| `writer_errors_total` in paced and overload runs | 0 | 0 |
+
+The overload numbers are lower than the ~21k recorded earlier for the same scenario:
+the host was busier (load average ~3.3). In the first 7 caddy-http runs of the fix
+the postponed pass was still logged as an error; the warning came with the final build. Main and fix ran interleaved, so they compare
+with each other; the difference (mean -1.4%) is within the spread of main's own runs.
+

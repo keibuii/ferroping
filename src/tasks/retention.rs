@@ -208,7 +208,19 @@ pub fn spawn_retention(
                     for id in &changed {
                         seen.remove(id);
                     }
-                    tracing::error!(error = %e, "retention failed");
+                    if e.is_busy() {
+                        // Expected under heavy load: the writer commits back
+                        // to back (a flip flood after a restart, for one),
+                        // and it has priority. Nothing is lost; the next pass
+                        // tries these checks again.
+                        tracing::warn!(
+                            error = %e,
+                            retry_in_secs = cfg.interval.as_secs(),
+                            "retention pass postponed: the writer held the database"
+                        );
+                    } else {
+                        tracing::error!(error = %e, "retention failed");
+                    }
                 }
             }
         }
