@@ -310,3 +310,22 @@ A new job in `release.yml`, `deploy-kit`, after nothing (it needs no build): cop
   laid out.
 - The internal structure of `setup.sh` (functions, how templates are emitted).
 - How the fake `docker` in tests is written.
+
+## Additions after the final review (approved by the user)
+
+- **Install folder.** The first question is the install folder (any folder). Inside
+  the extracted kit the default is `/opt/ferroping` as root, `~/ferroping` otherwise;
+  elsewhere the current folder. The kit copies itself there.
+- **`update.sh`.** In the install folder, one command updates: same minor version →
+  pull and restart; newer minor version → download `ferroping-deploy-<tag>.tar.gz` and
+  `SHA256SUMS` from the release, check the checksum, ask, replace the kit's files, run
+  the new `setup.sh` (which upgrades without asking again). The newest release is
+  found through the `releases/latest` redirect (no API token). An install on `latest`
+  is pinned to the newest release's minor tag.
+- **sudo or the `docker` group.** Both are supported; the scripts stop with a hint
+  when an install made with sudo (root-only `.env`) is run without it.
+- **Review fixes.** The proxy gateway is trusted as a `/32` network (ferroping rejects
+  a bare address); installs are found by image as well as by name and driven with the
+  Compose project and files from their labels; the Compose file keeps its mode and
+  owner when its tag changes; time zone and email are validated; the first health
+  wait is 120 s. CI runs the image's `check-config` on every generated environment.

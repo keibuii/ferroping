@@ -81,9 +81,13 @@ curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/ferro
 curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 tar -xzf "ferroping-deploy-$VERSION.tar.gz"
-sudo mkdir -p /opt/ferroping && sudo cp -R "ferroping-deploy-$VERSION"/. /opt/ferroping/
-cd /opt/ferroping && sudo ./setup.sh
+cd "ferroping-deploy-$VERSION" && ./setup.sh
 ```
+
+Đầu tiên script hỏi thư mục cài (thư mục nào cũng được, ví dụ `~/ferroping` hay
+`/opt/ferroping`) rồi tự chép bộ cài vào đó. Về sau, chạy `./update.sh` trong thư mục
+đó để cập nhật ferroping. Chạy bằng sudo, hoặc bằng user thuộc group `docker`: xem
+[`deploy/README.md`](deploy/README.md#with-sudo-or-as-a-member-of-the-docker-group).
 
 **Để chạy thử trên máy**, hoặc tự viết file Compose, đây là mức tối thiểu
 (`docker-compose.yml`, rồi `docker compose up -d`):
@@ -666,10 +670,10 @@ Cách tính nằm ở [`docs/operations.md`](docs/operations.md#capacity).
 
 ## Nâng cấp
 
-**Cài bằng bộ cài (deploy kit):** với bản vá, chạy `docker compose pull && docker
-compose up -d` trong thư mục cài (file Compose dùng tag minor, như `0.5`). Với bản minor
-mới, tải bộ cài mới và chạy `setup.sh` của nó: script sao lưu database, đổi tag image,
-khởi động lại và chờ health check (xem [`deploy/README.md`](deploy/README.md#upgrade)).
+**Cài bằng bộ cài (deploy kit):** chạy `./update.sh` trong thư mục cài. Bản vá chỉ cần
+image mới (file Compose dùng tag minor, như `0.5`). Với bản minor mới, script tải bộ cài
+mới, kiểm tra checksum và hỏi, rồi sao lưu database, đổi tag image, khởi động lại và chờ
+health check (xem [`deploy/README.md`](deploy/README.md#update)).
 
 Migration chạy khi khởi động. Hãy sao lưu trước (`ferroping backup`). Không hỗ trợ quay
 lại bản cũ sau khi đã có migration mới: hãy khôi phục bản sao lưu trước khi nâng cấp

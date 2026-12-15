@@ -82,9 +82,13 @@ curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/ferro
 curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 tar -xzf "ferroping-deploy-$VERSION.tar.gz"
-sudo mkdir -p /opt/ferroping && sudo cp -R "ferroping-deploy-$VERSION"/. /opt/ferroping/
-cd /opt/ferroping && sudo ./setup.sh
+cd "ferroping-deploy-$VERSION" && ./setup.sh
 ```
+
+It first asks for the install folder (any folder, e.g. `~/ferroping` or
+`/opt/ferroping`) and copies itself there. Later, `./update.sh` in that folder updates
+ferroping. Run it with sudo, or as a member of the `docker` group: see
+[`deploy/README.md`](deploy/README.md#with-sudo-or-as-a-member-of-the-docker-group).
 
 **To try it on your machine**, or to write the Compose file yourself, this is the
 minimum (`docker-compose.yml`, then `docker compose up -d`):
@@ -686,11 +690,11 @@ The derivation is in [`docs/operations.md`](docs/operations.md#capacity).
 
 ## Upgrading
 
-**Installed with the deploy kit:** for a patch release, run `docker compose pull &&
-docker compose up -d` in the install folder (the Compose file uses the minor tag, such
-as `0.5`). For a new minor version, download the new kit and run its `setup.sh`: it
+**Installed with the deploy kit:** run `./update.sh` in the install folder. A patch
+release only needs the new image (the Compose file uses the minor tag, such as `0.5`).
+For a new minor version it downloads the new kit, checks its checksum and asks, then
 backs up the database, changes the image tag, restarts and waits for the health check
-(see [`deploy/README.md`](deploy/README.md#upgrade)).
+(see [`deploy/README.md`](deploy/README.md#update)).
 
 Migrations run at start. Take a backup first (`ferroping backup`). Rolling back after a
 new migration is not supported: restore the pre-upgrade backup with the old binary
