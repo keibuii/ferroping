@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Runs the deploy kit's test cases: each case runs the real setup.sh against a fake
+# `docker`, feeds it answers on stdin, and checks what it wrote and printed.
+#
+#   deploy/tests/run.sh            run every case
+#   deploy/tests/run.sh NAME...    run only these cases
+#
+# A case is a folder in deploy/tests/cases/ (see the format in the deploy-kit plan):
+#   answers         stdin for setup.sh
+#   scenario.sh     defines respond(); fake-docker calls it with docker's arguments
+#   pre/            files copied into the working dir before the run (optional)
+#   workdir         subdir of the working dir to run from (optional)
+#   kit-tag         stamp setup.sh with this image tag (optional; default: unstamped)
+#   expected/       files that must match byte for byte afterwards (optional)
+#   expect-exit     expected exit status (optional, default 0)
+#   expect-output   fixed strings that must appear in the output (optional)
+#   expect-absent   fixed strings that must not appear in the output (optional)
+#   check.sh        extra assertions, run in the run dir; non-zero = fail (optional)
+set -euo pipefail
+
+TESTS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+DEPLOY_DIR=$(dirname "$TESTS_DIR")
+
+run_case() {
+    local case_dir=$1 name tmp work run_dir kit code=0 failures=()
+    name=$(basename "$case_dir")
+    tmp=$(mktemp -d)
+    work=$tmp/work
+    mkdir -p "$work" "$tmp/bin"
+    ln -s "$TESTS_DIR/fake-docker" "$tmp/bin/docker"
+    [[ -d $case_dir/pre ]] && cp -R "$case_dir/pre/." "$work/"
+
+    # Stamp a copy of the kit when the case names a tag, as the release job does.
+    kit=$DEPLOY_DIR
+    if [[ -f $case_dir/kit-tag ]]; then
+        kit=$tmp/kit
+        mkdir -p "$kit"
+        cp -R "$DEPLOY_DIR/setup.sh" "$DEPLOY_DIR/lib" "$kit/"
+        sed -i.orig "s/__IMAGE_TAG__/$(cat "$case_dir/kit-tag")/" "$kit/setup.sh"
+    fi
+
+    run_dir=$work
+    [[ -f $case_dir/workdir ]] && run_dir=$work/$(cat "$case_dir/workdir")
+    mkdir -p "$run_dir"
+
+    (
+        cd "$run_dir"
+        PATH="$tmp/bin:$PATH" WORK="$work" \
+            FAKE_SCENARIO="$case_dir/scenario.sh" FAKE_TESTS_DIR="$TESTS_DIR" \
+            FAKE_DOCKER_LOG="$run_dir/docker-calls.txt" \
+            SETUP_NOW=20261215-120000 SETUP_POLL_SECONDS=0 SETUP_HEALTH_TIMEOUT=1 \
+            bash "$kit/setup.sh" <"$case_dir/answers" >"$tmp/output" 2>&1
+    ) || code=$?
+
+    local want_exit=0
+    [[ -f $case_dir/expect-exit ]] && want_exit=$(cat "$case_dir/expect-exit")
+    [[ $code == "$want_exit" ]] || failures+=("exit status $code, want $want_exit")
+
+    if [[ -d $case_dir/expected ]]; then
+        local f rel
+        while IFS= read -r f; do
+            rel=${f#"$case_dir/expected/"}
+            if [[ ! -f $run_dir/$rel ]]; then
+                failures+=("missing file $rel")
+            elif ! diff -u "$f" "$run_dir/$rel" >"$tmp/diff" 2>&1; then
+                failures+=("$rel differs:"$'\n'"$(cat "$tmp/diff")")
+            fi
+        done < <(find "$case_dir/expected" -type f | sort)
+    fi
+
+    local line
+    if [[ -f $case_dir/expect-output ]]; then
+        while IFS= read -r line; do
+            [[ -z $line ]] && continue
+            grep -qF -- "$line" "$tmp/output" || failures+=("output lacks: $line")
+        done <"$case_dir/expect-output"
+    fi
+    if [[ -f $case_dir/expect-absent ]]; then
+        while IFS= read -r line; do
+            [[ -z $line ]] && continue
+            grep -qF -- "$line" "$tmp/output" && failures+=("output has: $line")
+        done <"$case_dir/expect-absent"
+    fi
+    if [[ -f $case_dir/check.sh ]]; then
+        local check_out
+        if ! check_out=$(cd "$run_dir" && OUTPUT="$tmp/output" WORK="$work" bash "$case_dir/check.sh" 2>&1); then
+            failures+=("check.sh: $check_out")
+        fi
+    fi
+
+    if ((${#failures[@]} == 0)); then
+        echo "PASS $name"
+        rm -rf "$tmp"
+        return 0
+    fi
+    echo "FAIL $name"
+    printf '  - %s\n' "${failures[@]}"
+    echo "  --- output ---"
+    sed 's/^/  | /' "$tmp/output"
+    rm -rf "$tmp"
+    return 1
+}
+
+cases=()
+if (($# > 0)); then
+    for n in "$@"; do cases+=("$TESTS_DIR/cases/$n"); done
+else
+    for d in "$TESTS_DIR"/cases/*/; do cases+=("${d%/}"); done
+fi
+
+failed=0
+for c in "${cases[@]}"; do
+    run_case "$c" || failed=$((failed + 1))
+done
+echo "${#cases[@]} cases, $failed failed"
+((failed == 0))
