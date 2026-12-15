@@ -69,25 +69,57 @@ is down; ferroping notices the job that **silently stopped running**.
 
 ### Docker
 
+**On a server, use the deploy kit.** Each release attaches
+`ferroping-deploy-vX.Y.Z.tar.gz`. Its `setup.sh` asks how ferroping runs (behind
+Caddy, nginx or another proxy, in Docker or on the host; or standalone, with a Let's
+Encrypt certificate), writes `.env` (random secrets) and `docker-compose.yml`, starts
+the container, and prints the config to paste into your proxy. Run again from a newer
+kit, it upgrades the install. Details: [`deploy/README.md`](deploy/README.md).
+
 ```sh
-docker run -d --name ferroping --restart unless-stopped --stop-timeout 30 \
-  -p 7464:7464 -v ferroping-data:/data \
-  -e FERROPING_BASE_URL=http://localhost:7464 \
-  -e FERROPING_ADMIN_PASSWORD=change-me \
-  -e FERROPING_API_KEY=change-me-too \
-  ghcr.io/keibuii/ferroping:latest
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/keibuii/ferroping/releases/latest | sed 's|.*/||')
+curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/ferroping-deploy-$VERSION.tar.gz"
+curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "ferroping-deploy-$VERSION.tar.gz"
+sudo mkdir -p /opt/ferroping && sudo cp -R "ferroping-deploy-$VERSION"/. /opt/ferroping/
+cd /opt/ferroping && sudo ./setup.sh
+```
+
+**To try it on your machine**, or to write the Compose file yourself, this is the
+minimum (`docker-compose.yml`, then `docker compose up -d`):
+
+```yaml
+name: ferroping
+services:
+  ferroping:
+    image: ghcr.io/keibuii/ferroping:latest
+    container_name: ferroping
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7464:7464"
+    environment:
+      FERROPING_BASE_URL: "http://localhost:7464"
+      FERROPING_ADMIN_PASSWORD: "change-me"
+      FERROPING_API_KEY: "change-me-too"
+    volumes:
+      - ferroping-data:/data
+    stop_grace_period: 30s
+volumes:
+  ferroping-data:
+    name: ferroping-data
 ```
 
 Open <http://localhost:7464>, log in, create a check, and copy its ping URL.
 
-`--stop-timeout 30` gives ferroping time to write the pings still queued when it
+`stop_grace_period: 30s` gives ferroping time to write the pings still queued when it
 stops (Docker's default is 10 s). The image runs as user `65532`, not root. A named
 volume (as above) gets the right owner by itself. To use a host directory instead,
-give it to that user first:
+give it to that user first, then mount it in place of the volume
+(`- /srv/ferroping:/data`):
 
 ```sh
 sudo mkdir -p /srv/ferroping && sudo chown 65532:65532 /srv/ferroping
-docker run ... -v /srv/ferroping:/data ...
 ```
 
 For this local trial, ferroping logs two warnings at startup, and both are expected:
@@ -653,6 +685,12 @@ files and backups with mode 0600, so only its own user (and root) can read them.
 The derivation is in [`docs/operations.md`](docs/operations.md#capacity).
 
 ## Upgrading
+
+**Installed with the deploy kit:** for a patch release, run `docker compose pull &&
+docker compose up -d` in the install folder (the Compose file uses the minor tag, such
+as `0.5`). For a new minor version, download the new kit and run its `setup.sh`: it
+backs up the database, changes the image tag, restarts and waits for the health check
+(see [`deploy/README.md`](deploy/README.md#upgrade)).
 
 Migrations run at start. Take a backup first (`ferroping backup`). Rolling back after a
 new migration is not supported: restore the pre-upgrade backup with the old binary

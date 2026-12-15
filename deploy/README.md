@@ -10,7 +10,7 @@ Download the kit and the checksums from the
 and run the script in the folder that will hold the install:
 
 ```sh
-VERSION=v0.5.0   # the release you want
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/keibuii/ferroping/releases/latest | sed 's|.*/||')
 curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/ferroping-deploy-$VERSION.tar.gz"
 curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS

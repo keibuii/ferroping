@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Deploy kit.** Each release attaches `ferroping-deploy-vX.Y.Z.tar.gz`. Its
+  `setup.sh` installs ferroping with Docker Compose, either standalone (Let's Encrypt)
+  or behind Caddy, nginx or another proxy running in Docker or on the host. It picks
+  the Docker network to share with the proxy, sets `trusted_proxies` to match, and
+  prints the config to paste into the proxy. Run from a newer kit, it upgrades an
+  existing install in place: backup, new image tag, restart, health check. The README's
+  quick start now uses it instead of `docker run`. See `deploy/README.md`.
+
 ### Fixed
 
 - **The example Compose files pull the current image.** `examples/docker-compose*.yml`

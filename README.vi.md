@@ -68,25 +68,56 @@ sập; ferroping phát hiện tác vụ **âm thầm ngừng chạy**.
 
 ### Docker
 
+**Trên server, hãy dùng bộ cài (deploy kit).** Mỗi bản phát hành đính kèm
+`ferroping-deploy-vX.Y.Z.tar.gz`. `setup.sh` trong đó hỏi ferroping chạy theo kiểu nào
+(sau Caddy, nginx hay proxy khác, chạy trong Docker hoặc trên host; hoặc chạy độc lập
+với chứng chỉ Let's Encrypt), ghi `.env` (bí mật ngẫu nhiên) và `docker-compose.yml`,
+chạy container, rồi in cấu hình để dán vào proxy. Chạy lại bằng một bộ cài mới hơn thì
+nó nâng cấp bản đang chạy. Chi tiết: [`deploy/README.md`](deploy/README.md).
+
 ```sh
-docker run -d --name ferroping --restart unless-stopped --stop-timeout 30 \
-  -p 7464:7464 -v ferroping-data:/data \
-  -e FERROPING_BASE_URL=http://localhost:7464 \
-  -e FERROPING_ADMIN_PASSWORD=change-me \
-  -e FERROPING_API_KEY=change-me-too \
-  ghcr.io/keibuii/ferroping:latest
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/keibuii/ferroping/releases/latest | sed 's|.*/||')
+curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/ferroping-deploy-$VERSION.tar.gz"
+curl -fLO "https://github.com/keibuii/ferroping/releases/download/$VERSION/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf "ferroping-deploy-$VERSION.tar.gz"
+sudo mkdir -p /opt/ferroping && sudo cp -R "ferroping-deploy-$VERSION"/. /opt/ferroping/
+cd /opt/ferroping && sudo ./setup.sh
+```
+
+**Để chạy thử trên máy**, hoặc tự viết file Compose, đây là mức tối thiểu
+(`docker-compose.yml`, rồi `docker compose up -d`):
+
+```yaml
+name: ferroping
+services:
+  ferroping:
+    image: ghcr.io/keibuii/ferroping:latest
+    container_name: ferroping
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7464:7464"
+    environment:
+      FERROPING_BASE_URL: "http://localhost:7464"
+      FERROPING_ADMIN_PASSWORD: "change-me"
+      FERROPING_API_KEY: "change-me-too"
+    volumes:
+      - ferroping-data:/data
+    stop_grace_period: 30s
+volumes:
+  ferroping-data:
+    name: ferroping-data
 ```
 
 Mở <http://localhost:7464>, đăng nhập, tạo một check và sao chép URL ping của nó.
 
-`--stop-timeout 30` cho ferroping đủ thời gian ghi nốt các ping còn trong hàng đợi khi
-dừng (mặc định của Docker là 10 s). Image chạy dưới user `65532`, không phải root. Volume
-có tên (như trên) tự có đúng chủ sở hữu. Nếu muốn dùng một thư mục trên máy host, hãy
-giao nó cho user đó trước:
+`stop_grace_period: 30s` cho ferroping đủ thời gian ghi nốt các ping còn trong hàng đợi
+khi dừng (mặc định của Docker là 10 s). Image chạy dưới user `65532`, không phải root.
+Volume có tên (như trên) tự có đúng chủ sở hữu. Nếu muốn dùng một thư mục trên máy host,
+hãy giao nó cho user đó trước, rồi mount nó thay cho volume (`- /srv/ferroping:/data`):
 
 ```sh
 sudo mkdir -p /srv/ferroping && sudo chown 65532:65532 /srv/ferroping
-docker run ... -v /srv/ferroping:/data ...
 ```
 
 Khi chạy thử cục bộ như vậy, ferroping ghi hai cảnh báo lúc khởi động và cả hai đều bình thường: `base_url` trỏ về chính máy này (loopback) trong khi container lắng nghe trên mọi địa chỉ, và cookie phiên không được đặt cờ `Secure` vì `base_url` là `http://` thuần. Cả hai biến mất khi `FERROPING_BASE_URL` là một URL `https://` thật, như trong triển khai thực tế (xem [Triển khai](#triển-khai)).
@@ -634,6 +665,11 @@ file backup với quyền 0600, nên chỉ user của nó (và root) đọc đư
 Cách tính nằm ở [`docs/operations.md`](docs/operations.md#capacity).
 
 ## Nâng cấp
+
+**Cài bằng bộ cài (deploy kit):** với bản vá, chạy `docker compose pull && docker
+compose up -d` trong thư mục cài (file Compose dùng tag minor, như `0.5`). Với bản minor
+mới, tải bộ cài mới và chạy `setup.sh` của nó: script sao lưu database, đổi tag image,
+khởi động lại và chờ health check (xem [`deploy/README.md`](deploy/README.md#upgrade)).
 
 Migration chạy khi khởi động. Hãy sao lưu trước (`ferroping backup`). Không hỗ trợ quay
 lại bản cũ sau khi đã có migration mới: hãy khôi phục bản sao lưu trước khi nâng cấp
