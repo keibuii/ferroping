@@ -2,6 +2,15 @@
 # Every question setup.sh asks Docker, one function each. Keeping the exact commands
 # here lets the tests answer them with a fake `docker`.
 
+# require_docker: stop with a hint unless docker and Compose v2 work for this user.
+require_docker() {
+    command -v docker >/dev/null 2>&1 || die "docker is not installed"
+    docker_reachable ||
+        die "cannot reach the Docker daemon: run with sudo, or add your user to the docker group"
+    compose_available ||
+        die "Docker Compose v2 is missing (the 'docker compose' command): install docker-compose-plugin"
+}
+
 docker_reachable() { docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; }
 
 compose_available() { docker compose version --short >/dev/null 2>&1; }

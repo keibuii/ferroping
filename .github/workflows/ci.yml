@@ -72,7 +72,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
-        run: shellcheck deploy/setup.sh deploy/lib/*.sh deploy/tests/*.sh deploy/tests/fake-docker deploy/tests/cases/*/*.sh .github/scripts/package-deploy-kit.sh
+        run: shellcheck deploy/setup.sh deploy/update.sh deploy/lib/*.sh deploy/tests/*.sh deploy/tests/fake-docker deploy/tests/fake-curl deploy/tests/cases/*/*.sh .github/scripts/package-deploy-kit.sh
       - name: Test cases
         run: deploy/tests/run.sh
       # check-config of the latest published image: the kit's generated settings must

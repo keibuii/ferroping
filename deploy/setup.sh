@@ -44,14 +44,6 @@ image_tag() {
     fi
 }
 
-check_preconditions() {
-    command -v docker >/dev/null 2>&1 || die "docker is not installed"
-    docker_reachable ||
-        die "cannot reach the Docker daemon: run with sudo, or add your user to the docker group"
-    compose_available ||
-        die "Docker Compose v2 is missing (the 'docker compose' command): install docker-compose-plugin"
-}
-
 # normalize_domain TEXT: lowercase, without scheme or trailing slash; fails when the
 # rest is not a host name.
 normalize_domain() {
@@ -111,6 +103,11 @@ choose_install_dir() {
     dir=${ANSWER/#\~/$HOME}
     mkdir -p "$dir" || die "cannot create $dir"
     dir=$(cd "$dir" && pwd -P)
+    # Compose reads .env as the user running it: an install made with sudo has a
+    # root-only .env, so it must be changed with sudo too.
+    if [[ -e $dir/.env && ! -r $dir/.env ]]; then
+        die "this install was made with sudo ($dir/.env is root's): run sudo ./setup.sh"
+    fi
     if [[ $dir != "$(cd "$SCRIPT_DIR" && pwd -P)" ]]; then
         local f
         for f in setup.sh update.sh README.md lib; do
@@ -305,16 +302,18 @@ print_summary() {
     say "  curl -I https://$DOMAIN/livez        # 200 once DNS (and your proxy) point here"
     say "  Open https://$DOMAIN, log in, create a check, then send a test ping:"
     say "  curl -fsS https://$DOMAIN/ping/<ping-key>"
+    local sudo=''
+    ((EUID == 0)) && sudo='sudo '
     heading "Later"
-    say "  Patch releases:  docker compose pull && docker compose up -d   (in this folder)"
-    say "  New versions:    download the new deploy kit and run its setup.sh"
+    say "  Updates:         cd $PWD && ${sudo}./update.sh"
+    say "                   (patch releases: a new image; new versions: the new kit, after asking)"
     say "  Backups:         back up the ferroping-data volume, including secret.key:"
     say "                   docker compose exec ferroping /ferroping backup /data/backup.db"
 }
 
 main() {
     image_tag
-    check_preconditions
+    require_docker
     upgrade_check
     ask_questions
     [[ $MODE == standalone ]] && ports_in_use_warning

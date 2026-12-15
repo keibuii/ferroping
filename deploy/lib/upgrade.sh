@@ -160,7 +160,8 @@ upgrade_check() {
         newer)
             say "What changed: $CHANGELOG_URL"
             say "Read it first: a minor release before 1.0 can change defaults."
-            if ask_yes_no "$prompt" y; then
+            # update.sh has already asked (FERROPING_UPGRADE_YES=1).
+            if [[ ${FERROPING_UPGRADE_YES:-} == 1 ]] || ask_yes_no "$prompt" y; then
                 do_upgrade
                 exit 0
             fi

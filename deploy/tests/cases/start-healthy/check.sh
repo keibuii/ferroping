@@ -5,7 +5,7 @@ password=$(sed -n 's/^FERROPING_ADMIN_PASSWORD=//p' .env)
 # The summary comes in this order.
 last=0
 for want in "Admin password: $password" "reverse_proxy ferroping:7464" "https://ping.example.com/livez" \
-    "docker compose pull && docker compose up -d" "back up the ferroping-data volume" "secret.key"; do
+    "./update.sh" "back up the ferroping-data volume" "secret.key"; do
     n=$(grep -nF -- "$want" "$OUTPUT" | tail -1 | cut -d: -f1)
     [[ -n $n ]] || { echo "missing: $want"; exit 1; }
     ((n >= last)) || { echo "out of order: $want"; exit 1; }

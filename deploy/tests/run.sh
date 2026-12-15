@@ -13,6 +13,11 @@
 #   workdir         subdir of the working dir to run from (optional)
 #   kit-tag         stamp setup.sh with this image tag (optional; default: unstamped)
 #   kit-dir-name    run from inside a copy of the kit in <work>/<this name> (optional)
+#   entry           the kit script to run (optional, default setup.sh; e.g. update.sh)
+#   latest-tag      the newest release for the fake curl; a deploy kit for it is
+#                   packaged with .github/scripts/package-deploy-kit.sh (optional)
+#   bad-sums        serve a SHA256SUMS that does not match (optional)
+#   offline         the fake curl fails every call (optional)
 #   expected/       files that must match byte for byte afterwards (optional)
 #   expect-exit     expected exit status (optional, default 0)
 #   expect-output   fixed strings that must appear in the output (optional)
@@ -30,6 +35,20 @@ run_case() {
     work=$tmp/work
     mkdir -p "$work" "$tmp/bin"
     ln -s "$TESTS_DIR/fake-docker" "$tmp/bin/docker"
+    ln -s "$TESTS_DIR/fake-curl" "$tmp/bin/curl"
+    local latest='' offline=''
+    [[ -f $case_dir/offline ]] && offline=1
+    if [[ -f $case_dir/latest-tag ]]; then
+        latest=$(cat "$case_dir/latest-tag")
+        mkdir -p "$tmp/release"
+        "$DEPLOY_DIR/../.github/scripts/package-deploy-kit.sh" "$latest" "$tmp/release" >/dev/null
+        (
+            cd "$tmp/release"
+            if command -v sha256sum >/dev/null; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi |
+                sed 's|  \./|  |' >SHA256SUMS
+            [[ -f $case_dir/bad-sums ]] && sed -i.orig 's/^./0/' SHA256SUMS && rm -f SHA256SUMS.orig
+        )
+    fi
     [[ -d $case_dir/pre ]] && cp -R "$case_dir/pre/." "$work/"
     [[ -f $case_dir/prepare.sh ]] && (cd "$work" && bash "$case_dir/prepare.sh")
 
@@ -39,12 +58,15 @@ run_case() {
         kit=$tmp/kit
         [[ -f $case_dir/kit-dir-name ]] && kit=$work/$(cat "$case_dir/kit-dir-name")
         mkdir -p "$kit"
-        cp -R "$DEPLOY_DIR/setup.sh" "$DEPLOY_DIR/lib" "$kit/"
+        cp -R "$DEPLOY_DIR/setup.sh" "$DEPLOY_DIR/update.sh" "$DEPLOY_DIR/lib" "$kit/"
         if [[ -f $case_dir/kit-tag ]]; then
             sed -i.orig "s/__IMAGE_TAG__/$(cat "$case_dir/kit-tag")/" "$kit/setup.sh"
             rm -f "$kit/setup.sh.orig"
         fi
     fi
+
+    local entry=setup.sh
+    [[ -f $case_dir/entry ]] && entry=$(cat "$case_dir/entry")
 
     run_dir=$work
     [[ -f $case_dir/workdir ]] && run_dir=$work/$(cat "$case_dir/workdir")
@@ -56,8 +78,9 @@ run_case() {
         PATH="$tmp/bin:$PATH" WORK="$work" HOME="$work/home" \
             FAKE_SCENARIO="$case_dir/scenario.sh" FAKE_TESTS_DIR="$TESTS_DIR" \
             FAKE_DOCKER_LOG="$run_dir/docker-calls.txt" \
+            FAKE_LATEST_TAG="$latest" FAKE_RELEASE_DIR="$tmp/release" FAKE_OFFLINE="$offline" \
             SETUP_NOW=20261215-120000 SETUP_POLL_SECONDS=0 SETUP_HEALTH_TIMEOUT=1 \
-            bash "$kit/setup.sh" <"$case_dir/answers" >"$tmp/output" 2>&1
+            bash "$kit/$entry" <"$case_dir/answers" >"$tmp/output" 2>&1
     ) || code=$?
 
     local want_exit=0

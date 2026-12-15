@@ -21,7 +21,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/$name"
-cp -R "$repo/deploy/setup.sh" "$repo/deploy/lib" "$repo/deploy/README.md" "$work/$name/"
+cp -R "$repo/deploy/setup.sh" "$repo/deploy/update.sh" "$repo/deploy/lib" "$repo/deploy/README.md" "$work/$name/"
 sed -i.orig "s/^FERROPING_IMAGE_TAG=\"__IMAGE_TAG__\"$/FERROPING_IMAGE_TAG=\"$tag\"/" "$work/$name/setup.sh"
 rm "$work/$name/setup.sh.orig"
 grep -qx "FERROPING_IMAGE_TAG=\"$tag\"" "$work/$name/setup.sh" ||
