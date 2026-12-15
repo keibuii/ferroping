@@ -46,7 +46,12 @@ run_case() {
             cd "$tmp/release"
             if command -v sha256sum >/dev/null; then sha256sum ./*.tar.gz; else shasum -a 256 ./*.tar.gz; fi |
                 sed 's|  \./|  |' >SHA256SUMS
-            [[ -f $case_dir/bad-sums ]] && sed -i.orig 's/^./0/' SHA256SUMS && rm -f SHA256SUMS.orig
+            # A whole wrong hash (64 zeros): changing one character could leave it
+            # unchanged, when the real hash already has that character there.
+            if [[ -f $case_dir/bad-sums ]]; then
+                awk '{ printf "%064d  %s\n", 0, $2 }' SHA256SUMS >SHA256SUMS.bad
+                mv SHA256SUMS.bad SHA256SUMS
+            fi
         )
     fi
     [[ -d $case_dir/pre ]] && cp -R "$case_dir/pre/." "$work/"
