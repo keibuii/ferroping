@@ -70,6 +70,15 @@ host_timezone() {
     printf '%s' "${tz:-UTC}"
 }
 
+# valid_timezone NAME: an IANA zone name; checked against the host's zoneinfo when it
+# has one (ferroping rejects an unknown zone at startup, which setup would only see as
+# a failed health check).
+valid_timezone() {
+    [[ $1 =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] || return 1
+    [[ -d /usr/share/zoneinfo ]] || return 0
+    [[ -f /usr/share/zoneinfo/$1 ]]
+}
+
 ports_in_use_warning() {
     command -v ss >/dev/null 2>&1 || return 0
     local listening
@@ -100,13 +109,17 @@ ask_questions() {
     if [[ $MODE == standalone ]]; then
         while true; do
             ask "Email for Let's Encrypt (expiry notices)"
-            [[ $ANSWER == ?*@?*.?* && $ANSWER != *[[:space:]]* ]] && break
+            [[ $ANSWER == ?*@?*.?* && $ANSWER != *[[:space:]\"\$\\]* ]] && break
             say "That does not look like an email address."
         done
         EMAIL=$ANSWER
     fi
 
-    ask "Time zone for alerts and the dashboard" "$(host_timezone)"
+    while true; do
+        ask "Time zone for alerts and the dashboard" "$(host_timezone)"
+        valid_timezone "$ANSWER" && break
+        say "That is an unknown time zone: use a name like Asia/Ho_Chi_Minh, Europe/Berlin or UTC."
+    done
     TIMEZONE=$ANSWER
 }
 
@@ -236,10 +249,10 @@ start_and_wait() {
     heading "Starting ferroping"
     compose_up --project-directory "$PWD" || die "docker compose up failed"
     printf 'Waiting for the health check'
-    if ! wait_healthy ferroping 60; then
+    if ! wait_healthy ferroping 120; then
         echo
         compose_logs_tail --project-directory "$PWD" || true
-        die "ferroping did not become healthy within 60 s: see the log above, or run docker compose logs -f"
+        die "ferroping did not become healthy within 120 s: see the log above, or run docker compose logs -f"
     fi
     echo " healthy."
 }
