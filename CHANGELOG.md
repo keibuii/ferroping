@@ -15,9 +15,10 @@ All notable changes to this project are documented here. The format follows
   prints the config to paste into the proxy. You choose the install folder; the kit
   copies itself there, and `./update.sh` in that folder later updates ferroping: a new
   image for a patch release, or, for a new minor version, the new kit (checksum
-  checked, after asking) and an in-place upgrade with a backup, the new image tag, a
+  checked, and its build attestation when `gh` is logged in; after asking) and an in-place upgrade with a backup, the new image tag, a
   restart and a health check. The README's quick start now uses the kit instead of
-  `docker run`. See `deploy/README.md`.
+  `docker run`. In standalone mode `/metrics` faces the internet, so the kit sets a
+  random `FERROPING_METRICS_TOKEN`. See `deploy/README.md`.
 
 ### Fixed
 

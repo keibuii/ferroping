@@ -692,7 +692,7 @@ The derivation is in [`docs/operations.md`](docs/operations.md#capacity).
 
 **Installed with the deploy kit:** run `./update.sh` in the install folder. A patch
 release only needs the new image (the Compose file uses the minor tag, such as `0.5`).
-For a new minor version it downloads the new kit, checks its checksum and asks, then
+For a new minor version it downloads the new kit, checks its checksum (and its build attestation when `gh` is logged in) and asks, then
 backs up the database, changes the image tag, restarts and waits for the health check
 (see [`deploy/README.md`](deploy/README.md#update)).
 

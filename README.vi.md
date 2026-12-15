@@ -672,7 +672,7 @@ Cách tính nằm ở [`docs/operations.md`](docs/operations.md#capacity).
 
 **Cài bằng bộ cài (deploy kit):** chạy `./update.sh` trong thư mục cài. Bản vá chỉ cần
 image mới (file Compose dùng tag minor, như `0.5`). Với bản minor mới, script tải bộ cài
-mới, kiểm tra checksum và hỏi, rồi sao lưu database, đổi tag image, khởi động lại và chờ
+mới, kiểm tra checksum (và attestation của bản build, nếu `gh` đã đăng nhập) và hỏi, rồi sao lưu database, đổi tag image, khởi động lại và chờ
 health check (xem [`deploy/README.md`](deploy/README.md#update)).
 
 Migration chạy khi khởi động. Hãy sao lưu trước (`ferroping backup`). Không hỗ trợ quay

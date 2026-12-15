@@ -18,6 +18,7 @@
 #                   packaged with .github/scripts/package-deploy-kit.sh (optional)
 #   bad-sums        serve a SHA256SUMS that does not match (optional)
 #   offline         the fake curl fails every call (optional)
+#   gh-mode         the fake gh's mode: ok or fail (optional; default: not logged in)
 #   expected/       files that must match byte for byte afterwards (optional)
 #   expect-exit     expected exit status (optional, default 0)
 #   expect-output   fixed strings that must appear in the output (optional)
@@ -36,6 +37,9 @@ run_case() {
     mkdir -p "$work" "$tmp/bin"
     ln -s "$TESTS_DIR/fake-docker" "$tmp/bin/docker"
     ln -s "$TESTS_DIR/fake-curl" "$tmp/bin/curl"
+    ln -s "$TESTS_DIR/fake-gh" "$tmp/bin/gh"
+    local gh_mode=''
+    [[ -f $case_dir/gh-mode ]] && gh_mode=$(cat "$case_dir/gh-mode")
     local latest='' offline=''
     [[ -f $case_dir/offline ]] && offline=1
     if [[ -f $case_dir/latest-tag ]]; then
@@ -84,6 +88,7 @@ run_case() {
             FAKE_SCENARIO="$case_dir/scenario.sh" FAKE_TESTS_DIR="$TESTS_DIR" \
             FAKE_DOCKER_LOG="$run_dir/docker-calls.txt" \
             FAKE_LATEST_TAG="$latest" FAKE_RELEASE_DIR="$tmp/release" FAKE_OFFLINE="$offline" \
+            FAKE_GH_MODE="$gh_mode" \
             SETUP_NOW=20261215-120000 SETUP_POLL_SECONDS=0 SETUP_HEALTH_TIMEOUT=1 \
             bash "$kit/$entry" <"$case_dir/answers" >"$tmp/output" 2>&1
     ) || code=$?

@@ -38,7 +38,7 @@ It writes into the install folder:
 
 | File | What it is |
 |---|---|
-| `.env` | The admin password and API key, random, mode 600. Never overwritten: delete it yourself to get new ones. |
+| `.env` | The admin password, API key and metrics token, random, mode 600. Never overwritten (a missing metrics token is added): delete it yourself to get new ones. In standalone mode `/metrics` faces the internet, so it needs the token as `Authorization: Bearer <token>`. |
 | `docker-compose.yml` | The Compose file for your answers. Running `setup.sh` again asks before replacing it (the old one is kept as `.bak`). |
 | `proxy-config.txt` | The config to add to your proxy, also printed at the end. The script never edits your proxy's files. |
 
@@ -69,7 +69,8 @@ In the install folder:
 - **Patch release** (0.5.0 → 0.5.1): the Compose file uses the minor tag (`0.5`), so
   it pulls the new image and restarts.
 - **New version** (0.5 → 0.6): it downloads the new deploy kit from GitHub, checks its
-  checksum and asks. Then it replaces the kit's files in the folder and upgrades: a
+  checksum (and, when `gh` is logged in, the release's build attestation: proof that
+  this repository's release workflow built it) and asks. Then it replaces the kit's files in the folder and upgrades: a
   backup of the database into the volume, the new image tag in the Compose file (the
   old file is kept as `.bak-<old tag>`), pull, restart, and a wait for the health
   check. If the new version does not come up, it prints the steps to go back; it
