@@ -258,9 +258,12 @@ confirm_replace_compose() {
 write_files() {
     if write_env; then
         ENV_NEW=1
-        say "Wrote .env with a new admin password and API key (mode 600)."
+        say "Wrote .env with a new admin password, API key and metrics token (mode 600)."
     else
         say "Kept the existing .env (its passwords stay as they are)."
+        if [[ $MODE == standalone ]] && add_metrics_token; then
+            say "Added a metrics token to .env: /metrics needs it in standalone mode."
+        fi
     fi
     render_compose | write_file docker-compose.yml
     say "Wrote docker-compose.yml."
@@ -309,6 +312,10 @@ print_summary() {
     say "                   (patch releases: a new image; new versions: the new kit, after asking)"
     say "  Backups:         back up the ferroping-data volume, including secret.key:"
     say "                   docker compose exec ferroping /ferroping backup /data/backup.db"
+    if [[ $MODE == standalone ]]; then
+        say "  Metrics:         /metrics needs FERROPING_METRICS_TOKEN from .env as a bearer token:"
+        say "                   curl -H \"Authorization: Bearer \$TOKEN\" https://$DOMAIN/metrics"
+    fi
 }
 
 main() {

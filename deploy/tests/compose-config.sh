@@ -13,7 +13,7 @@ while IFS= read -r file; do
     # Only files the script generates (some cases keep a stand-in like "# old").
     grep -q '^name: ferroping$' "$file" || continue
     count=$((count + 1))
-    if ! out=$(FERROPING_ADMIN_PASSWORD=x FERROPING_API_KEY=y docker compose -f "$file" config -q 2>&1); then
+    if ! out=$(FERROPING_ADMIN_PASSWORD=x FERROPING_API_KEY=y FERROPING_METRICS_TOKEN=z docker compose -f "$file" config -q 2>&1); then
         echo "FAIL ${file#"$TESTS_DIR/"}"
         printf '  %s\n' "$out"
         failed=$((failed + 1))
@@ -21,7 +21,7 @@ while IFS= read -r file; do
     fi
     if [[ -n ${CHECK_CONFIG_IMAGE:-} ]]; then
         env_file=$(mktemp)
-        FERROPING_ADMIN_PASSWORD=x FERROPING_API_KEY=y docker compose -f "$file" config --format json |
+        FERROPING_ADMIN_PASSWORD=x FERROPING_API_KEY=y FERROPING_METRICS_TOKEN=z docker compose -f "$file" config --format json |
             jq -r '.services.ferroping.environment | to_entries[] | "\(.key)=\(.value)"' >"$env_file"
         if ! out=$(docker run --rm --env-file "$env_file" "$CHECK_CONFIG_IMAGE" check-config 2>&1); then
             echo "FAIL ${file#"$TESTS_DIR/"} (check-config)"

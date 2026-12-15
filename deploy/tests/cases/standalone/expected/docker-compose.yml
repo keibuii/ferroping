@@ -18,6 +18,8 @@ services:
       FERROPING_HTTP_REDIRECT_LISTEN: "0.0.0.0:8080"
       FERROPING_ACME_DOMAINS: "ping.example.com"
       FERROPING_ACME_EMAIL: "you@example.com"
+      # /metrics is reachable from the internet here: it needs this token.
+      FERROPING_METRICS_TOKEN: "${FERROPING_METRICS_TOKEN:?set FERROPING_METRICS_TOKEN}"
     volumes:
       - ferroping-data:/data
     healthcheck:

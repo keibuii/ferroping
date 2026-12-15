@@ -33,7 +33,15 @@ write_env() {
         echo "# ferroping secrets, written by setup.sh. Keep this file private."
         echo "FERROPING_ADMIN_PASSWORD=$(random_hex 16)"
         echo "FERROPING_API_KEY=$(random_hex 32)"
+        echo "FERROPING_METRICS_TOKEN=$(random_hex 32)"
     } | write_file .env 600
+}
+
+# add_metrics_token: an .env from an older kit has no metrics token; add one (an
+# append keeps the file's mode and owner). Returns 1 when it was already there.
+add_metrics_token() {
+    grep -q '^FERROPING_METRICS_TOKEN=' .env && return 1
+    echo "FERROPING_METRICS_TOKEN=$(random_hex 32)" >>.env
 }
 
 render_compose() {
@@ -75,6 +83,8 @@ EOF_YAML
       FERROPING_HTTP_REDIRECT_LISTEN: "0.0.0.0:8080"
       FERROPING_ACME_DOMAINS: "${DOMAIN}"
       FERROPING_ACME_EMAIL: "${EMAIL}"
+      # /metrics is reachable from the internet here: it needs this token.
+      FERROPING_METRICS_TOKEN: "\${FERROPING_METRICS_TOKEN:?set FERROPING_METRICS_TOKEN}"
 EOF_YAML
     else
         printf '      FERROPING_TRUSTED_PROXIES: "%s"\n' "$TRUSTED"
