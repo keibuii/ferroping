@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **The example Compose files pull the current image.** `examples/docker-compose*.yml`
+  still pinned `ghcr.io/keibuii/ferroping:0.1`; they now use `:0.4`.
+
 ## [0.4.1] - 2026-12-06
 
 ### Fixed
