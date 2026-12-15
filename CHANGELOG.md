@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-16
+
 ### Fixed
 
 - Dashboard: the check form hid its **Notify** section until a channel existed, so
