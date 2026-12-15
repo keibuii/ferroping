@@ -15,4 +15,37 @@ base_respond() {
     esac
 }
 
-respond() { base_respond "$@"; }
+# world_respond: answers from variables a scenario.sh sets (all optional):
+#   RUNNING                 docker ps lines, "name\timage\n" (printf %b escapes)
+#   NETWORKS                user network names, space-separated (bridge/host/none are implied)
+#   NET_<n>_SUBNETS         subnets of network <n> (dashes in <n> become underscores)
+#   NET_<n>_GATEWAYS        its gateways
+#   NET_<n>_MEMBERS         its containers
+#   CNET_<c>_MODE           NetworkMode of container <c> (default: bridge)
+#   CNET_<c>_NETS           networks of container <c>
+#   VOLUME_PROJECT          when set (even empty), volume ferroping-data exists with
+#                           this com.docker.compose.project label
+# Anything else goes to base_respond.
+world_respond() {
+    local var
+    case "$*" in
+        "ps --format "*) printf '%b' "${RUNNING:-}" ;;
+        "network ls --format "*)
+            printf 'bridge\nhost\nnone\n'
+            for var in ${NETWORKS:-}; do echo "$var"; done
+            ;;
+        "network inspect "*" --format "*Subnet*) var=NET_${3//-/_}_SUBNETS; echo "${!var-}" ;;
+        "network inspect "*" --format "*Gateway*) var=NET_${3//-/_}_GATEWAYS; echo "${!var-}" ;;
+        "network inspect "*" --format "*Containers*) var=NET_${3//-/_}_MEMBERS; echo "${!var-}" ;;
+        "network inspect "*) [[ " ${NETWORKS:-} " == *" $3 "* ]] ;;
+        "container inspect "*" --format {{.HostConfig.NetworkMode}}") var=CNET_${3//-/_}_MODE; echo "${!var:-bridge}" ;;
+        "container inspect "*" --format "*NetworkSettings.Networks*) var=CNET_${3//-/_}_NETS; echo "${!var-}" ;;
+        "volume inspect ferroping-data "*)
+            [[ -v VOLUME_PROJECT ]] || return 1
+            echo "$VOLUME_PROJECT"
+            ;;
+        *) base_respond "$@" ;;
+    esac
+}
+
+respond() { world_respond "$@"; }

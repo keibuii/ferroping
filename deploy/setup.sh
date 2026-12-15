@@ -24,7 +24,12 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=deploy/lib/render.sh
 . "$SCRIPT_DIR/lib/render.sh"
 
-MODE='' DOMAIN='' EMAIL='' TIMEZONE='' IMAGE_TAG=''
+MODE='' DOMAIN='' EMAIL='' TIMEZONE='' IMAGE_TAG='' VOLUME_EXTERNAL=0
+# Proxy mode only. PROXY: caddy|nginx|other. PROXY_WHERE: docker|host (where its
+# traffic comes from; a Docker proxy with host networking counts as host).
+PROXY='' PROXY_IN_DOCKER=0 PROXY_WHERE='' PROXY_CONTAINER=''
+NETWORK='' NETWORK_NEW=0 PUBLISH_PORT=0 TRUSTED='' UPSTREAM=''
+NEW_NETWORK=ferroping-net
 
 image_tag() {
     # Split so the release job's substitution never rewrites this comparison.
@@ -87,6 +92,8 @@ ask_questions() {
         say "That is not a valid domain name: type only the host, like ping.example.com."
     done
 
+    [[ $MODE == proxy ]] && ask_proxy
+
     if [[ $MODE == standalone ]]; then
         while true; do
             ask "Email for Let's Encrypt (expiry notices)"
@@ -98,6 +105,94 @@ ask_questions() {
 
     ask "Time zone for alerts and the dashboard" "$(host_timezone)"
     TIMEZONE=$ANSWER
+}
+
+# join_words WORDS...: the words joined with commas.
+join_words() {
+    local IFS=,
+    printf '%s' "$*"
+}
+
+ask_proxy() {
+    heading "Your reverse proxy"
+    ask_choice "Which proxy?" 1 "1=Caddy" "2=nginx" "3=Other"
+    case $ANSWER in
+        1) PROXY=caddy ;;
+        2) PROXY=nginx ;;
+        3) PROXY=other ;;
+    esac
+    ask_choice "Where does it run?" 1 "1=In Docker" "2=On this host (installed with apt, systemd, ...)"
+    if [[ $ANSWER == 1 ]]; then
+        PROXY_IN_DOCKER=1
+        PROXY_WHERE=docker
+        [[ $PROXY != other ]] && PROXY_CONTAINER=$(find_proxy_container "$PROXY")
+        if [[ -n $PROXY_CONTAINER && $(container_network_mode "$PROXY_CONTAINER" 2>/dev/null) == host ]]; then
+            say "Your $PROXY container ($PROXY_CONTAINER) uses host networking: it reaches ferroping on 127.0.0.1:7464."
+            PROXY_WHERE=host
+        fi
+    else
+        PROXY_WHERE=host
+    fi
+
+    if [[ $PROXY_WHERE == host ]]; then
+        # The proxy connects to the published port on 127.0.0.1; Docker forwards it
+        # from the network's gateway, so that is the address to trust.
+        NETWORK=$NEW_NETWORK
+        ensure_network "$NETWORK"
+        PUBLISH_PORT=1
+        TRUSTED=$(network_gateway "$NETWORK") || die "cannot read the gateway of network $NETWORK"
+        UPSTREAM=127.0.0.1:7464
+    else
+        ask_network
+        UPSTREAM=ferroping:7464
+    fi
+}
+
+# ask_network: pick the Docker network ferroping shares with the proxy.
+ask_network() {
+    local names=() proxy_nets='' default=n options=() member_list=() i name subnets members marker
+    mapfile -t names < <(list_networks)
+    [[ -n $PROXY_CONTAINER ]] && proxy_nets=" $(container_networks "$PROXY_CONTAINER" 2>/dev/null || true) "
+    for i in "${!names[@]}"; do
+        name=${names[$i]}
+        subnets=$(network_subnets "$name" 2>/dev/null || true)
+        members=$(network_containers "$name" 2>/dev/null || true)
+        marker=''
+        if [[ $proxy_nets == *" $name "* ]]; then
+            marker=' (your proxy is here)'
+            [[ $default == n ]] && default=$((i + 1))
+        fi
+        read -ra member_list <<<"$members"
+        [[ ${#member_list[@]} -gt 0 ]] && members="  (containers: $(join_words "${member_list[@]}"))"
+        options+=("$((i + 1))=$name  ${subnets% }$members$marker")
+    done
+    options+=("n=Create a new network \"$NEW_NETWORK\" (attach your proxy to it afterwards)")
+
+    heading "Docker network"
+    say "ferroping and your proxy must share a Docker network."
+    ask_choice "Which network?" "$default" "${options[@]}"
+    if [[ $ANSWER == n ]]; then
+        NETWORK=$NEW_NETWORK
+        NETWORK_NEW=1
+        ensure_network "$NETWORK"
+    else
+        NETWORK=${names[$((ANSWER - 1))]}
+        warn "every container on this network can set X-Forwarded-For (the client IP ferroping records and rate-limits by); keep only your proxy and ferroping on it if you can"
+    fi
+    # shellcheck disable=SC2046 # split the subnets into words on purpose
+    TRUSTED=$(join_words $(network_subnets "$NETWORK"))
+    [[ -n $TRUSTED ]] || die "cannot read the subnet of network $NETWORK"
+}
+
+# check_volume: reuse an existing ferroping-data volume, never replace it.
+check_volume() {
+    local project
+    project=$(volume_compose_project ferroping-data) || return 0
+    say "Found volume ferroping-data, it will be reused with its data."
+    # Not created by Compose (e.g. by docker run): declare it external, so Compose
+    # uses it without a warning.
+    [[ -z $project ]] && VOLUME_EXTERNAL=1
+    return 0
 }
 
 # confirm_replace_compose: asks before replacing an existing docker-compose.yml;
@@ -128,6 +223,7 @@ main() {
     ask_questions
     [[ $MODE == standalone ]] && ports_in_use_warning
     confirm_replace_compose
+    check_volume
     write_files
 
     if ask_yes_no "Start ferroping now?" y; then

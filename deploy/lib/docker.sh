@@ -16,3 +16,48 @@ container_labels() {
 volume_compose_project() {
     docker volume inspect "$1" --format '{{index .Labels "com.docker.compose.project"}}' 2>/dev/null
 }
+
+# list_networks: user-defined networks, one per line (bridge, host and none are left
+# out: the default bridge has no DNS, so a proxy could not reach ferroping by name).
+list_networks() {
+    docker network ls --format '{{.Name}}' | grep -vxE 'bridge|host|none' || true
+}
+
+network_subnets() {
+    docker network inspect "$1" --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
+}
+
+network_gateway() {
+    local gw
+    for gw in $(docker network inspect "$1" --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}'); do
+        [[ $gw == *.* ]] && { echo "$gw"; return 0; }
+    done
+    return 1
+}
+
+network_containers() {
+    docker network inspect "$1" --format '{{range .Containers}}{{.Name}} {{end}}'
+}
+
+# find_proxy_container KIND: name of the first running container whose image name
+# contains KIND (caddy or nginx); empty when none.
+find_proxy_container() {
+    local name image
+    while IFS=$'\t' read -r name image; do
+        [[ $image == *"$1"* ]] && { echo "$name"; return 0; }
+    done < <(docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null || true)
+    return 0
+}
+
+container_network_mode() {
+    docker container inspect "$1" --format '{{.HostConfig.NetworkMode}}'
+}
+
+container_networks() {
+    docker container inspect "$1" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+}
+
+# ensure_network NAME: create the network unless it exists (Docker picks a free subnet).
+ensure_network() {
+    docker network inspect "$1" >/dev/null 2>&1 || docker network create "$1" >/dev/null
+}
