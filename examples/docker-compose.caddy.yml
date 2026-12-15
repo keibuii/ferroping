@@ -10,7 +10,7 @@ services:
       - caddy-data:/data
   ferroping:
     networks: [internal]
-    image: ghcr.io/keibuii/ferroping:0.1
+    image: ghcr.io/keibuii/ferroping:0.4
     restart: unless-stopped
     environment:
       FERROPING_BASE_URL: "https://ping.example.com"
