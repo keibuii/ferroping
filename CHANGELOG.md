@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
 ### Fixed
 
 - Deploy kit: on a second run, `setup.sh` offered to create the `ferroping-net`
