@@ -24,6 +24,7 @@ base_respond() {
 #   NET_<n>_MEMBERS         its containers
 #   CNET_<c>_MODE           NetworkMode of container <c> (default: bridge)
 #   CNET_<c>_NETS           networks of container <c>
+#   FERROPING_LABELS        labels JSON of an existing ferroping container (unset: none)
 #   HEALTH                  health of the ferroping container (default: healthy)
 #   VOLUME_PROJECT          when set (even empty), volume ferroping-data exists with
 #                           this com.docker.compose.project label
@@ -40,6 +41,10 @@ world_respond() {
         "network inspect "*" --format "*Gateway*) var=NET_${3//-/_}_GATEWAYS; echo "${!var-}" ;;
         "network inspect "*" --format "*Containers*) var=NET_${3//-/_}_MEMBERS; echo "${!var-}" ;;
         "network inspect "*) [[ " ${NETWORKS:-} " == *" $3 "* ]] ;;
+        "container inspect ferroping --format {{json .Config.Labels}}")
+            [[ -v FERROPING_LABELS ]] || { echo "Error: No such container" >&2; return 1; }
+            echo "$FERROPING_LABELS"
+            ;;
         "container inspect "*" --format {{.HostConfig.NetworkMode}}") var=CNET_${3//-/_}_MODE; echo "${!var:-bridge}" ;;
         "container inspect "*" --format "*NetworkSettings.Networks*) var=CNET_${3//-/_}_NETS; echo "${!var-}" ;;
         "volume inspect ferroping-data "*)

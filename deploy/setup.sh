@@ -23,6 +23,8 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$SCRIPT_DIR/lib/docker.sh"
 # shellcheck source=deploy/lib/render.sh
 . "$SCRIPT_DIR/lib/render.sh"
+# shellcheck source=deploy/lib/upgrade.sh
+. "$SCRIPT_DIR/lib/upgrade.sh"
 
 MODE='' DOMAIN='' EMAIL='' TIMEZONE='' IMAGE_TAG='' VOLUME_EXTERNAL=0
 # Proxy mode only. PROXY: caddy|nginx|other. PROXY_WHERE: docker|host (where its
@@ -265,6 +267,7 @@ print_summary() {
 main() {
     image_tag
     check_preconditions
+    upgrade_check
     ask_questions
     [[ $MODE == standalone ]] && ports_in_use_warning
     confirm_replace_compose
