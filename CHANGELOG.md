@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Dashboard: the check form hid its **Notify** section until a channel existed, so
+  it looked as if checks could not have alerts. The section is now always shown;
+  with no channel yet it links to the new-channel form.
+- Dashboard: the login, check and channel forms are now centered on wide screens.
+
 ## [0.5.1] - 2026-12-15
 
 ### Fixed
