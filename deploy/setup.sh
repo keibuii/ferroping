@@ -199,6 +199,7 @@ ask_proxy() {
 # ask_network: pick the Docker network ferroping shares with the proxy.
 ask_network() {
     local names=() proxy_nets='' default=n options=() member_list=() i name subnets members marker
+    local new_exists=0
     mapfile -t names < <(list_networks)
     [[ -n $PROXY_CONTAINER ]] && proxy_nets=" $(container_networks "$PROXY_CONTAINER" 2>/dev/null || true) "
     for i in "${!names[@]}"; do
@@ -206,6 +207,7 @@ ask_network() {
         subnets=$(network_subnets "$name" 2>/dev/null || true)
         members=$(network_containers "$name" 2>/dev/null || true)
         marker=''
+        [[ $name == "$NEW_NETWORK" ]] && new_exists=$((i + 1))
         if [[ $proxy_nets == *" $name "* ]]; then
             marker=' (your proxy is here)'
             [[ $default == n ]] && default=$((i + 1))
@@ -214,7 +216,12 @@ ask_network() {
         [[ ${#member_list[@]} -gt 0 ]] && members="  (containers: $(join_words "${member_list[@]}"))"
         options+=("$((i + 1))=$name  ${subnets% }$members$marker")
     done
-    options+=("n=Create a new network \"$NEW_NETWORK\" (attach your proxy to it afterwards)")
+    # A run before this one made the network: offer it, not its creation again.
+    if ((new_exists)); then
+        [[ $default == n ]] && default=$new_exists
+    else
+        options+=("n=Create a new network \"$NEW_NETWORK\" (attach your proxy to it afterwards)")
+    fi
 
     heading "Docker network"
     say "ferroping and your proxy must share a Docker network."
