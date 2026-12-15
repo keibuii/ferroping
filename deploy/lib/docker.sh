@@ -61,3 +61,26 @@ container_networks() {
 ensure_network() {
     docker network inspect "$1" >/dev/null 2>&1 || docker network create "$1" >/dev/null
 }
+
+# compose_up DIR: start (or update) the Compose project in DIR.
+compose_up() { docker compose --project-directory "$1" up -d; }
+
+compose_logs_tail() { docker compose --project-directory "$1" logs --tail 30; }
+
+container_health() {
+    docker container inspect "$1" --format '{{.State.Health.Status}}' 2>/dev/null
+}
+
+# wait_healthy NAME SECONDS: poll the container's health check until it reports
+# healthy (status 0) or SECONDS pass (status 1). SETUP_HEALTH_TIMEOUT overrides SECONDS.
+wait_healthy() {
+    local name=$1 timeout=${SETUP_HEALTH_TIMEOUT:-$2} poll=${SETUP_POLL_SECONDS:-2}
+    local deadline=$((SECONDS + timeout)) status
+    while true; do
+        status=$(container_health "$name" || true)
+        [[ $status == healthy ]] && return 0
+        ((SECONDS >= deadline)) && return 1
+        printf '.'
+        sleep "$poll"
+    done
+}

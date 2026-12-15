@@ -30,6 +30,7 @@ MODE='' DOMAIN='' EMAIL='' TIMEZONE='' IMAGE_TAG='' VOLUME_EXTERNAL=0
 PROXY='' PROXY_IN_DOCKER=0 PROXY_WHERE='' PROXY_CONTAINER=''
 NETWORK='' NETWORK_NEW=0 PUBLISH_PORT=0 TRUSTED='' UPSTREAM=''
 NEW_NETWORK=ferroping-net
+ENV_NEW=0
 
 image_tag() {
     # Split so the release job's substitution never rewrites this comparison.
@@ -209,6 +210,7 @@ confirm_replace_compose() {
 
 write_files() {
     if write_env; then
+        ENV_NEW=1
         say "Wrote .env with a new admin password and API key (mode 600)."
     else
         say "Kept the existing .env (its passwords stay as they are)."
@@ -228,6 +230,38 @@ print_proxy_config() {
     cat proxy-config.txt
 }
 
+start_and_wait() {
+    heading "Starting ferroping"
+    compose_up "$PWD" || die "docker compose up failed"
+    printf 'Waiting for the health check'
+    if ! wait_healthy ferroping 60; then
+        echo
+        compose_logs_tail "$PWD" || true
+        die "ferroping did not become healthy within 60 s: see the log above, or run docker compose logs -f"
+    fi
+    echo " healthy."
+}
+
+print_summary() {
+    heading "ferroping is running"
+    if [[ $ENV_NEW == 1 ]]; then
+        say "Admin password: $(sed -n 's/^FERROPING_ADMIN_PASSWORD=//p' .env)"
+        say "(shown once; it is kept in .env, with the API key)"
+    else
+        say "The admin password is in .env (FERROPING_ADMIN_PASSWORD)."
+    fi
+    print_proxy_config
+    heading "Check it"
+    say "  curl -I https://$DOMAIN/livez        # 200 once DNS (and your proxy) point here"
+    say "  Open https://$DOMAIN, log in, create a check, then send a test ping:"
+    say "  curl -fsS https://$DOMAIN/ping/<ping-key>"
+    heading "Later"
+    say "  Patch releases:  docker compose pull && docker compose up -d   (in this folder)"
+    say "  New versions:    download the new deploy kit and run its setup.sh"
+    say "  Backups:         back up the ferroping-data volume, including secret.key:"
+    say "                   docker compose exec ferroping /ferroping backup /data/backup.db"
+}
+
 main() {
     image_tag
     check_preconditions
@@ -237,11 +271,13 @@ main() {
     check_volume
     write_files
 
-    if ask_yes_no "Start ferroping now?" y; then
-        die "starting is not implemented yet"
+    if ! ask_yes_no "Start ferroping now?" y; then
+        say "When you are ready: docker compose up -d"
+        print_proxy_config
+        return 0
     fi
-    say "When you are ready: docker compose up -d"
-    print_proxy_config
+    start_and_wait
+    print_summary
 }
 
 main "$@"

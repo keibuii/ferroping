@@ -7,6 +7,7 @@ base_respond() {
     case "$*" in
         "info "*) echo "27.3.1" ;;
         "compose version"*) echo "2.29.7" ;;
+        "container inspect ferroping --format {{.State.Health.Status}}") echo "${HEALTH:-healthy}" ;;
         "container inspect "*) echo "Error: No such container" >&2; return 1 ;;
         "volume inspect "*) echo "Error: No such volume" >&2; return 1 ;;
         "network inspect "*) echo "Error: No such network" >&2; return 1 ;;
@@ -23,6 +24,7 @@ base_respond() {
 #   NET_<n>_MEMBERS         its containers
 #   CNET_<c>_MODE           NetworkMode of container <c> (default: bridge)
 #   CNET_<c>_NETS           networks of container <c>
+#   HEALTH                  health of the ferroping container (default: healthy)
 #   VOLUME_PROJECT          when set (even empty), volume ferroping-data exists with
 #                           this com.docker.compose.project label
 # Anything else goes to base_respond.
