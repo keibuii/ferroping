@@ -104,3 +104,149 @@ EOF_YAML
         printf '    external: true\n'
     fi
 }
+
+# render_proxy_config: the snippet for the user's proxy (MODE=proxy). Reads PROXY,
+# PROXY_IN_DOCKER, PROXY_CONTAINER, NETWORK, NETWORK_NEW, UPSTREAM, DOMAIN.
+render_proxy_config() {
+    local container=${PROXY_CONTAINER:-<your-proxy-container>}
+    if [[ $NETWORK_NEW == 1 ]]; then
+        render_attach "$container"
+    fi
+    case $PROXY in
+        caddy) render_caddy "$container" ;;
+        nginx) render_nginx "$container" ;;
+        other) render_other ;;
+    esac
+}
+
+render_attach() {
+    cat <<EOF_TXT
+== First, attach your proxy to the Docker network $NETWORK ==
+
+If your proxy runs with Docker Compose, add the network to its service:
+
+    networks:
+      - default        # keep the networks it already uses
+      - $NETWORK
+
+and declare it at the end of its Compose file:
+
+    networks:
+      $NETWORK:
+        external: true
+
+then run "docker compose up -d" in its folder. For a container started with
+"docker run" instead (lost if the container is recreated):
+
+    docker network connect $NETWORK $1
+
+EOF_TXT
+}
+
+render_caddy() {
+    cat <<EOF_TXT
+== Caddy: add this site block to your Caddyfile ==
+
+$DOMAIN {
+	# Ping URLs hold secret keys: keep them out of the access log.
+	@ping path /ping/*
+	log_skip @ping
+	log
+
+	# /metrics is not for the public internet.
+	@metrics path /metrics
+	respond @metrics 403
+
+	reverse_proxy $UPSTREAM
+}
+
+== Then check the config and reload Caddy ==
+
+EOF_TXT
+    if [[ $PROXY_IN_DOCKER == 1 ]]; then
+        echo "docker exec $1 caddy validate --config /etc/caddy/Caddyfile"
+        echo "docker exec $1 caddy reload --config /etc/caddy/Caddyfile"
+    else
+        echo "sudo caddy validate --config /etc/caddy/Caddyfile"
+        echo "sudo systemctl reload caddy"
+    fi
+}
+
+render_nginx() {
+    # nginx variables ($host, ...) stay literal: only DOMAIN and UPSTREAM expand.
+    cat <<EOF_TXT
+== nginx: add this to your config (e.g. /etc/nginx/sites-available/ferroping) ==
+
+upstream ferroping {
+    server $UPSTREAM;
+    keepalive 64;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name $DOMAIN;
+    ssl_certificate     /etc/letsencrypt/live/$DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$DOMAIN/privkey.pem;
+
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host \$host;
+    # Overwrite, never append: ferroping trusts this header from the proxy.
+    proxy_set_header X-Forwarded-For \$remote_addr;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+
+    # Ping URLs hold secret keys: keep them out of the access log.
+    location /ping/ {
+        access_log off;
+        client_max_body_size 1m;
+        proxy_pass http://ferroping;
+    }
+
+    # /metrics is not for the public internet.
+    location = /metrics {
+        return 403;
+    }
+
+    location / {
+        proxy_pass http://ferroping;
+    }
+}
+
+server {
+    listen 80;
+    server_name $DOMAIN;
+    return 308 https://\$host\$request_uri;
+}
+
+EOF_TXT
+    if [[ $PROXY_IN_DOCKER == 1 ]]; then
+        cat <<EOF_TXT
+== Then point ssl_certificate at your certificate inside the container, check and reload nginx ==
+
+docker exec $1 nginx -t && docker exec $1 nginx -s reload
+EOF_TXT
+    else
+        cat <<EOF_TXT
+== Then get a certificate (if you have none), check the config and reload nginx ==
+
+sudo certbot certonly --nginx -d $DOMAIN
+sudo nginx -t && sudo systemctl reload nginx
+EOF_TXT
+    fi
+}
+
+render_other() {
+    cat <<EOF_TXT
+== Your proxy: forward https://$DOMAIN to ferroping ==
+
+Upstream: http://$UPSTREAM
+
+- forward the Host header unchanged;
+- set X-Forwarded-For to the client's address (overwrite it, never append to what
+  the client sent: ferroping trusts this header from your proxy);
+- set X-Forwarded-Proto to https;
+- keep /ping/* requests out of the access log (the URLs hold secret keys);
+- answer 403 for /metrics (it is not for the public internet).
+EOF_TXT
+}

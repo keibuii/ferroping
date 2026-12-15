@@ -215,6 +215,17 @@ write_files() {
     fi
     render_compose | write_file docker-compose.yml
     say "Wrote docker-compose.yml."
+    if [[ $MODE == proxy ]]; then
+        render_proxy_config | write_file proxy-config.txt
+        say "Wrote proxy-config.txt."
+    fi
+}
+
+print_proxy_config() {
+    [[ $MODE == proxy ]] || return 0
+    heading "Configure your proxy (also saved in proxy-config.txt)"
+    echo
+    cat proxy-config.txt
 }
 
 main() {
@@ -230,6 +241,7 @@ main() {
         die "starting is not implemented yet"
     fi
     say "When you are ready: docker compose up -d"
+    print_proxy_config
 }
 
 main "$@"
