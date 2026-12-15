@@ -7,7 +7,7 @@ base_respond() {
     case "$*" in
         "info "*) echo "27.3.1" ;;
         "compose version"*) echo "2.29.7" ;;
-        "container inspect ferroping --format {{.State.Health.Status}}") echo "${HEALTH:-healthy}" ;;
+        "container inspect "*" --format {{.State.Health.Status}}") echo "${HEALTH:-healthy}" ;;
         "container inspect "*) echo "Error: No such container" >&2; return 1 ;;
         "volume inspect "*) echo "Error: No such volume" >&2; return 1 ;;
         "network inspect "*) echo "Error: No such network" >&2; return 1 ;;
@@ -25,6 +25,8 @@ base_respond() {
 #   CNET_<c>_MODE           NetworkMode of container <c> (default: bridge)
 #   CNET_<c>_NETS           networks of container <c>
 #   FERROPING_LABELS        labels JSON of an existing ferroping container (unset: none)
+#   INSTALL_NAME            that container's name (default: ferroping)
+#   ALL_CONTAINERS          docker ps -a lines, "name\timage\n"
 #   HEALTH                  health of the ferroping container (default: healthy)
 #   VOLUME_PROJECT          when set (even empty), volume ferroping-data exists with
 #                           this com.docker.compose.project label
@@ -33,6 +35,7 @@ world_respond() {
     local var
     case "$*" in
         "ps --format "*) printf '%b' "${RUNNING:-}" ;;
+        "ps -a --format "*) printf '%b' "${ALL_CONTAINERS:-}" ;;
         "network ls --format "*)
             printf 'bridge\nhost\nnone\n'
             for var in ${NETWORKS:-}; do echo "$var"; done
@@ -41,8 +44,9 @@ world_respond() {
         "network inspect "*" --format "*Gateway*) var=NET_${3//-/_}_GATEWAYS; echo "${!var-}" ;;
         "network inspect "*" --format "*Containers*) var=NET_${3//-/_}_MEMBERS; echo "${!var-}" ;;
         "network inspect "*) [[ " ${NETWORKS:-} " == *" $3 "* ]] ;;
-        "container inspect ferroping --format {{json .Config.Labels}}")
-            [[ -v FERROPING_LABELS ]] || { echo "Error: No such container" >&2; return 1; }
+        "container inspect "*" --format {{json .Config.Labels}}")
+            [[ -v FERROPING_LABELS && $3 == "${INSTALL_NAME:-ferroping}" ]] ||
+                { echo "Error: No such container" >&2; return 1; }
             echo "$FERROPING_LABELS"
             ;;
         "container inspect "*" --format {{.HostConfig.NetworkMode}}") var=CNET_${3//-/_}_MODE; echo "${!var:-bridge}" ;;

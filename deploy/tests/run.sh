@@ -9,6 +9,7 @@
 #   answers         stdin for setup.sh
 #   scenario.sh     defines respond(); fake-docker calls it with docker's arguments
 #   pre/            files copied into the working dir before the run (optional)
+#   prepare.sh      run in the working dir after pre/ is copied (optional)
 #   workdir         subdir of the working dir to run from (optional)
 #   kit-tag         stamp setup.sh with this image tag (optional; default: unstamped)
 #   expected/       files that must match byte for byte afterwards (optional)
@@ -29,6 +30,7 @@ run_case() {
     mkdir -p "$work" "$tmp/bin"
     ln -s "$TESTS_DIR/fake-docker" "$tmp/bin/docker"
     [[ -d $case_dir/pre ]] && cp -R "$case_dir/pre/." "$work/"
+    [[ -f $case_dir/prepare.sh ]] && (cd "$work" && bash "$case_dir/prepare.sh")
 
     # Stamp a copy of the kit when the case names a tag, as the release job does.
     kit=$DEPLOY_DIR

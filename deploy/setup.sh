@@ -234,11 +234,11 @@ print_proxy_config() {
 
 start_and_wait() {
     heading "Starting ferroping"
-    compose_up "$PWD" || die "docker compose up failed"
+    compose_up --project-directory "$PWD" || die "docker compose up failed"
     printf 'Waiting for the health check'
     if ! wait_healthy ferroping 60; then
         echo
-        compose_logs_tail "$PWD" || true
+        compose_logs_tail --project-directory "$PWD" || true
         die "ferroping did not become healthy within 60 s: see the log above, or run docker compose logs -f"
     fi
     echo " healthy."

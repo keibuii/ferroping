@@ -64,10 +64,22 @@ ensure_network() {
     docker network inspect "$1" >/dev/null 2>&1 || docker network create "$1" >/dev/null
 }
 
-# compose_up DIR: start (or update) the Compose project in DIR.
-compose_up() { docker compose --project-directory "$1" up -d; }
+# compose_up ARGS...: start (or update) a Compose project; ARGS select it
+# (--project-directory DIR, or -p NAME -f FILE... for an existing install).
+compose_up() { docker compose "$@" up -d; }
 
-compose_logs_tail() { docker compose --project-directory "$1" logs --tail 30; }
+compose_logs_tail() { docker compose "$@" logs --tail 30; }
+
+# find_ferroping_container: the name of a container running the ferroping image (any
+# tag), for installs whose container is not named "ferroping" (e.g. from examples/,
+# named <project>-ferroping-1); empty when none.
+find_ferroping_container() {
+    local name image
+    while IFS=$'\t' read -r name image; do
+        [[ ${image,,} == ghcr.io/keibuii/ferroping* ]] && { echo "$name"; return 0; }
+    done < <(docker ps -a --format '{{.Names}}\t{{.Image}}' 2>/dev/null || true)
+    return 0
+}
 
 container_health() {
     docker container inspect "$1" --format '{{.State.Health.Status}}' 2>/dev/null
