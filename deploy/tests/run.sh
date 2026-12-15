@@ -12,6 +12,7 @@
 #   prepare.sh      run in the working dir after pre/ is copied (optional)
 #   workdir         subdir of the working dir to run from (optional)
 #   kit-tag         stamp setup.sh with this image tag (optional; default: unstamped)
+#   kit-dir-name    run from inside a copy of the kit in <work>/<this name> (optional)
 #   expected/       files that must match byte for byte afterwards (optional)
 #   expect-exit     expected exit status (optional, default 0)
 #   expect-output   fixed strings that must appear in the output (optional)
@@ -34,20 +35,25 @@ run_case() {
 
     # Stamp a copy of the kit when the case names a tag, as the release job does.
     kit=$DEPLOY_DIR
-    if [[ -f $case_dir/kit-tag ]]; then
+    if [[ -f $case_dir/kit-tag || -f $case_dir/kit-dir-name ]]; then
         kit=$tmp/kit
+        [[ -f $case_dir/kit-dir-name ]] && kit=$work/$(cat "$case_dir/kit-dir-name")
         mkdir -p "$kit"
         cp -R "$DEPLOY_DIR/setup.sh" "$DEPLOY_DIR/lib" "$kit/"
-        sed -i.orig "s/__IMAGE_TAG__/$(cat "$case_dir/kit-tag")/" "$kit/setup.sh"
+        if [[ -f $case_dir/kit-tag ]]; then
+            sed -i.orig "s/__IMAGE_TAG__/$(cat "$case_dir/kit-tag")/" "$kit/setup.sh"
+            rm -f "$kit/setup.sh.orig"
+        fi
     fi
 
     run_dir=$work
     [[ -f $case_dir/workdir ]] && run_dir=$work/$(cat "$case_dir/workdir")
-    mkdir -p "$run_dir"
+    [[ -f $case_dir/kit-dir-name ]] && run_dir=$kit
+    mkdir -p "$run_dir" "$work/home"
 
     (
         cd "$run_dir"
-        PATH="$tmp/bin:$PATH" WORK="$work" \
+        PATH="$tmp/bin:$PATH" WORK="$work" HOME="$work/home" \
             FAKE_SCENARIO="$case_dir/scenario.sh" FAKE_TESTS_DIR="$TESTS_DIR" \
             FAKE_DOCKER_LOG="$run_dir/docker-calls.txt" \
             SETUP_NOW=20261215-120000 SETUP_POLL_SECONDS=0 SETUP_HEALTH_TIMEOUT=1 \
@@ -85,7 +91,7 @@ run_case() {
     fi
     if [[ -f $case_dir/check.sh ]]; then
         local check_out
-        if ! check_out=$(cd "$run_dir" && OUTPUT="$tmp/output" WORK="$work" bash "$case_dir/check.sh" 2>&1); then
+        if ! check_out=$(cd "$run_dir" && OUTPUT="$tmp/output" WORK="$work" KIT="$kit" bash "$case_dir/check.sh" 2>&1); then
             failures+=("check.sh: $check_out")
         fi
     fi

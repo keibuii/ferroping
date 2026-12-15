@@ -1,5 +1,5 @@
 # The container is started in this folder, then its health is read.
-tail -2 docker-calls.txt | head -1 | grep -qx "compose --project-directory $PWD up -d" || { echo "no compose up as second-to-last call"; exit 1; }
+tail -2 docker-calls.txt | head -1 | grep -qx "compose --project-directory $(pwd -P) up -d" || { echo "no compose up as second-to-last call"; exit 1; }
 tail -1 docker-calls.txt | grep -q 'container inspect ferroping --format {{.State.Health.Status}}' || { echo "no health check last"; exit 1; }
 password=$(sed -n 's/^FERROPING_ADMIN_PASSWORD=//p' .env)
 # The summary comes in this order.

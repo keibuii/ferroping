@@ -88,7 +88,42 @@ ports_in_use_warning() {
     fi
 }
 
+# default_install_dir: where to install when the user just presses Enter. Inside the
+# freshly extracted kit (ferroping-deploy-v...), suggest a lasting place instead:
+# /opt/ferroping as root, ~/ferroping otherwise. Elsewhere, the current folder.
+default_install_dir() {
+    if [[ $(basename "$PWD") == ferroping-deploy-v* ]]; then
+        if ((EUID == 0)); then echo /opt/ferroping; else echo "$HOME/ferroping"; fi
+    else
+        echo "$PWD"
+    fi
+}
+
+# choose_install_dir: ask where the install lives, copy the kit there (so ./update.sh
+# and ./setup.sh are at hand later) and move into it.
+choose_install_dir() {
+    local dir default
+    default=$(default_install_dir)
+    heading "Where should the install live?"
+    say "This folder will hold .env (the secrets), docker-compose.yml and this kit."
+    say "The data itself lives in the Docker volume ferroping-data."
+    ask "Install folder" "${default/#$HOME/\~}"
+    dir=${ANSWER/#\~/$HOME}
+    mkdir -p "$dir" || die "cannot create $dir"
+    dir=$(cd "$dir" && pwd -P)
+    if [[ $dir != "$(cd "$SCRIPT_DIR" && pwd -P)" ]]; then
+        local f
+        for f in setup.sh update.sh README.md lib; do
+            [[ -e $SCRIPT_DIR/$f ]] && cp -R "$SCRIPT_DIR/$f" "$dir/"
+        done
+    fi
+    cd "$dir"
+    say "Installing into $dir"
+}
+
 ask_questions() {
+    choose_install_dir
+
     heading "How should ferroping run?"
     ask_choice "Mode:" 1 \
         "1=Behind a reverse proxy (Caddy, nginx, ...)" \
