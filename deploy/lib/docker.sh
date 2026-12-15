@@ -27,10 +27,12 @@ network_subnets() {
     docker network inspect "$1" --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
 }
 
+# network_gateway NAME: the network's IPv4 gateway as a /32 network (ferroping's
+# trusted_proxies takes networks only: a bare address is rejected at startup).
 network_gateway() {
     local gw
     for gw in $(docker network inspect "$1" --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}'); do
-        [[ $gw == *.* ]] && { echo "$gw"; return 0; }
+        [[ $gw == *.* ]] && { echo "$gw/32"; return 0; }
     done
     return 1
 }
