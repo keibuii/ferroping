@@ -119,12 +119,27 @@ jobs:
           chmod +x dist/${{ matrix.arch }}/ferroping
           .github/scripts/smoke-test.sh dist/${{ matrix.arch }}/ferroping linux/${{ matrix.arch }} "${GITHUB_REF_NAME#v}"
 
+  # The deploy kit: deploy/ with this release's image tag stamped into setup.sh.
+  deploy-kit:
+    name: Deploy kit
+    needs: [ci, version]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Package
+        run: .github/scripts/package-deploy-kit.sh "$GITHUB_REF_NAME" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-deploy-kit
+          path: dist/ferroping-deploy-*.tar.gz
+
   # One SHA256SUMS file for all tarballs, plus a signed provenance attestation
   # (who built them, from which commit), so users can verify a download with
   # `gh attestation verify`.
   checksums:
     name: Checksums and attestation
-    needs: [binaries, smoke]
+    needs: [binaries, smoke, deploy-kit]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
