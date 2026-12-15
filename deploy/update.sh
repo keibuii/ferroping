@@ -70,6 +70,8 @@ main() {
     find_install || die "no ferroping install found: run ./setup.sh first"
     check_env_readable
     latest=$(latest_release_tag) || die "cannot reach GitHub to find the newest release"
+    [[ $latest =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+        die "unexpected release tag '$latest' from GitHub: nothing was changed"
     say "Install: $INSTALL_DIR (image tag $INSTALL_TAG), newest release: $latest"
 
     installed_minor=$(minor_of "$INSTALL_TAG")

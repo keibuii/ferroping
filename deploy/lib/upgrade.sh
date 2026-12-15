@@ -56,6 +56,13 @@ set_image_tag() {
     printf '%s' "$out" >"$file"
 }
 
+# valid_tag TAG: a version tag (0.5, 0.5.1, 0.5.0-rc.1) or "latest". minor_of and
+# tag_cmp only see tags that pass: their bash arithmetic would run a command
+# hidden in a tag like x[$(cmd)].1.
+valid_tag() {
+    [[ $1 =~ ^(latest|[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.]+)?)$ ]]
+}
+
 # minor_of TAG: "X.Y" of a version tag (0.5, 0.5.1, 0.5.0-rc.1); "latest" stays.
 minor_of() {
     local t=${1%%-*}
@@ -130,6 +137,8 @@ find_install() {
     done
     COMPOSE_ARGS+=(--project-directory "$INSTALL_DIR")
     ((found == 1 && total == 1)) || stop_unparseable
+    valid_tag "$INSTALL_TAG" ||
+        die "the image tag '$INSTALL_TAG' in $INSTALL_FILE is not a version tag (like 0.5 or 0.5.1): set one there, or upgrade by hand"
 }
 
 # upgrade_check: returns 0 to go on with the normal setup questions; otherwise it does
