@@ -1,0 +1,3 @@
+docker exec ferroping /ferroping backup /data/backup.db
+docker rm -f ferroping
+./setup.sh

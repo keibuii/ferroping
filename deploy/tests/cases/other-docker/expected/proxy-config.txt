@@ -1,0 +1,29 @@
+== First, attach your proxy to the Docker network ferroping-net ==
+
+If your proxy runs with Docker Compose, add the network to its service:
+
+    networks:
+      - default        # keep the networks it already uses
+      - ferroping-net
+
+and declare it at the end of its Compose file:
+
+    networks:
+      ferroping-net:
+        external: true
+
+then run "docker compose up -d" in its folder. For a container started with
+"docker run" instead (lost if the container is recreated):
+
+    docker network connect ferroping-net <your-proxy-container>
+
+== Your proxy: forward https://ping.example.com to ferroping ==
+
+Upstream: http://ferroping:7464
+
+- forward the Host header unchanged;
+- set X-Forwarded-For to the client's address (overwrite it, never append to what
+  the client sent: ferroping trusts this header from your proxy);
+- set X-Forwarded-Proto to https;
+- keep /ping/* requests out of the access log (the URLs hold secret keys);
+- answer 403 for /metrics (it is not for the public internet).

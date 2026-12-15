@@ -1,0 +1,3 @@
+services:
+  ferroping:
+    image: ghcr.io/keibuii/ferroping:0.5

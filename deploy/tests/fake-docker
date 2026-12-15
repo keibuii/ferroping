@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# A fake `docker` for the deploy kit's tests. It records each call (one line of
+# arguments) in $FAKE_DOCKER_LOG, then answers through the case's respond() function
+# ($FAKE_SCENARIO), which may fall back to base_respond() from scenario-base.sh.
+set -uo pipefail
+printf '%s\n' "$*" >>"$FAKE_DOCKER_LOG"
+# shellcheck source=deploy/tests/scenario-base.sh
+. "$FAKE_TESTS_DIR/scenario-base.sh"
+# shellcheck disable=SC1090
+. "$FAKE_SCENARIO"
+respond "$@"

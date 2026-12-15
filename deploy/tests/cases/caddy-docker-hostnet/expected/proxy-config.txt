@@ -1,0 +1,19 @@
+== Caddy: add this site block to your Caddyfile ==
+
+ping.example.com {
+	# Ping URLs hold secret keys: keep them out of the access log.
+	@ping path /ping/*
+	log_skip @ping
+	log
+
+	# /metrics is not for the public internet.
+	@metrics path /metrics
+	respond @metrics 403
+
+	reverse_proxy 127.0.0.1:7464
+}
+
+== Then check the config and reload Caddy ==
+
+docker exec caddy caddy validate --config /etc/caddy/Caddyfile
+docker exec caddy caddy reload --config /etc/caddy/Caddyfile

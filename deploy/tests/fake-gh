@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# A fake `gh` for update.sh's tests, driven by $FAKE_GH_MODE:
+#   (unset)  not logged in: `gh auth status` fails, so update.sh skips attestations
+#   ok       logged in, every attestation verifies
+#   fail     logged in, attestation verification fails
+set -uo pipefail
+case "${1:-} ${2:-}" in
+    "auth status") [[ -n ${FAKE_GH_MODE:-} ]] ;;
+    "attestation verify")
+        [[ ${FAKE_GH_MODE:-} == ok ]] && { echo "Verification succeeded!"; exit 0; }
+        echo "Error: verifying with issuer \"sigstore.dev\": no matching attestations" >&2
+        exit 1
+        ;;
+    *) exit 0 ;;
+esac
