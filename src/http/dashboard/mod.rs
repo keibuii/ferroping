@@ -14,7 +14,7 @@
 //! `check_form`, `channels`, `views` (formatting + row structs), `assets`;
 //! `auth` is the session/cookie/same-origin machinery.
 
-mod assets;
+pub(in crate::http) mod assets;
 pub mod auth;
 mod channels;
 mod check_form;

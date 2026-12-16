@@ -8,12 +8,14 @@
   <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/app.css">
+  <!-- Not deferred: it must set the theme before the first paint. -->
+  <script src="{{ crate::http::dashboard::assets::versioned("theme.js") }}"></script>
+  <link rel="stylesheet" href="{{ crate::http::dashboard::assets::versioned("app.css") }}">
   <!-- The CSP forbids inline styles, which htmx would inject for its indicators
        (app.css has the same rules), and eval, which htmx needs only for `js:` filters. -->
   <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false}'>
-  <script src="/static/htmx.min.js" defer></script>
-  <script src="/static/app.js" defer></script>
+  <script src="{{ crate::http::dashboard::assets::versioned("htmx.min.js") }}" defer></script>
+  <script src="{{ crate::http::dashboard::assets::versioned("app.js") }}" defer></script>
 </head>
 <body>
   <header class="top">
@@ -27,6 +29,7 @@
     <nav>
       <a href="/">Checks</a>
       <a href="/channels">Channels</a>
+      {% include "theme_switch.html" %}
       <form method="post" action="/logout" class="inline"><button class="link">Log out</button></form>
     </nav>
     {% endblock %}
