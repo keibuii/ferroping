@@ -1,14 +1,24 @@
-:root { --fg:#1d2330; --muted:#6b7280; --bg:#f6f7f9; --card:#fff; --line:#e5e7eb; --accent:#b4441a;
+:root { color-scheme:light dark; /* the browser's own controls and scrollbars */
+        --fg:#1d2330; --muted:#6b7280; --bg:#f6f7f9; --card:#fff; --line:#e5e7eb; --accent:#b4441a;
         /* The logo's colour. Not --accent: buttons put white text on --accent,
            and the lighter dark-theme rust would make that text unreadable. */
         --brand:#b4441a;
+        --link:#b4441a;
         --up:#15803d; --down:#b91c1c; --new:#475569; --paused:#a16207; }
+/* The dark colours, twice (CSS cannot share them): for a dark system unless the user chose
+   Light, and for the user's choice of Dark. theme.js sets data-theme. Keep them the same:
+   a test in assets.rs compares them. */
 @media (prefers-color-scheme: dark) {
-  :root { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --brand:#e8743f; }
+  :root:not([data-theme=light]) { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --brand:#e8743f; --link:#e8743f; }
 }
+:root[data-theme=dark] { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --brand:#e8743f; --link:#e8743f; }
+:root[data-theme=light] { color-scheme:light; } :root[data-theme=dark] { color-scheme:dark; }
+/* Room for the scrollbar on every page, so the content does not move between a long page
+   and a short one. */
+html { scrollbar-gutter:stable; }
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--fg); background:var(--bg); }
-a { color:var(--accent); }
+a { color:var(--link); }
 header.top { display:flex; align-items:center; justify-content:space-between; padding:.75rem 1.5rem; border-bottom:1px solid var(--line); background:var(--card); }
 .brand { display:inline-flex; align-items:center; gap:.45rem; font-weight:700; text-decoration:none; color:var(--fg); letter-spacing:.02em; }
 .brand-mark { width:1.4rem; height:1.4rem; stroke:var(--brand); flex:none; }
@@ -37,9 +47,10 @@ a.badge { text-decoration:none; }
 label { display:block; margin:.6rem 0; } label.radio { display:flex; gap:.4rem; align-items:center; }
 input, select { width:100%; padding:.45rem .55rem; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
 input[type=radio], input[type=checkbox] { width:auto; }
+select.theme { width:auto; padding:.2rem .4rem; font-size:.85rem; }
 fieldset { border:1px solid var(--line); border-radius:6px; margin:.8rem 0; }
 button, .button { display:inline-block; padding:.4rem .9rem; border:1px solid var(--accent); border-radius:6px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; text-decoration:none; }
-button.link { background:none; border:none; color:var(--accent); padding:0; }
+button.link { background:none; border:none; color:var(--link); padding:0; }
 button.danger { background:var(--down); border-color:var(--down); }
 form.inline { display:inline; }
 .actions { display:flex; gap:.4rem; }

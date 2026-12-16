@@ -6,11 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Dashboard: a theme select in the header (Auto, Light, Dark). Auto follows the system, as
+  before. The choice is kept in the browser.
+
 ### Changed
 
 - TLS now uses the `aws-lc-rs` crypto library instead of `ring`, whose support is
   deprecated in rustls. Built-in HTTPS and outgoing alerts negotiate a post-quantum
   key exchange (`X25519MLKEM768`) when the other side supports it.
+
+### Fixed
+
+- Dashboard: after an upgrade, browsers could use the old CSS and scripts for up to a day.
+- Dashboard: forms no longer shift sideways between pages with and without a scrollbar.
+- Dashboard: links are easier to read in the dark theme.
 
 ## [0.5.2] - 2026-12-16
 

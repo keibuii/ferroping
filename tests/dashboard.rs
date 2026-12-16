@@ -1200,3 +1200,35 @@ async fn check_form_shows_notify_even_without_channels() {
     assert!(page.contains(r#"name="channels""#), "{page}");
     assert!(!page.contains(r#"href="/channels/new""#), "{page}");
 }
+
+/// The theme select is on every page (signed in or not), and the script that applies the
+/// saved choice runs before the first paint: not deferred, and ahead of the CSS.
+#[tokio::test]
+async fn pages_have_the_theme_select_and_versioned_assets() {
+    let app = TestApp::spawn(|_| {}).await;
+    let html = app
+        .client
+        .get(app.url("/login"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(html.matches(r#"<select id="theme""#).count(), 1);
+    let script = html.find(r#"<script src="/static/theme.js?v="#).unwrap();
+    let css = html.find(r#"href="/static/app.css?v="#).unwrap();
+    assert!(script < css);
+    assert!(!html[script..css].contains("defer"));
+
+    // Every versioned URL is served.
+    let urls: Vec<&str> = html
+        .split('"')
+        .filter(|part| part.starts_with("/static/") && part.contains("?v="))
+        .collect();
+    assert_eq!(urls.len(), 4, "{urls:?}");
+    for url in urls {
+        let res = app.client.get(app.url(url)).send().await.unwrap();
+        assert_eq!(res.status(), 200, "{url}");
+    }
+}
