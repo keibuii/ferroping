@@ -2,7 +2,7 @@
 # Point DNS for ping.example.com at this host, then: docker compose up -d
 services:
   ferroping:
-    image: ghcr.io/keibuii/ferroping:0.4
+    image: ghcr.io/keibuii/ferroping:0.6
     restart: unless-stopped
     ports:
       - "443:8443"

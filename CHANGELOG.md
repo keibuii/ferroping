@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The example Compose files (`examples/docker-compose*.yml`) still pinned the image tag
+  `0.4`; they now use `0.6`.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
