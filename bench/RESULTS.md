@@ -1951,3 +1951,73 @@ the branch (writer at 64 MiB), defaults otherwise, runs interleaved:
 each image's defaults, was 25% shorter for the same reason. Main's two runs here are
 higher than the 16 MiB row of the table above (8 333): host noise between batches.
 Within a batch the runs alternated.
+
+## 2026-12-16: TLS crypto provider, `ring` against `aws-lc-rs`
+
+**Question.** rustls 0.23.48 deprecates its `ring` provider, so #52 switched to
+`aws-lc-rs`. What does that cost on the built-in HTTPS listener, for pings on
+keep-alive connections and for new connections (a cron job that runs `curl` opens one
+per ping)?
+
+### Method
+
+| | |
+|---|---|
+| `ring` | the published `ghcr.io/keibuii/ferroping:0.5.2` (rustls 0.23.46) |
+| `aws-lc-rs` | the same image with the binary replaced by one built from #52's code (rustls 0.23.48), with the release's `cargo zigbuild` versions and target (`aarch64-unknown-linux-musl`) |
+| Host | Colima VM (aarch64) with 2 CPUs and 2 GiB; ferroping on CPU 0, the client on CPU 1 |
+| Certificate | **RSA-2048**, self-signed (the one `bench/run.sh` makes) |
+
+Three runs each, alternating `ring` and `aws-lc-rs`.
+
+- **Keep-alive:** `FP_IMAGE=… CHECKS=10000 DURATION=30 bench/run.sh tls` (overload,
+  concurrency 64, `WARMUP=1`).
+- **New connections:** not a `bench/run.sh` scenario. Four parallel
+  `openssl s_time -new -time 12` (OpenSSL 3.5.10, TLS 1.3 handshakes without a request)
+  from one container. The result is ferroping's **CPU time per connection**: the
+  container's `cpu_stats.cpu_usage.total_usage` (Docker stats API) after minus before,
+  divided by the connections made. The client was the limit, not ferroping, so
+  connections/s would not compare the two. Each run was done with a client offering
+  `X25519MLKEM768` and `X25519`, and with one offering only `X25519`; `openssl s_client`
+  confirmed the negotiated group.
+
+### Keep-alive
+
+| Run | Provider | 2xx/s | **saved/s** | p50 | p99 | CPU | RSS under load |
+|---|---|---|---|---|---|---|---|
+| 1 | `ring` | 51 669 | **51 666** | 0.70 ms | 3.80 ms | 98.1% | 97 MiB |
+| 1 | `aws-lc-rs` | 51 384 | **51 333** | 0.71 ms | 3.76 ms | 98.6% | 98 MiB |
+| 2 | `ring` | 50 091 | **50 000** | 0.73 ms | 3.90 ms | 97.7% | 95 MiB |
+| 2 | `aws-lc-rs` | 49 741 | **49 741** | 0.72 ms | 4.01 ms | 97.6% | 96 MiB |
+| 3 | `ring` | 52 284 | **52 166** | 0.70 ms | 3.73 ms | 98.1% | 97 MiB |
+| 3 | `aws-lc-rs` | 51 084 | **51 000** | 0.71 ms | 3.77 ms | 98.1% | 101 MiB |
+
+Write errors, 5xx and connection errors: 0 in all six runs. These runs use 10 000 checks
+on a fresh database, so do not compare them with the 100 000-check TLS rows above.
+
+### New connections: ferroping CPU per handshake
+
+| Client offers | Provider | Negotiated | Run 1 / 2 / 3 | **Mean** | |
+|---|---|---|---|---|---|
+| `X25519MLKEM768`, `X25519` | `ring` | `X25519` | 689 / 683 / 683 µs | **685 µs** | |
+| | `aws-lc-rs` | `X25519MLKEM768` | 967 / 968 / 968 µs | **968 µs** | +41% |
+| `X25519` only | `ring` | `X25519` | 668 / 668 / 667 µs | **667 µs** | |
+| | `aws-lc-rs` | `X25519` | 949 / 946 / 947 µs | **947 µs** | +42% |
+
+### What this shows
+
+- **Keep-alive pings cost about the same.** Mean saved/s is 1.1% lower (50 691 against
+  51 277): lower in each pair, but less than the 4% spread between runs.
+- **A new HTTPS connection costs ~41% more CPU**, about 0.28 ms. One CPU has room for
+  roughly 1 030 handshakes/s instead of 1 460 (1 s divided by the CPU per handshake,
+  not a measured rate).
+- **The post-quantum key exchange is not the reason.** With `aws-lc-rs` it adds about
+  20 µs; the rest is there with plain `X25519` too.
+- **Behind a proxy that talks plain HTTP or a Unix socket to ferroping, pings are not
+  affected**: the proxy does the handshakes, with its own TLS library.
+
+**Not measured.** An ECDSA certificate (the RSA signature is a likely cause of the
+difference, but this was not tested) and x86_64. Either could give a different result.
+
+**Kept:** `aws-lc-rs`, for a provider that is not deprecated and the post-quantum key
+exchange.
