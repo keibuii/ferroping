@@ -13,9 +13,11 @@ WORKDIR /src
 # Cache dependencies: build once with an empty main before copying the real source.
 COPY Cargo.toml Cargo.lock ./
 # No `|| true`: a broken dependency build must fail here, not be hidden until later.
+# CARGO_BUILD_WARNINGS=allow: the empty main uses no dependency, so Cargo would call every
+# one of them unused. Only for this step; the real build below still shows its warnings.
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
     && cargo fetch --locked \
-    && cargo build --release --locked
+    && CARGO_BUILD_WARNINGS=allow cargo build --release --locked
 COPY . .
 ENV SQLX_OFFLINE=true
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked \
