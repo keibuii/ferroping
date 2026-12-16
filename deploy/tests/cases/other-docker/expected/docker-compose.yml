@@ -1,0 +1,38 @@
+# Written by ferroping's setup.sh. Run ./setup.sh again to change it.
+name: ferroping
+
+services:
+  ferroping:
+    image: ghcr.io/keibuii/ferroping:latest
+    container_name: ferroping
+    restart: unless-stopped
+    networks:
+      - ferroping-net
+    environment:
+      FERROPING_BASE_URL: "https://ping.example.com"
+      FERROPING_ADMIN_PASSWORD: "${FERROPING_ADMIN_PASSWORD:?set FERROPING_ADMIN_PASSWORD}"
+      FERROPING_API_KEY: "${FERROPING_API_KEY:?set FERROPING_API_KEY}"
+      FERROPING_NOTIFY_TIMEZONE: "UTC"
+      FERROPING_TRUSTED_PROXIES: "172.31.0.0/16"
+    volumes:
+      - ferroping-data:/data
+    healthcheck:
+      test: ["CMD", "/ferroping", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # About 600 bytes per check plus the SQLite caches; 100k checks peaked at ~155 MB.
+    mem_limit: 512m
+
+networks:
+  ferroping-net:
+    external: true
+
+volumes:
+  ferroping-data:
+    name: ferroping-data

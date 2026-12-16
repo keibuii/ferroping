@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# A fake `curl` for update.sh's tests. It answers the "latest release" lookup with
+# $FAKE_LATEST_TAG, and serves downloads from $FAKE_RELEASE_DIR by file name.
+# With $FAKE_OFFLINE set, every call fails as if the network were down.
+set -uo pipefail
+if [[ -n ${FAKE_OFFLINE:-} ]]; then
+    echo "curl: (6) Could not resolve host: github.com" >&2
+    exit 6
+fi
+out='' url='' writeout=''
+while (($# > 0)); do
+    case $1 in
+        -o) out=$2; shift 2 ;;
+        -w) writeout=$2; shift 2 ;;
+        -*) shift ;;
+        *) url=$1; shift ;;
+    esac
+done
+if [[ $writeout == '%{url_effective}' ]]; then
+    echo "https://github.com/keibuii/ferroping/releases/tag/${FAKE_LATEST_TAG:?}"
+    exit 0
+fi
+src=${FAKE_RELEASE_DIR:-/nonexistent}/$(basename "$url")
+[[ -f $src ]] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+cp "$src" "$out"

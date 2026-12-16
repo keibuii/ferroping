@@ -1174,3 +1174,29 @@ async fn channel_edit_keeps_fields_the_form_does_not_show() {
         row.config
     );
 }
+
+/// The check form always has a Notify section: with no channel yet it links to
+/// the new-channel form, so the feature is visible before the first channel.
+#[tokio::test]
+async fn check_form_shows_notify_even_without_channels() {
+    let app = TestApp::spawn(|_| {}).await;
+    let cookie = login(&app).await;
+    let (_, page) = get(&app, "/checks/new", &cookie).await;
+    assert!(page.contains("<legend>Notify</legend>"), "{page}");
+    assert!(page.contains(r#"href="/channels/new""#), "{page}");
+    assert!(!page.contains(r#"name="channels""#), "{page}");
+
+    let res = app
+        .client
+        .post(app.url("/api/v1/channels"))
+        .bearer_auth("test-key")
+        .json(&json!({"name": "hook", "kind": "webhook",
+            "config": {"url": "https://example.com/hook"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let (_, page) = get(&app, "/checks/new", &cookie).await;
+    assert!(page.contains(r#"name="channels""#), "{page}");
+    assert!(!page.contains(r#"href="/channels/new""#), "{page}");
+}

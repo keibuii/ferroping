@@ -16,7 +16,7 @@ services:
     network_mode: none
 
   ferroping:
-    image: ghcr.io/keibuii/ferroping:0.1
+    image: ghcr.io/keibuii/ferroping:0.4
     restart: unless-stopped
     depends_on:
       sock-init:

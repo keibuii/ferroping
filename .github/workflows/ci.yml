@@ -63,6 +63,25 @@ jobs:
       - name: Check
         run: cargo +1.94 check --locked --all-features --all-targets
 
+  # The deploy kit (deploy/setup.sh): lint, the scripted cases against a fake docker,
+  # and the generated Compose files against the real `docker compose config`.
+  deploy-kit:
+    name: Deploy kit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: shellcheck
+        run: shellcheck deploy/setup.sh deploy/update.sh deploy/lib/*.sh deploy/tests/*.sh deploy/tests/fake-docker deploy/tests/fake-curl deploy/tests/fake-gh deploy/tests/cases/*/*.sh .github/scripts/package-deploy-kit.sh
+      - name: Test cases
+        run: deploy/tests/run.sh
+      # check-config of the latest published image: the kit's generated settings must
+      # load in a real ferroping, not only parse as YAML.
+      - name: Generated Compose files are valid
+        run: deploy/tests/compose-config.sh
+        env:
+          CHECK_CONFIG_IMAGE: ghcr.io/keibuii/ferroping:latest
+
   docker:
     name: Docker image builds
     runs-on: ubuntu-latest

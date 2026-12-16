@@ -602,29 +602,51 @@ mod tests {
     /// never hit the microseconds between two transactions and timed out
     /// when the pass lasted longer than its `busy_timeout`.
     ///
-    /// Here the pass is a dozen statements long and the other writer gives
-    /// up after 100 ms (about eight busy-handler retries). It must get the
-    /// lock every time it asks.
+    /// The fix is a pause between statements that outlasts the busy
+    /// handler's longest sleep. The test checks that property, not a race:
+    /// - the pass takes longer than the busy handler's longest sleep per gap
+    ///   (a wall-clock lower bound, which no slow machine can break);
+    /// - another writer gets the lock again and again *during* the pass.
+    ///   Its `busy_timeout` is long (5 s) on purpose: one slow statement on a
+    ///   busy CI runner may hold the lock for more than 100 ms, which is not
+    ///   the bug. One long transaction would keep it out until the end.
     #[tokio::test]
     async fn a_long_pass_lets_a_waiting_writer_in() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (pool, dir) = db::tests::test_pool().await;
         let flips = 3;
-        let ids = many_checks_with_flips(&pool, 12 * CHECKS_PER_STATEMENT, flips).await;
+        let statements = 12;
+        let ids = many_checks_with_flips(&pool, statements * CHECKS_PER_STATEMENT, flips).await;
         let stop = Arc::new(AtomicBool::new(false));
         let probe = lock_probe(
             dir.path().join("t.db"),
-            Duration::from_millis(100),
+            Duration::from_secs(5),
             stop.clone(),
         );
         let cfg = RetentionConfig {
             flips_kept: 1,
             interval: Duration::from_secs(300),
         };
+        let started = std::time::Instant::now();
         let stats = run_once(&pool, &cfg, t0(), &ids).await.unwrap();
+        let elapsed = started.elapsed();
         stop.store(true, Ordering::Relaxed);
         let got = probe.join().unwrap().expect("the writer was locked out");
-        assert!(got > 0);
+
+        // SQLite's busy handler sleeps up to 100 ms between retries; each gap
+        // must outlast that. A literal, not STATEMENT_PAUSE: the test must
+        // fail if that constant is lowered.
+        let busy_handler_longest_sleep = Duration::from_millis(100);
+        let gaps = statements as u32 - 1;
+        assert!(
+            elapsed > busy_handler_longest_sleep * gaps,
+            "the pauses between statements are too short: the pass took {elapsed:?}"
+        );
+        // At least one entry per two gaps (a margin for a starved thread).
+        assert!(
+            got >= gaps / 2,
+            "the writer got in {got} times during {gaps} pauses"
+        );
         assert_eq!(stats.flips_deleted, ((flips - 1) * ids.len()) as u64);
     }
 
