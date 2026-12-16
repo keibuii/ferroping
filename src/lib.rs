@@ -49,8 +49,9 @@ pub fn init_tracing(format: LogFormat) {
     };
 }
 
-/// Select `ring` as the process-wide TLS crypto provider (used by reqwest and the
-/// TLS listener). Safe to call more than once.
+/// Select `aws-lc-rs` as the process-wide TLS crypto provider (used by reqwest and
+/// the TLS listener). rustls deprecated its `ring` provider because `ring` has no
+/// post-quantum key exchange. Safe to call more than once.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }

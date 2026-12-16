@@ -212,6 +212,47 @@ async fn tls_files_serve_ping() {
     }
 }
 
+/// A client that offers a post-quantum key exchange gets one. This is why the crypto
+/// provider is `aws-lc-rs`: with `ring` the handshake would silently fall back to a
+/// classic group.
+#[cfg(feature = "tls")]
+#[tokio::test]
+async fn tls_negotiates_post_quantum_key_exchange() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+    let addr = free_addr();
+    let (_d, _stop, _key) = start(
+        ListenMode::TlsFiles {
+            addr,
+            cert: cert_path,
+            key: key_path,
+        },
+        None,
+    )
+    .await;
+
+    // reqwest does not expose the key exchange group, so do the handshake with rustls.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect("localhost".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let (_, conn) = tls.get_ref();
+    assert_eq!(
+        conn.negotiated_key_exchange_group().unwrap().name(),
+        rustls::NamedGroup::X25519MLKEM768
+    );
+}
+
 #[tokio::test]
 async fn redirect_listener_returns_308() {
     let addr = free_addr();

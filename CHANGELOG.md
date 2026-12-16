@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- TLS now uses the `aws-lc-rs` crypto library instead of `ring`, whose support is
+  deprecated in rustls. Built-in HTTPS and outgoing alerts negotiate a post-quantum
+  key exchange (`X25519MLKEM768`) when the other side supports it.
+
 ## [0.5.2] - 2026-12-16
 
 ### Fixed
