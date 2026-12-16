@@ -9,3 +9,4 @@ ferroping.env
 bench/loadgen/target/
 bench/ringbench/target/
 bench/out/
+.DS_Store
