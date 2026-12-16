@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
 ### Added
 
 - Dashboard: a dark/light switch in the header. The choice is kept in the browser. Dark is
@@ -15,7 +17,9 @@ All notable changes to this project are documented here. The format follows
 
 - TLS now uses the `aws-lc-rs` crypto library instead of `ring`, whose support is
   deprecated in rustls. Built-in HTTPS and outgoing alerts negotiate a post-quantum
-  key exchange (`X25519MLKEM768`) when the other side supports it.
+  key exchange (`X25519MLKEM768`) when the other side supports it. With built-in
+  HTTPS, each new connection costs about 40% more CPU (measured with an RSA certificate on
+  arm64); pings on kept-alive connections or through a proxy cost about the same.
 
 ### Fixed
 
