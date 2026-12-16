@@ -88,20 +88,3 @@ fn serve(file: &str) -> Response {
     )
         .into_response()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn both_dark_blocks_have_the_same_colours() {
-        let css = std::str::from_utf8(CSS).unwrap();
-        let block = |selector: &str| {
-            let (_, rest) = css.split_once(selector).expect(selector);
-            rest.split_once('}').unwrap().0.trim()
-        };
-        let system = block(":root:not([data-theme=light]) {");
-        assert!(system.contains("--bg:"));
-        assert_eq!(system, block(":root[data-theme=dark] {"));
-    }
-}

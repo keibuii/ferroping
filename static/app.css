@@ -1,18 +1,14 @@
-:root { color-scheme:light dark; /* the browser's own controls and scrollbars */
-        --fg:#1d2330; --muted:#6b7280; --bg:#f6f7f9; --card:#fff; --line:#e5e7eb; --accent:#b4441a;
-        /* The logo's colour. Not --accent: buttons put white text on --accent,
-           and the lighter dark-theme rust would make that text unreadable. */
-        --brand:#b4441a;
-        --link:#b4441a;
+/* Dark is the default; theme.js sets data-theme=light when the user switches to light. */
+:root { color-scheme:dark; /* the browser's own controls and scrollbars */
+        --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --accent:#b4441a;
+        /* The colour of the logo and of links. Not --accent: buttons put white text on
+           --accent, and this lighter rust would make that text unreadable. */
+        --brand:#e8743f; --link:#e8743f;
+        /* Red text. Not --down, the badges' and buttons' background, for the same reason. */
+        --danger:#f87171;
         --up:#15803d; --down:#b91c1c; --new:#475569; --paused:#a16207; }
-/* The dark colours, twice (CSS cannot share them): for a dark system unless the user chose
-   Light, and for the user's choice of Dark. theme.js sets data-theme. Keep them the same:
-   a test in assets.rs compares them. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme=light]) { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --brand:#e8743f; --link:#e8743f; }
-}
-:root[data-theme=dark] { --fg:#e5e7eb; --muted:#9ca3af; --bg:#111318; --card:#1a1d24; --line:#2a2f3a; --brand:#e8743f; --link:#e8743f; }
-:root[data-theme=light] { color-scheme:light; } :root[data-theme=dark] { color-scheme:dark; }
+:root[data-theme=light] { color-scheme:light;
+        --fg:#1d2330; --muted:#6b7280; --bg:#f6f7f9; --card:#fff; --line:#e5e7eb; --brand:#b4441a; --link:#b4441a; --danger:#b91c1c; }
 /* Room for the scrollbar on every page, so the content does not move between a long page
    and a short one. */
 html { scrollbar-gutter:stable; }
@@ -40,21 +36,32 @@ a.badge { text-decoration:none; }
 .filters input { flex:1; }
 .filters select { width:auto; }
 .down-first { margin-bottom:1.25rem; }
-.down-first h2 { font-size:1rem; color:var(--down); margin:0 0 .4rem; }
+.down-first h2 { font-size:1rem; color:var(--danger); margin:0 0 .4rem; }
 .pager { display:flex; gap:1rem; justify-content:flex-end; margin-top:.75rem; }
 .tags { color:var(--muted); font-size:.85rem; }
 .muted { color:var(--muted); }
 label { display:block; margin:.6rem 0; } label.radio { display:flex; gap:.4rem; align-items:center; }
 input, select { width:100%; padding:.45rem .55rem; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); font:inherit; }
 input[type=radio], input[type=checkbox] { width:auto; }
-select.theme { width:auto; padding:.2rem .4rem; font-size:.85rem; }
+/* The dark/light switch. The knob's place and icon follow data-theme, not :checked, so they
+   are right from the first paint. */
+label.switch { position:relative; display:inline-block; width:2.75rem; height:1.5rem; margin:0; border:1px solid var(--line); border-radius:999px; background:var(--bg); cursor:pointer; }
+label.switch[hidden] { display:none; }
+.switch input { position:absolute; inset:0; width:100%; height:100%; margin:0; opacity:0; cursor:pointer; }
+.switch:has(:focus-visible) { outline:2px solid var(--link); outline-offset:2px; }
+.knob { position:absolute; top:.125rem; left:.125rem; display:grid; place-items:center; width:1.125rem; height:1.125rem; border-radius:50%; background:var(--accent); color:#fff; transform:translateX(1.25rem); transition:transform 150ms; pointer-events:none; }
+.knob svg { width:.75rem; height:.75rem; }
+.knob .sun, :root[data-theme=light] .knob .moon { display:none; }
+:root[data-theme=light] .knob { transform:none; }
+:root[data-theme=light] .knob .sun { display:block; }
+@media (prefers-reduced-motion: reduce) { .knob { transition:none; } }
 fieldset { border:1px solid var(--line); border-radius:6px; margin:.8rem 0; }
 button, .button { display:inline-block; padding:.4rem .9rem; border:1px solid var(--accent); border-radius:6px; background:var(--accent); color:#fff; font:inherit; cursor:pointer; text-decoration:none; }
 button.link { background:none; border:none; color:var(--link); padding:0; }
 button.danger { background:var(--down); border-color:var(--down); }
 form.inline { display:inline; }
 .actions { display:flex; gap:.4rem; }
-.error { color:var(--down); } .notice { background:var(--card); border-left:3px solid var(--accent); padding:.5rem .8rem; }
+.error { color:var(--danger); } .notice { background:var(--card); border-left:3px solid var(--accent); padding:.5rem .8rem; }
 .notice.warning { border-left-color:var(--down); margin-bottom:1rem; }
 .copy { display:flex; gap:.5rem; align-items:center; flex-wrap:wrap; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:.9rem; }
