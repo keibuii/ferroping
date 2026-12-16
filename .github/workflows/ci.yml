@@ -9,11 +9,13 @@ on:
   # Release runs this workflow first, so nothing is published untested.
   workflow_call:
 
-# A newer push to the same branch or PR cancels the run still in progress.
-# (Not for workflow_call: the caller's own group covers it.)
+# A newer push to a PR cancels its run still in progress. Each commit on main (and each
+# release) has a group of its own and always finishes: the `changes` job looks at that
+# commit alone, so cancelling a code change's run for a docs commit after it would
+# leave the code untested.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -23,7 +25,37 @@ env:
   SQLX_OFFLINE: "true"
 
 jobs:
+  # Which of the jobs below this change needs (the rules are in the script). A job
+  # skipped by its `if` counts as passed for the required checks of main's ruleset.
+  # Every `if` says `!= 'false'` after `!cancelled()`, so if this job fails, the
+  # others run instead of being skipped (and counted as passed).
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
+      image: ${{ steps.changes.outputs.image }}
+      deploy: ${{ steps.changes.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit before is enough: a pull request is checked out as its merge
+          # commit, whose first parent is main, and main gets one squashed commit per PR.
+          fetch-depth: 2
+      - id: changes
+        run: |
+          case "$GITHUB_REF" in
+            # A release: run everything, whatever its last commit changed.
+            refs/tags/*) printf 'code=true\nimage=true\ndeploy=true\n' > changes.txt ;;
+            *) .github/scripts/ci-changes.sh HEAD^1 > changes.txt ;;
+          esac
+          cat changes.txt >> "$GITHUB_OUTPUT"
+          cat changes.txt >> "$GITHUB_STEP_SUMMARY"
+
   check:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -48,6 +80,8 @@ jobs:
 
   msrv:
     name: Minimum Rust version (rust-version in Cargo.toml)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -67,12 +101,14 @@ jobs:
   # and the generated Compose files against the real `docker compose config`.
   deploy-kit:
     name: Deploy kit
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.deploy != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
-        run: shellcheck deploy/setup.sh deploy/update.sh deploy/lib/*.sh deploy/tests/*.sh deploy/tests/fake-docker deploy/tests/fake-curl deploy/tests/fake-gh deploy/tests/cases/*/*.sh .github/scripts/package-deploy-kit.sh
+        run: shellcheck deploy/setup.sh deploy/update.sh deploy/lib/*.sh deploy/tests/*.sh deploy/tests/fake-docker deploy/tests/fake-curl deploy/tests/fake-gh deploy/tests/cases/*/*.sh .github/scripts/package-deploy-kit.sh .github/scripts/ci-changes.sh
       - name: Test cases
         run: deploy/tests/run.sh
       # check-config of the latest published image: the kit's generated settings must
@@ -82,40 +118,19 @@ jobs:
         env:
           CHECK_CONFIG_IMAGE: ghcr.io/keibuii/ferroping:latest
 
+  # The image build takes 3-8 minutes (a full release build with LTO), while the `check`
+  # job already compiles and tests the code. So it runs only when a change affects what
+  # the image is made from (the Dockerfiles or the dependencies), and for every release.
   docker:
     name: Docker image builds
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.image != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # A pull request is checked out as its merge commit, whose first parent is
-          # main: two commits are enough to list the files the PR changes.
-          fetch-depth: 2
-      # The image build takes 8-12 minutes (a full release build with LTO), while the
-      # `check` job already compiles and tests the code. So a pull request builds the
-      # image only when it changes what the image is made from: the Dockerfiles, the
-      # dependencies, or this workflow. Pushes to main and the release always build it.
-      - name: Does this change affect the image?
-        id: changes
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT" != "pull_request" ]; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --name-only HEAD^1 HEAD \
-              | grep -qE '^(Dockerfile|Dockerfile\.release|\.dockerignore|Cargo\.toml|Cargo\.lock|\.github/workflows/ci\.yml)$'; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "No Dockerfile, dependency or CI change: image build skipped (main still builds it)." >> "$GITHUB_STEP_SUMMARY"
-          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.changes.outputs.build == 'true'
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        if: steps.changes.outputs.build == 'true'
         with:
           context: .
           push: false

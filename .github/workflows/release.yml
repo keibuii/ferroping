@@ -64,9 +64,8 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
+      # No rust-cache: a cache saved by a tag's run can only be read by that same tag, so
+      # it never helped another release and filled the repository's 10 GB cache quota.
       - name: Install cargo-zigbuild
         run: pip install ziglang==0.17.1 && cargo install --locked cargo-zigbuild@0.24.1
       - name: Build
@@ -114,6 +113,7 @@ jobs:
         if: matrix.arch == 'arm64'
         with:
           platforms: arm64
+          cache-image: false # same reason as rust-cache in the binaries job
       - name: Smoke test
         run: |
           chmod +x dist/${{ matrix.arch }}/ferroping
