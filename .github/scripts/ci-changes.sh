@@ -30,10 +30,11 @@ while IFS= read -r file; do
             code=true
             # A release only changes ferroping's own `version = "..."` line, which cannot
             # break the image. A dependency update always changes another line too (its
-            # checksum in Cargo.lock), so it still builds the image.
+            # checksum in Cargo.lock), so it still builds the image. (Not `grep -q`: it
+            # stops reading early, and pipefail could turn that into a failure.)
             if git diff -U0 "$base" "$head" -- "$file" \
                 | grep -E '^[+-]' | grep -vE '^(\+\+\+|---) ' \
-                | grep -qvE '^[+-]version = "[^"]*"$'; then
+                | grep -vE '^[+-]version = "[^"]*"$' > /dev/null; then
                 image=true
             fi ;;
         # Not examples/: tests read files there (tests/ops.rs, config_template.rs).
