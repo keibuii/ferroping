@@ -50,9 +50,12 @@ path, the writer or the schema.
 ### CI and releases
 
 - **CI** (`.github/workflows/ci.yml`) runs only for `main`: pushes to it and pull requests
-  into it. On a pull request the Docker image job builds only when the PR changes a
-  Dockerfile, `.dockerignore`, `Cargo.toml`, `Cargo.lock` or `ci.yml`; otherwise it
-  passes without building. Pushes to main and releases always build the image.
+  into it. Its `changes` job runs `.github/scripts/ci-changes.sh`, which picks the jobs
+  from the changed files: no Rust checks for docs, `bench/` or `deploy/` alone; the
+  Docker image only for a Dockerfile, `.dockerignore` or dependency change (not for a
+  version bump); the deploy kit checks only for `deploy/`. A change to `ci.yml` or the
+  script runs everything, and so does a release. If a test starts reading a file from
+  a skipped folder, add that folder to the script's code rule.
 - **Release** (`release.yml`) runs on a `vX.Y.Z` tag:
   - it first runs CI (`workflow_call`) and checks that the tag matches the
     `Cargo.toml` version and that `CHANGELOG.md` has a section for it;
