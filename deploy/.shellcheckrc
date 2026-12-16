@@ -1,0 +1,3 @@
+# shellcheck settings for the deploy kit: every file is bash, and sourced files are followed.
+shell=bash
+external-sources=true

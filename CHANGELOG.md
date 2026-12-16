@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-16
+
+### Fixed
+
+- Dashboard: the check form hid its **Notify** section until a channel existed, so
+  it looked as if checks could not have alerts. The section is now always shown;
+  with no channel yet it links to the new-channel form.
+- Dashboard: the login, check and channel forms are now centered on wide screens.
+
+## [0.5.1] - 2026-12-15
+
+### Fixed
+
+- Deploy kit: on a second run, `setup.sh` offered to create the `ferroping-net`
+  network that the first run had already made. It now offers the existing one.
+
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- **Deploy kit.** Each release attaches `ferroping-deploy-vX.Y.Z.tar.gz`. Its
+  `setup.sh` installs ferroping with Docker Compose, either standalone (Let's Encrypt)
+  or behind Caddy, nginx or another proxy running in Docker or on the host. It picks
+  the Docker network to share with the proxy, sets `trusted_proxies` to match, and
+  prints the config to paste into the proxy. You choose the install folder; the kit
+  copies itself there, and `./update.sh` in that folder later updates ferroping: a new
+  image for a patch release, or, for a new minor version, the new kit (checksum
+  checked, and its build attestation when `gh` is logged in; after asking) and an in-place upgrade with a backup, the new image tag, a
+  restart and a health check. The README's quick start now uses the kit instead of
+  `docker run`. In standalone mode `/metrics` faces the internet, so the kit sets a
+  random `FERROPING_METRICS_TOKEN`. See `deploy/README.md`.
+
+### Fixed
+
+- **The example Compose files pull the current image.** `examples/docker-compose*.yml`
+  still pinned `ghcr.io/keibuii/ferroping:0.1`; they now use `:0.4`.
+
 ## [0.4.1] - 2026-12-06
 
 ### Fixed

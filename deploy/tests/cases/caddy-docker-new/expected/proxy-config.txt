@@ -1,0 +1,38 @@
+== First, attach your proxy to the Docker network ferroping-net ==
+
+If your proxy runs with Docker Compose, add the network to its service:
+
+    networks:
+      - default        # keep the networks it already uses
+      - ferroping-net
+
+and declare it at the end of its Compose file:
+
+    networks:
+      ferroping-net:
+        external: true
+
+then run "docker compose up -d" in its folder. For a container started with
+"docker run" instead (lost if the container is recreated):
+
+    docker network connect ferroping-net caddy
+
+== Caddy: add this site block to your Caddyfile ==
+
+ping.example.com {
+	# Ping URLs hold secret keys: keep them out of the access log.
+	@ping path /ping/*
+	log_skip @ping
+	log
+
+	# /metrics is not for the public internet.
+	@metrics path /metrics
+	respond @metrics 403
+
+	reverse_proxy ferroping:7464
+}
+
+== Then check the config and reload Caddy ==
+
+docker exec caddy caddy validate --config /etc/caddy/Caddyfile
+docker exec caddy caddy reload --config /etc/caddy/Caddyfile
