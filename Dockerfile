@@ -7,7 +7,7 @@
 # workflow's binaries job builds with the same one (RUSTUP_TOOLCHAIN there), so keep the two
 # in step when bumping. rust-toolchain.toml says `stable` for local work; Cargo.toml's
 # rust-version (the MSRV) is only checked by CI's msrv job.
-FROM rust:1.100.1-alpine3.22@sha256:419cec9d3164c20ff947f01dc63ac3f0c826d8dadb04946099353b05526ebfb5 AS build
+FROM rust:1.100.1-alpine3.22@sha256:f7a4adc938a20534620b9dc4f109444e28f0f2e23e2ceb913411eeeb94f3e732 AS build
 RUN apk add --no-cache musl-dev ca-certificates
 WORKDIR /src
 # Cache dependencies: build once with an empty main before copying the real source.
